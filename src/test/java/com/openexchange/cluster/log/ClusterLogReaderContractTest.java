@@ -10,6 +10,7 @@ import io.aeron.cluster.codecs.ClusterAction;
 import io.aeron.cluster.codecs.ClusterTimeUnit;
 import io.aeron.cluster.codecs.CloseReason;
 import io.aeron.cluster.codecs.ClusterActionRequestDecoder;
+import io.aeron.cluster.codecs.MessageHeaderDecoder;
 import io.aeron.cluster.codecs.NewLeadershipTermEventDecoder;
 import io.aeron.cluster.codecs.NewLeadershipTermEventEncoder;
 import io.aeron.cluster.codecs.ScheduleTimerDecoder;
@@ -46,6 +47,9 @@ import static org.junit.Assert.fail;
  * against a real 1-member cluster.
  */
 public class ClusterLogReaderContractTest {
+
+    /** The cluster schema version the kit is compiled against; the reader accepts exactly this one. */
+    private static final int VERSION = MessageHeaderDecoder.SCHEMA_VERSION;
 
     private static RecordedLogFixture fixture;
 
@@ -207,7 +211,7 @@ public class ClusterLogReaderContractTest {
 
     @Test
     public void unknownTemplateStopsAndNothingAfterItIsDelivered() {
-        final StopRow row = stopRow(w -> w.raw(111, ScheduleTimerDecoder.TEMPLATE_ID, 17,
+        final StopRow row = stopRow(w -> w.raw(111, ScheduleTimerDecoder.TEMPLATE_ID, VERSION,
                 ScheduleTimerDecoder.BLOCK_LENGTH, new byte[ScheduleTimerDecoder.BLOCK_LENGTH]));
         assertStop(row, ReaderStop.Reason.UNKNOWN_TEMPLATE, 31);
         assertEquals(1, row.reader().unknownTemplateCount());
@@ -215,15 +219,67 @@ public class ClusterLogReaderContractTest {
 
     @Test
     public void foreignSchemaStops() {
-        assertStop(stopRow(w -> w.raw(7, 1, 17, 24, new byte[24 + 8])), ReaderStop.Reason.FOREIGN_SCHEMA, 1);
+        assertStop(stopRow(w -> w.raw(7, 1, VERSION, 24, new byte[24 + 8])), ReaderStop.Reason.FOREIGN_SCHEMA, 1);
     }
 
     @Test
-    public void schemaVersion18And16Stop() {
-        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, 18, 24, new byte[24])),
+    public void schemaVersionOneAboveAndOneBelowStop() {
+        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, VERSION + 1, 24, new byte[24])),
                 ReaderStop.Reason.SCHEMA_VERSION_MISMATCH, 20);
-        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, 16, 24, new byte[24])),
+        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, VERSION - 1, 24, new byte[24])),
                 ReaderStop.Reason.SCHEMA_VERSION_MISMATCH, 20);
+    }
+
+    /**
+     * The wire as Aeron 1.54.3 writes it, in literal numbers (not the compiled constants, which follow whatever Aeron
+     * the kit is compiled against): cluster schema version 18, and a cluster action request block of 40 bytes
+     * (leadershipTermId, logPosition, timestamp, action, flags, termBaseLogPosition). A kit compiled against an older
+     * Aeron copies that version's constants into its bytecode and refuses this frame; this row fails there.
+     */
+    @Test
+    public void actionRequestAsAeron1543WritesItIsDelivered() {
+        final RecordedLogFixture.Recording rec = fixture.record(TERM, MTU, 0);
+        final ClusterLogWriter w = rec.writer();
+        final long good = w.message(5, 1, bytes(40, 9));
+        final long end = w.position() + Logs.aligned(32 + 8 + 40);
+        final long p = w.raw(111, ClusterActionRequestDecoder.TEMPLATE_ID, 18, 40,
+                actionBody(40, end, 1234, ClusterAction.SNAPSHOT.value(), 1, 0));
+        assertEquals(end, p);
+        final long stop = rec.stopRecording();
+        final Image image = fixture.replay(rec.recordingId(), 0, AeronArchive.NULL_LENGTH);
+        final Trace trace = new Trace();
+        final ClusterLogReader reader = new ClusterLogReader(trace, 10, 0);
+        Logs.drain(reader, image, stop);
+        assertEquals(List.of(good, end), trace.positions());
+        assertEquals(LogFrame.action(0, end, 1234, ClusterAction.SNAPSHOT, 1), trace.frames.get(1));
+        assertEquals(1, reader.count(FrameKind.CLUSTER_ACTION));
+        assertEquals(stop, reader.position());
+    }
+
+    /**
+     * The same request as Aeron 1.53.x wrote it (schema version 17, a 32-byte block): refused by its version. A log
+     * written before the Aeron bump is not readable by this kit; the bump needs a new log.
+     */
+    @Test
+    public void actionRequestAsAeron153WroteItStopsSchemaVersionMismatch() {
+        assertStop(stopRow(w -> w.raw(111, ClusterActionRequestDecoder.TEMPLATE_ID, 17, 32,
+                actionBody(32, w.position() + Logs.aligned(32 + 8 + 32), 1234, ClusterAction.SNAPSHOT.value(), 0,
+                        0))), ReaderStop.Reason.SCHEMA_VERSION_MISMATCH, 23);
+    }
+
+    /** A cluster action request body in the 1.54.3 field order, cut to {@code blockLength} (32 drops the last field). */
+    private static byte[] actionBody(final int blockLength, final long logPosition, final long timestamp,
+                                     final int action, final int flags, final long termBaseLogPosition) {
+        final UnsafeBuffer body = new UnsafeBuffer(new byte[40]);
+        body.putLong(0, 0, ByteOrder.LITTLE_ENDIAN);                         // leadershipTermId
+        body.putLong(8, logPosition, ByteOrder.LITTLE_ENDIAN);
+        body.putLong(16, timestamp, ByteOrder.LITTLE_ENDIAN);
+        body.putInt(24, action, ByteOrder.LITTLE_ENDIAN);
+        body.putInt(28, flags, ByteOrder.LITTLE_ENDIAN);
+        body.putLong(32, termBaseLogPosition, ByteOrder.LITTLE_ENDIAN);
+        final byte[] out = new byte[blockLength];
+        body.getBytes(0, out);
+        return out;
     }
 
     @Test
@@ -237,15 +293,15 @@ public class ClusterLogReaderContractTest {
             {NewLeadershipTermEventDecoder.TEMPLATE_ID, NewLeadershipTermEventDecoder.BLOCK_LENGTH},
         };
         for (final int[] t : templates) {
-            assertStop(stopRow(w -> w.raw(111, t[0], 17, t[1], new byte[t[1] - 1])),
+            assertStop(stopRow(w -> w.raw(111, t[0], VERSION, t[1], new byte[t[1] - 1])),
                     ReaderStop.Reason.DECODE_FAILED, t[0]);
         }
     }
 
     @Test
-    public void declaredBlockLengthOtherThanVersion17StopsDecodeFailed() {
+    public void declaredBlockLengthOtherThanTheCompiledOneStopsDecodeFailed() {
         // A full 24-byte timer body under a header that declares 23: BLA would decode at its fixed offsets anyway.
-        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, 17, 23, new byte[24])),
+        assertStop(stopRow(w -> w.raw(111, TimerEventDecoder.TEMPLATE_ID, VERSION, 23, new byte[24])),
                 ReaderStop.Reason.DECODE_FAILED, 20);
     }
 
@@ -259,7 +315,7 @@ public class ClusterLogReaderContractTest {
         body.putBytes(at + 4, channel);
         at += 4 + channel.length;
         body.putInt(at, 1_000_000_000, ByteOrder.LITTLE_ENDIAN);
-        assertStop(stopRow(w -> w.raw(111, SessionOpenEventDecoder.TEMPLATE_ID, 17,
+        assertStop(stopRow(w -> w.raw(111, SessionOpenEventDecoder.TEMPLATE_ID, VERSION,
                 SessionOpenEventDecoder.BLOCK_LENGTH, body.byteArray())), ReaderStop.Reason.DECODE_FAILED, 21);
     }
 
@@ -274,7 +330,7 @@ public class ClusterLogReaderContractTest {
         final UnsafeBuffer body = new UnsafeBuffer(new byte[SessionCloseEventEncoder.BLOCK_LENGTH]);
         new SessionCloseEventEncoder().wrap(body, 0).leadershipTermId(0).clusterSessionId(5).timestamp(3);
         body.putInt(24, 99, ByteOrder.LITTLE_ENDIAN);
-        assertStop(stopRow(w -> w.raw(111, SessionCloseEventDecoder.TEMPLATE_ID, 17,
+        assertStop(stopRow(w -> w.raw(111, SessionCloseEventDecoder.TEMPLATE_ID, VERSION,
                 SessionCloseEventDecoder.BLOCK_LENGTH, body.byteArray())), ReaderStop.Reason.DECODE_FAILED, 22);
     }
 
@@ -286,12 +342,12 @@ public class ClusterLogReaderContractTest {
 
     @Test
     public void forgedTermEventBodyPositionAndUndefinedTimeUnitStop() {
-        assertStop(stopRow(w -> w.raw(111, NewLeadershipTermEventDecoder.TEMPLATE_ID, 17,
+        assertStop(stopRow(w -> w.raw(111, NewLeadershipTermEventDecoder.TEMPLATE_ID, VERSION,
                 NewLeadershipTermEventDecoder.BLOCK_LENGTH, termBody(64, ClusterTimeUnit.MILLIS.value()))),
                 ReaderStop.Reason.BODY_POSITION_MISMATCH, 24);
         // A correct body position (this frame's end), so only the undefined time unit (9) is wrong.
         final ToLongFunction<ClusterLogWriter> frameEnd = w -> w.position() + Logs.aligned(32 + 8 + 48);
-        assertStop(stopRow(w -> w.raw(111, NewLeadershipTermEventDecoder.TEMPLATE_ID, 17,
+        assertStop(stopRow(w -> w.raw(111, NewLeadershipTermEventDecoder.TEMPLATE_ID, VERSION,
                 NewLeadershipTermEventDecoder.BLOCK_LENGTH, termBody(frameEnd.applyAsLong(w), 9))),
                 ReaderStop.Reason.DECODE_FAILED, 24);
     }

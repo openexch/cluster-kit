@@ -34,8 +34,8 @@ import static io.aeron.protocol.DataHeaderFlyweight.HEADER_LENGTH;
  * session map or a {@code Cluster}: reassembly is copied from {@code BoundedLogAdapter} (A0:BLA:62-108), decoding
  * from its {@code onMessage} (A0:BLA:136-257), contiguity across images from {@code ClusteredServiceAgent}
  * (A0:CSA:829-835, 863-873). Where Aeron would silently ignore something this reader cannot vouch for (an unknown
- * template, a header version other than 17, a short body, an action body whose position is not the frame end, a
- * continuation with nothing captured), it stops instead (fail closed).
+ * template, a header version other than the one the kit is compiled against, a short body, an action body whose
+ * position is not the frame end, a continuation with nothing captured), it stops instead (fail closed).
  *
  * <p>Hard rules:</p>
  * <ol>
@@ -437,7 +437,7 @@ public final class ClusterLogReader {
         return endPoll ? ControlledFragmentHandler.Action.BREAK : ControlledFragmentHandler.Action.CONTINUE;
     }
 
-    /** M3: the version-17 block, exactly, and a frame long enough to hold it. */
+    /** M3: the block of the compiled schema version, exactly, and a frame long enough to hold it. */
     private static boolean blockFits(final int blockLength, final int expected, final int length) {
         return blockLength == expected && length >= MessageHeaderDecoder.ENCODED_LENGTH + blockLength;
     }

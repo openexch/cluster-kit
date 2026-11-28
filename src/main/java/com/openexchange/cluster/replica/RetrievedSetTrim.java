@@ -17,9 +17,9 @@ import java.util.TreeMap;
  * The retrieved member snapshot sets: group the backup {@code RecordingLog}'s valid SNAPSHOT
  * entries by {@code logPosition}, keep the newest {@code REPLICA_RETRIEVED_SETS_KEEP}, and purge every recording of
  * an older set. The RecordingLog itself is never edited: the backup agent is its only writer (CBA:916-976), 1.53.1
- * has only {@code invalidateLatestSnapshot()} (RL:804), and the agent reads only {@code getLatestSnapshot(serviceId)}
- * (CBA:502-507), so dangling older entries affect nothing it does. A reseed from the replica dir must use the newest
- * set only.
+ * and 1.54.3 have only {@code invalidateLatestSnapshot()} (RL:804, the same file in both), and the agent reads
+ * only {@code getLatestSnapshot(serviceId)} (CBA:502-507), so dangling older entries affect nothing it does. A reseed
+ * from the replica dir must use the newest set only.
  *
  * <p>{@link #purgeOrphans} purges the recordings a {@code cluster/} wipe orphaned (found once at
  * bootstrap by {@code ClusterIdentityCheck.orphans}), re-checked before each purge.</p>

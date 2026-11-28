@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
  * it. {@link #start} is called by the launcher when {@code ConsensusModule.launch} returns, so the DNS wait and the
  * external-driver wait are not counted.
  *
- * <p>INIT is not in the set: aeron 1.53.1 allocates the election-state counter at INIT in
+ * <p>INIT is not in the set: aeron 1.53.1 and 1.54.3 allocate the election-state counter at INIT in
  * {@code Context.conclude}, and {@code ConsensusModuleAgent.onStart} stays there (recoverFromSnapshotAndLog) until the
  * service container acknowledges its own onStart, i.e. for the whole service snapshot load. INIT stops the clock
  * like an unreadable counter; the clock starts at the first entry into CANVASS..FOLLOWER_BALLOT. A lone member of a
@@ -37,7 +37,7 @@ import java.util.function.LongSupplier;
  * <p>The wait is a process setting ({@link EngineLifecycle#QUORUM_WAIT_ENV}), never replicated state.
  */
 public final class QuorumWatchdog {
-    /** The election states in which no leader is known (aeron 1.53; pinned by QuorumWatchdogTest). */
+    /** The election states in which no leader is known (aeron 1.53 and 1.54.3; pinned by QuorumWatchdogTest). */
     public static final Set<ElectionState> NO_LEADER_STATES = Collections.unmodifiableSet(EnumSet.of(
             ElectionState.CANVASS, ElectionState.NOMINATE, ElectionState.CANDIDATE_BALLOT, ElectionState.FOLLOWER_BALLOT));
     /** Value the context supplier reports while the counter is absent or closed. */

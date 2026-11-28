@@ -65,8 +65,9 @@ import java.util.function.IntConsumer;
  *
  * <p>This replaces Agrona's {@code ShutdownSignalBarrier} in the engines. That barrier's static JVM hook waits,
  * without a bound, for {@code close()} on every barrier it signalled, and the engines never called it: SIGTERM and
- * an uncaught startup exception both hung the JVM (agrona 2.6.0 {@code ShutdownSignalBarrier.java:96-100, 244-279}),
- * and a fault that let the main thread return ended the JVM with status 0 before the halt backstop ran.
+ * an uncaught startup exception both hung the JVM (agrona 2.6.0 {@code ShutdownSignalBarrier.java:96-100, 244-279};
+ * 2.7.2 has the same bytecode), and a fault that let the main thread return ended the JVM with status 0 before the
+ * halt backstop ran.
  *
  * <p>All bounds are process settings (environment first, then system property, then the default), never
  * replicated state; a malformed or non-positive value refuses the start.

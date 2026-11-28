@@ -40,13 +40,14 @@ Readiness semantics are in [docs/readiness.md](docs/readiness.md); the replica's
 Requires JDK 21 and Maven.
 
 ```
-mvn -B clean verify                          # compile and test against Aeron 1.53.0
-mvn -B clean test -Daeron.version=1.53.1     # the same suite against Aeron 1.53.1
+mvn -B clean verify                          # compile and test against Aeron 1.54.3, Agrona 2.7.2
 ```
 
-CI (`.github/workflows/build.yml`) runs both. Aeron 1.53.0 with Agrona 2.6.0 is
-the compile floor set in `pom.xml`; the jar that is verified and published is
-always the 1.53.0 build.
+CI (`.github/workflows/build.yml`) runs the same. The Aeron and Agrona versions in
+`pom.xml` equal the versions both engines ship: the compiler copies Aeron codec
+constants (message block lengths, the schema version) into the kit's classes, so
+the kit is only correct on the Aeron it was compiled against. An Aeron bump moves
+the kit, both engines and the C++ dependency lock together.
 
 Test settings (system properties, defaults in brackets):
 

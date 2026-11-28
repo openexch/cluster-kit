@@ -16,7 +16,10 @@ import java.util.function.LongSupplier;
  * ({@code aeron_data_packet_dispatcher_elicit_setup_from_source}) returns before it registers the pending setup when
  * the status message that asks a peer for a setup frame fails to send (EPERM from a host firewall, an unreachable
  * route while inbound traffic is already back). Every later heartbeat from that peer is then ignored, the member
- * canvasses for ever and never hears the new leader. Only a restart clears it.
+ * canvasses for ever and never hears the new leader. Only a restart clears it. In 1.54.3 that function always
+ * registers the pending setup first and the receiver sends the status message after; a failed send leaves the entry,
+ * which times out and lets the next packet from the peer ask again. By reading the source, that cause is gone with an
+ * unpatched 1.54.3 driver; the watchdog stays as the bound for any other cause of an election without end.
  *
  * <p>Rule: the watchdog is armed by the first observation of a leader-known election state or CLOSED
  * ({@link QuorumWatchdog#isLeaderKnown}). From then on, every continuous stretch spent in a no-leader election state is timed from its first observation open

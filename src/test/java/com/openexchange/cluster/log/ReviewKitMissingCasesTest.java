@@ -155,9 +155,9 @@ public class ReviewKitMissingCasesTest {
         assertEquals(List.of(first), listener.positions);
     }
 
-    /** M3 is "==", not ">=": a declared block LONGER than version 17's stops too (mutant M22 lived). */
+    /** M3 is "==", not ">=": a declared block LONGER than the compiled version's stops too (mutant M22 lived). */
     @Test
-    public void declaredBlockLongerThanVersion17StopsDecodeFailed() {
+    public void declaredBlockLongerThanTheCompiledOneStopsDecodeFailed() {
         final int[][] templates = {
             {SessionMessageHeaderDecoder.TEMPLATE_ID, SessionMessageHeaderDecoder.BLOCK_LENGTH},
             {TimerEventDecoder.TEMPLATE_ID, TimerEventDecoder.BLOCK_LENGTH},

@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.39-runtime.20261127.observability.gbf6bcd7</version>
+    <version>0.1.40-runtime.20261128.aeron1543.glocal</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>
@@ -25,20 +25,24 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>21</maven.compiler.source>
         <maven.compiler.target>21</maven.compiler.target>
-        <!-- Compiled against the LOWEST version any consumer runs, so the
-             bytecode is valid on all of them. `provided` scope: each engine
-             supplies and shades its own copy; this pin only sets the compile
-             floor. Raise it only when the slowest consumer has moved. The
-             floor is 1.53.0/2.6.0 since 2026-09-09 (f692a83 and 46f4436, from
-             1.52.2/2.5.0). Both engines run 1.53.1 on agrona 2.6.0 (the core
-             moved from 1.53.0 last); the floor stays 1.53.0 until it
-             is raised on purpose. oms still pins Aeron 1.52.2 with an older kit
-             (0.1.8, ClusterPorts only); it is not covered by this floor until
-             it moves. CI also runs the tests against 1.53.1
-             (-Daeron.version=1.53.1), the version match ships; the
-             1.53.0 -> 1.53.1 delta was reviewed before the move. -->
-        <aeron.version>1.53.0</aeron.version>
-        <agrona.version>2.6.0</agrona.version>
+        <!-- Equal to the Aeron and Agrona versions the engines ship, not a
+             lower "compile floor". `provided` scope: each engine supplies and
+             shades its own copy, but the kit's bytecode is NOT independent of
+             this version. The Java compiler copies the Aeron codec constants
+             the kit uses into the kit's own class files. Example: the length
+             of the cluster action request message block,
+             ClusterActionRequestDecoder.BLOCK_LENGTH, is 32 bytes in 1.53.x and
+             40 bytes in 1.54.3, and the cluster schema version in every
+             message header is 17 in 1.53.x and 18 in 1.54.3. ClusterLogReader
+             requires that exact length and that exact version, so a kit
+             compiled at an older Aeron rejects the log a newer leader writes,
+             whatever Aeron jar it runs with.
+             Hence the old policy of compiling against the lowest version any
+             consumer runs is retired: the pin is the shipped version, and a
+             bump moves the kit, both engines and the C++ dependency lock in
+             one release set. -->
+        <aeron.version>1.54.3</aeron.version>
+        <agrona.version>2.7.2</agrona.version>
         <junit.version>4.13.2</junit.version>
         <!-- Reproducible jar (maven-jar entry times), so the kit jar the engines shade is derived by
              rebuilding the committed tree and the engine jars are rebuild-equal with the kit built from source.

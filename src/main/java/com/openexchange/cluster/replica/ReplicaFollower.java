@@ -1206,10 +1206,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 ReplicaFence.historyPurgeBound(t == null ? -1 : t.verifiedAt(), restoredPosition), null);
     }
 
-    /** The counter recording L right now, by recording id (a recycled counter id never matches), or {@code NULL_VALUE}. */
+    /**
+     * The counter recording L right now, by recording id and this replica's archive id (a recycled counter id never
+     * matches, nor a recording of the same id in another archive on this driver), or {@code NULL_VALUE}.
+     */
     private int liveCounterId(final long l) {
         final CountersReader counters = aeron.countersReader();
-        final int id = RecordingPos.findCounterIdByRecording(counters, l);
+        final int id = RecordingPos.findCounterIdByRecording(counters, l, archive.archiveId());
         if (id == CountersReader.NULL_COUNTER_ID || !RecordingPos.isActive(counters, id, l)) {
             return Aeron.NULL_VALUE;
         }

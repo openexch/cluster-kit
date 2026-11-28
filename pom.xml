@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.40-runtime.20261128.aeron1543.glocal</version>
+    <version>0.1.40-runtime.20261128.aeron1543.g1a5b2a8</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

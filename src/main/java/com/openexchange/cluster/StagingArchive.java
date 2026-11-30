@@ -62,6 +62,8 @@ public final class StagingArchive implements AutoCloseable {
     private final ArchivingMediaDriver mediaDriver;
     private final AeronArchive archive;
     private final File archiveDir;
+    /** Holds the archive lock for as long as this staging archive is open. */
+    private final ArchiveBoot.TailReport boot;
 
     /**
      * The replication currently being awaited.
@@ -76,11 +78,13 @@ public final class StagingArchive implements AutoCloseable {
     private final ReplicationOutcome outcome;
 
     private StagingArchive(final ArchivingMediaDriver mediaDriver, final AeronArchive archive,
-                           final File archiveDir, final ReplicationOutcome outcome) {
+                           final File archiveDir, final ReplicationOutcome outcome,
+                           final ArchiveBoot.TailReport boot) {
         this.mediaDriver = mediaDriver;
         this.archive = archive;
         this.archiveDir = archiveDir;
         this.outcome = outcome;
+        this.boot = boot;
     }
 
     /**
@@ -93,9 +97,19 @@ public final class StagingArchive implements AutoCloseable {
      * threading because throughput here is irrelevant next to not competing for
      * the cores the engines busy-spin on.
      *
+     * <p>The archive passes {@link ArchiveBoot#prepare} first, like every archive the engines launch: record
+     * checksums, the profile's sync level, the tail repair after a hard stop of a capture run.</p>
+     *
      * @param stagingRoot directory holding {@code aeron/} and {@code archive/}
+     * @throws ArchiveBoot.Refused when the durability settings ({@link ArchiveDurability#fromEnv()}) are missing or
+     *                             the staging archive cannot be prepared (exit 78)
      */
     public static StagingArchive launch(final File stagingRoot) {
+        return launch(stagingRoot, ArchiveDurability.fromEnv());
+    }
+
+    /** As {@link #launch(File)} with explicit durability settings (a tool that read its profile itself). */
+    public static StagingArchive launch(final File stagingRoot, final ArchiveDurability durability) {
         final File aeronDir = new File(stagingRoot, "aeron");
         final File archiveDir = new File(stagingRoot, "archive");
         //noinspection ResultOfMethodCallIgnored
@@ -131,10 +145,13 @@ public final class StagingArchive implements AutoCloseable {
 
         final ReplicationOutcome outcome = new ReplicationOutcome();
 
+        final ArchiveBoot.TailReport boot = ArchiveBoot.prepare(archiveContext, ArchiveRole.STAGING, durability,
+                "staging", BuildInfo.of(StagingArchive.class), System.out::println);
         ArchivingMediaDriver mediaDriver = null;
         AeronArchive archive = null;
         try {
             mediaDriver = ArchivingMediaDriver.launch(driverContext, archiveContext);
+            boot.verifyAfterLaunch(archiveContext, durability.archiveLevel(ArchiveRole.STAGING));
             archive = AeronArchive.connect(new AeronArchive.Context()
                     .controlRequestChannel(archiveContext.localControlChannel())
                     .controlResponseChannel(archiveContext.localControlChannel())
@@ -144,10 +161,11 @@ public final class StagingArchive implements AutoCloseable {
                     .recordingSignalConsumer((controlSessionId, correlationId, recordingId,
                                               subscriptionId, position, signal) ->
                             outcome.onSignal(correlationId, recordingId, position, signal)));
-            return new StagingArchive(mediaDriver, archive, archiveDir, outcome);
+            return new StagingArchive(mediaDriver, archive, archiveDir, outcome, boot);
         } catch (final RuntimeException e) {
             CloseHelper.quietClose(archive);
             CloseHelper.quietClose(mediaDriver);
+            boot.close();
             throw e;
         }
     }
@@ -353,6 +371,7 @@ public final class StagingArchive implements AutoCloseable {
     public void close() {
         CloseHelper.quietClose(archive);
         CloseHelper.quietClose(mediaDriver);
+        boot.close();
     }
 
     /**

@@ -34,6 +34,17 @@ import static org.junit.Assert.assertTrue;
  */
 public class BundleCaptureStubRefusalTest {
 
+    /** The capture's staging archive reads the profile's durability settings (required, no default). */
+    @org.junit.Before
+    public void durability() {
+        ArchiveTestSupport.setDurabilityProperties();
+    }
+
+    @org.junit.After
+    public void clearDurability() {
+        ArchiveTestSupport.clearDurabilityProperties();
+    }
+
     static final BundleCapture.EngineSchema SCHEMA = new BundleCapture.EngineSchema(901, 5);
 
     static int freeUdpPort() {

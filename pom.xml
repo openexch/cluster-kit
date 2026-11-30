@@ -101,10 +101,13 @@
                          their own surefire config); without them here a counter-backed
                          test fails with NoClassDefFoundError on org.agrona.BufferUtil,
                          which reads as a broken test rather than a missing flag. -->
+                    <!-- java.util.zip: every archive records with CRC-32C, and Agrona's CRC-32C opens a private
+                         JDK method in its static initialiser (ArchiveBoot refuses to start without it). -->
                     <argLine>
                         --add-opens java.base/jdk.internal.misc=ALL-UNNAMED
                         --add-opens java.base/java.nio=ALL-UNNAMED
                         --add-opens java.base/sun.nio.ch=ALL-UNNAMED
+                        --add-opens java.base/java.util.zip=ALL-UNNAMED
                     </argLine>
                 </configuration>
             </plugin>

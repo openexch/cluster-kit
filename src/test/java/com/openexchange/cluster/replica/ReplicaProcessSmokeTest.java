@@ -379,6 +379,7 @@ public class ReplicaProcessSmokeTest {
 
     private ReplicaProcess startReplica(final Binding binding) throws IOException {
         final ReplicaConfig cfg = ReplicaConfig.builder()
+                .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
                 .memberHosts(List.of("localhost"))
                 .sourceType(ClusterBackup.SourceType.ANY)
                 .replicaAddress("localhost")

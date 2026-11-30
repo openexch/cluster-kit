@@ -208,6 +208,8 @@ public final class ReplicaConfig {
     final int rebootstrapKeep;
     final long rebootstrapNotTakenLogMs;
     final ReplicaFaults faults;
+    /** The profile's archive durability settings; the replica archive passes {@code ArchiveBoot.prepare}. */
+    public final com.openexchange.cluster.ArchiveDurability archiveDurability;
     final Set<ReplicaNegativeControl> off;
 
     private ReplicaConfig(final Builder b) {
@@ -280,6 +282,7 @@ public final class ReplicaConfig {
         this.rebootstrapKeep = b.rebootstrapKeep;
         this.rebootstrapNotTakenLogMs = b.rebootstrapNotTakenLogMs;
         this.faults = b.faults;
+        this.archiveDurability = b.archiveDurability;
         this.off = b.off.isEmpty() ? EnumSet.noneOf(ReplicaNegativeControl.class) : EnumSet.copyOf(b.off);
     }
 
@@ -673,6 +676,7 @@ public final class ReplicaConfig {
         private int rebootstrapKeep = DEFAULT_REBOOTSTRAP_KEEP;
         private long rebootstrapNotTakenLogMs = DEFAULT_REBOOTSTRAP_NOT_TAKEN_LOG_MS;
         private ReplicaFaults faults = ReplicaFaults.NONE;
+        private com.openexchange.cluster.ArchiveDurability archiveDurability;
         private Set<ReplicaNegativeControl> off = EnumSet.noneOf(ReplicaNegativeControl.class);
 
         private Builder() {
@@ -840,6 +844,12 @@ public final class ReplicaConfig {
 
         public Builder socketBufferLength(final int v) {
             this.socketBufferLength = v;
+            return this;
+        }
+
+        /** Required: the profile's archive durability settings ({@code ArchiveDurability.fromEnv()}). */
+        public Builder archiveDurability(final com.openexchange.cluster.ArchiveDurability v) {
+            this.archiveDurability = v;
             return this;
         }
 
@@ -1180,6 +1190,10 @@ public final class ReplicaConfig {
             Objects.requireNonNull(catchupSndbuf, "REPLICA_CATCHUP_SNDBUF");
             Objects.requireNonNull(consensusChannel, com.openexchange.cluster.ConsensusChannel.SETTING);
             positive("archiveSegmentLength", archiveSegmentLength);
+            if (archiveDurability == null) {
+                throw refused(com.openexchange.cluster.ArchiveDurability.FILE_SYNC_LEVEL_ENV, "and the other archive"
+                        + " durability settings are required (archiveDurability); they have no default");
+            }
             nonNegative("SHADOW_STANDBY_FALLBACK_MINUTES", standbyFallbackMs);
             nonNegative("REPLICA_READY_SHADOW_AGE_MS", readyShadowAgeMs);
             nonNegative("REPLICA_READY_TIME_LAG_MS", readyTimeLagMs);

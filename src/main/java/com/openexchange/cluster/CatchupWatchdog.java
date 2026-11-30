@@ -17,9 +17,11 @@ import io.aeron.logbuffer.Header;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
 
+import java.io.File;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * A bounded, loud exit for a member that can never catch up: its log position is below the leader's log start.
@@ -45,6 +47,11 @@ import java.util.function.LongSupplier;
  * <p>When the positions say otherwise, or the leader's log start cannot be read, the watchdog does not exit: it
  * logs one line with what it found and checks again after the same number of further failures (or the same wait).
  * A catch-up that is joined (FOLLOWER_CATCHUP and later, or CLOSED) clears the count.</p>
+ *
+ * <p>When the archive's host-restart loss flag ({@link ArchiveLossAck}) is pending, the member cut its own log after a
+ * host restart and the cut range is what it is missing: the line names the cut and the exit is
+ * {@link EngineLifecycle#EXIT_CONFIG} with reason {@code HOST_RESTART_CUT_BELOW_LEADER_LOG_START}, because a restart
+ * cannot help; only a reseed does.</p>
  *
  * <p>The poller reads the election counters under the poll lock and stops before the components close
  * ({@link EngineLifecycle#awaitStop}). The position check runs outside the lock, on archive clients of its own that
@@ -86,6 +93,8 @@ public final class CatchupWatchdog {
     private final long waitMs;
     private final long waitNs;
     private final Probe probe;
+    /** The archive's loss flag after a host-restart cut, or null (no archive directory given). */
+    private final Supplier<ArchiveLossAck.Status> lossFlag;
     private volatile boolean tripped;
     private volatile boolean stopped;
     private volatile Thread poller;
@@ -98,6 +107,12 @@ public final class CatchupWatchdog {
 
     CatchupWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
                     final long refusalLimit, final long waitMs, final Probe probe) {
+        this(lifecycle, electionState, elections, refusalLimit, waitMs, probe, null);
+    }
+
+    CatchupWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
+                    final long refusalLimit, final long waitMs, final Probe probe,
+                    final Supplier<ArchiveLossAck.Status> lossFlag) {
         if (refusalLimit <= 0 || waitMs <= 0) {
             throw new IllegalArgumentException("catch-up refusal bounds must be positive");
         }
@@ -108,14 +123,16 @@ public final class CatchupWatchdog {
         this.waitMs = waitMs;
         this.waitNs = TimeUnit.MILLISECONDS.toNanos(waitMs);
         this.probe = probe;
+        this.lossFlag = lossFlag;
     }
 
     static CatchupWatchdog of(final EngineLifecycle lifecycle, final ConsensusModule.Context context,
-                              final long refusalLimit, final long waitMs) {
+                              final long refusalLimit, final long waitMs, final File archiveDir) {
         return new CatchupWatchdog(lifecycle,
                 QuorumWatchdog.counterValue(context.electionStateCounter(), ElectionState.CLOSED.code()),
                 QuorumWatchdog.counterValue(context.electionCounter(), QuorumWatchdog.STATE_UNAVAILABLE),
-                refusalLimit, waitMs, new ArchiveProbe(context, lifecycle::log, LogExtent.probeTimeoutMs()));
+                refusalLimit, waitMs, new ArchiveProbe(context, lifecycle::log, LogExtent.probeTimeoutMs()),
+                archiveDir == null ? null : () -> ArchiveLossAck.status(archiveDir));
     }
 
     static boolean isAttempt(final long code) {
@@ -233,6 +250,20 @@ public final class CatchupWatchdog {
             return false;
         }
         tripped = true;
+        final ArchiveLossAck.Status loss = lossFlag == null ? null : lossFlag.get();
+        if (loss != null && loss.pending()) {
+            // the member cut its own log after a host restart: a restart cannot bring the cut range back
+            final String reason = "HOST_RESTART_CUT_BELOW_LEADER_LOG_START";
+            lifecycle.log("CRITICAL catch-up watchdog: " + counted + ": this member's log position "
+                    + d.ownPosition() + " is below the log start position " + d.leaderLogStart() + " of the leader"
+                    + " (member " + d.leaderMemberId() + ") after this member cut its log at a host restart ("
+                    + loss.healthText() + "); reason=" + reason + " step=reseed this member; exiting "
+                    + EngineLifecycle.EXIT_CONFIG);
+            lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, reason + ": log position " + d.ownPosition()
+                    + " (cut after a host restart) is below the leader's log start position " + d.leaderLogStart()
+                    + " (leader member " + d.leaderMemberId() + "); reseed this member");
+            return true;
+        }
         lifecycle.log("CRITICAL catch-up watchdog: " + counted + ": this member's log position " + d.ownPosition()
                 + " is below the log start position " + d.leaderLogStart() + " of the leader (member "
                 + d.leaderMemberId() + "). The leader no longer holds the log this member needs, so it can never"

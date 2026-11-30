@@ -299,6 +299,54 @@ final class ArchiveTestSupport implements AutoCloseable {
         }
     }
 
+    /**
+     * Launch an archive and let it EXTEND the stopped recording {@code recordingId} from its stop {@code from} by
+     * {@code bytes} of messages, the way a follower extends its cut log; returns the errors the archive reported
+     * (a roll-over into a segment file that already exists is one).
+     */
+    List<String> extend(final long recordingId, final long from, final long bytes) throws Exception {
+        final File aeronDir = new File(root, "aeron-ext-" + System.nanoTime());
+        final List<String> errors = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final MediaDriver.Context driver = new MediaDriver.Context().aeronDirectoryName(aeronDir.getAbsolutePath())
+                .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true);
+        final Archive.Context archive = archiveContext().aeronDirectoryName(aeronDir.getAbsolutePath())
+                .controlChannel("aeron:udp?endpoint=localhost:0").localControlChannel("aeron:ipc")
+                .replicationChannel("aeron:udp?endpoint=localhost:0").recordingEventsEnabled(false)
+                .threadingMode(ArchiveThreadingMode.SHARED).deleteArchiveOnStart(false)
+                .recordChecksum(Checksums.crc32c()).errorHandler(t -> errors.add(String.valueOf(t)));
+        try (ArchivingMediaDriver ignored = ArchivingMediaDriver.launch(driver, archive);
+             io.aeron.Aeron aeron = io.aeron.Aeron.connect(new io.aeron.Aeron.Context()
+                     .aeronDirectoryName(aeronDir.getAbsolutePath()));
+             io.aeron.archive.client.AeronArchive client = io.aeron.archive.client.AeronArchive.connect(
+                     new io.aeron.archive.client.AeronArchive.Context().aeron(aeron)
+                             .controlRequestChannel("aeron:ipc").controlResponseChannel("aeron:ipc"))) {
+            final String channel = "aeron:ipc?term-length=" + term + "|mtu=" + MTU + "|init-term-id="
+                    + INITIAL_TERM_ID + "|term-id=" + (INITIAL_TERM_ID + (int)(from / term)) + "|term-offset="
+                    + (int)(from % term);
+            client.extendRecording(recordingId, channel, LOG_STREAM, io.aeron.archive.codecs.SourceLocation.LOCAL);
+            try (io.aeron.ExclusivePublication pub = aeron.addExclusivePublication(channel, LOG_STREAM)) {
+                final UnsafeBuffer msg = new UnsafeBuffer(new byte[1000]);
+                msg.setMemory(0, 1000, (byte)7);
+                long sent = 0;
+                final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+                while (sent < bytes && System.nanoTime() < deadline && errors.isEmpty()) {
+                    if (pub.offer(msg, 0, 1000) > 0) {
+                        sent += 1032;
+                    } else {
+                        Thread.yield();
+                    }
+                }
+                final long wait = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                while (errors.isEmpty() && System.nanoTime() < wait) {
+                    Thread.sleep(10);
+                }
+            }
+        } finally {
+            IoUtil.delete(aeronDir, true);
+        }
+        return errors;
+    }
+
     /** The stop position Aeron's catalog view reports, or Long.MIN_VALUE when the recording is absent. */
     long stopOf(final long recordingId) {
         final long[] stop = {Long.MIN_VALUE};

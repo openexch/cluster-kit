@@ -4,13 +4,13 @@ package com.openexchange.cluster;
 import io.aeron.archive.checksum.Checksum;
 import io.aeron.archive.checksum.Checksums;
 import org.agrona.BitUtil;
-import org.agrona.IoUtil;
+import org.agrona.BufferUtil;
 import org.agrona.concurrent.UnsafeBuffer;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteOrder;
-import java.nio.MappedByteBuffer;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.util.TreeMap;
@@ -49,11 +49,11 @@ final class ArchiveSegmentScan {
     }
 
     /** The segment files of {@code recordingId}, by base position. */
-    static TreeMap<Long, File> segments(final File archiveDir, final long recordingId) throws BadName {
+    static TreeMap<Long, File> segments(final File archiveDir, final long recordingId) throws BadName, IOException {
         final TreeMap<Long, File> out = new TreeMap<>();
         final String[] names = archiveDir.list();
         if (names == null) {
-            return out;
+            throw new IOException("the archive directory " + archiveDir + " cannot be listed");
         }
         final String prefix = recordingId + "-";
         for (final String name : names) {
@@ -86,12 +86,15 @@ final class ArchiveSegmentScan {
         return alignedLength > 0 && offset / PAGE != (offset + alignedLength - 1) / PAGE;
     }
 
-    /** A mapped segment file; closing unmaps it. */
+    /**
+     * A segment file read whole into memory with positional {@link FileChannel} reads (no mapping: an I/O error is
+     * an {@link IOException} with its cause, never a SIGBUS); closing frees the buffer.
+     */
     static final class Mapped implements AutoCloseable {
         final File file;
         final int length;
         final UnsafeBuffer buffer;
-        private final MappedByteBuffer mapped;
+        private final ByteBuffer bytes;
 
         Mapped(final File file) throws IOException {
             this.file = file;
@@ -101,9 +104,16 @@ final class ArchiveSegmentScan {
                     throw new IOException(file + " is larger than 2 GiB");
                 }
                 length = (int)size;
-                mapped = length == 0 ? null : channel.map(FileChannel.MapMode.READ_ONLY, 0, length);
+                bytes = ByteBuffer.allocateDirect(Math.max(length, 1));
+                bytes.limit(length);
+                while (bytes.hasRemaining()) {
+                    if (channel.read(bytes, bytes.position()) < 0) {
+                        BufferUtil.free(bytes);
+                        throw new IOException(file + " ended at " + bytes.position() + " of " + length + " bytes");
+                    }
+                }
             }
-            buffer = mapped == null ? new UnsafeBuffer(new byte[0]) : new UnsafeBuffer(mapped);
+            buffer = new UnsafeBuffer(bytes, 0, Math.max(length, 1));
         }
 
         int frameLength(final int offset) {
@@ -232,9 +242,7 @@ final class ArchiveSegmentScan {
 
         @Override
         public void close() {
-            if (mapped != null) {
-                IoUtil.unmap(mapped);
-            }
+            BufferUtil.free(bytes);
         }
     }
 

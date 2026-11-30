@@ -47,11 +47,19 @@ public final class ArchiveLossAck {
                         + " malformed (" + detail + ")";
             }
             final StringBuilder at = new StringBuilder();
+            final StringBuilder ends = new StringBuilder();
             for (final String cut : cuts) {
                 final String c = ArchiveBoot.token(cut, "cut_position");
-                at.append(at.length() == 0 ? "" : ", ").append(c == null ? "?" : c);
+                if (c != null) {
+                    at.append(at.length() == 0 ? "" : ", ").append(c);
+                } else {
+                    ends.append(ends.length() == 0 ? "" : ", ").append(ArchiveBoot.token(cut, "end_position"));
+                }
             }
-            return "rejoined after host restart with possible loss of acknowledged data; cut at " + at;
+            return "rejoined after host restart with possible loss of acknowledged data;"
+                    + (at.length() > 0 ? " cut at " + at : "")
+                    + (at.length() > 0 && ends.length() > 0 ? ";" : "")
+                    + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "");
         }
     }
 
@@ -121,8 +129,21 @@ public final class ArchiveLossAck {
                 ArchiveKvFile.syncDirectory(archiveDir.toPath());
             }
         }
+        final String key = identity(cut);
+        for (int i = 1; i < lines.size(); i++) {
+            if (identity(lines.get(i).substring("cut=".length())).equals(key)) {
+                return; // already flagged (a rerun after a crash raises the same cut again)
+            }
+        }
         lines.add("cut=" + cut.replace('\n', ' '));
         ArchiveKvFile.writeDurable(file, ArchiveKvFile.seal(lines));
+    }
+
+    /** One loss per recording and position: {@code recording} with its {@code cut_position} or {@code end_position}. */
+    private static String identity(final String cut) {
+        final String c = ArchiveBoot.token(cut, "cut_position");
+        return ArchiveBoot.token(cut, "recording") + (c != null ? " cut " + c
+                : " end " + ArchiveBoot.token(cut, "end_position"));
     }
 
     /** A refused acknowledgement: nothing was changed. */
@@ -148,10 +169,18 @@ public final class ArchiveLossAck {
             throw new Refusal("the pending loss flag " + file + " is malformed (" + e.getMessage() + "); it is not"
                     + " acknowledged by this tool: copy it aside and review it by hand");
         }
-        ArchiveKvFile.appendDurable(file, "acked_by=" + clean(operator) + "\nacked_at_epoch_ms=" + nowMs + "\nnote="
-                + clean(note) + "\n");
+        // the acked copy is written whole (temp, fsync, rename) and only then the pending file is moved aside, so a
+        // crash leaves the pending flag as it was (still raised, acknowledgeable again), never a half-edited one
+        final byte[] original = Files.readAllBytes(file);
+        final byte[] ack = ("acked_by=" + clean(operator) + "\nacked_at_epoch_ms=" + nowMs + "\nnote=" + clean(note)
+                + "\n").getBytes(StandardCharsets.US_ASCII);
+        final byte[] content = new byte[original.length + ack.length];
+        System.arraycopy(original, 0, content, 0, original.length);
+        System.arraycopy(ack, 0, content, original.length, ack.length);
         final Path acked = archiveDir.toPath().resolve(ACKED_PREFIX + nowMs);
-        Files.move(file, acked, StandardCopyOption.ATOMIC_MOVE);
+        ArchiveKvFile.writeDurable(acked, content);
+        Files.move(file, archiveDir.toPath().resolve(ACKED_PREFIX + nowMs + ".pending"),
+                StandardCopyOption.ATOMIC_MOVE);
         ArchiveKvFile.syncDirectory(archiveDir.toPath());
         return acked;
     }

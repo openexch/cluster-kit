@@ -83,12 +83,27 @@ public class HostRestartControlsTest {
 
     @Test
     public void laterSegmentFilesKept() throws Exception {
-        segs.get(2).losePageInside(2);
+        final int at = segs.get(2).losePageInside(2);
         writeAllAndRestartHost();
         a.seams.keepLaterSegments = true;
         assertEquals(1, a.prepare().hostRestartCuts());
-        assertTrue("later segment files survived: the next roll-over would find 'segment file already exists'",
-                segs.get(3).file().exists());
+        assertTrue("later segment files survived", segs.get(3).file().exists());
+        // a follower extends the cut log from the cut; its first roll-over meets the surviving file
+        final long cut = 2L * a.segment + at;
+        final List<String> errors = a.extend(id, cut, 3L * a.segment - cut + 8192);
+        assertTrue("segment file already exists: " + errors,
+                errors.stream().anyMatch(e -> e.contains("segment file already exists")));
+    }
+
+    @Test
+    public void laterSegmentFilesDeletedTheExtensionRollsOver() throws Exception {
+        final int at = segs.get(2).losePageInside(2);
+        writeAllAndRestartHost();
+        assertEquals(1, a.prepare().hostRestartCuts());
+        final long cut = 2L * a.segment + at;
+        final List<String> errors = a.extend(id, cut, 3L * a.segment - cut + 8192);
+        assertTrue("no archive error on the roll-over: " + errors, errors.isEmpty());
+        assertTrue(segs.get(3).file().exists());
     }
 
     @Test
@@ -105,9 +120,10 @@ public class HostRestartControlsTest {
         }
         a.seams.stopBeforeErase = false;
         a.seams.crashAfterStep = 0;
-        a.prepare();
         assertTrue("later segment files survived a crash: the stop removed the recording from selection",
                 segs.get(3).file().exists());
+        // the stale-catalog rule (a stop with a segment file above it) still keeps such a member out
+        assertEquals("HOST_RESTART_CATALOG_STALE", a.refused().reason());
     }
 
     @Test

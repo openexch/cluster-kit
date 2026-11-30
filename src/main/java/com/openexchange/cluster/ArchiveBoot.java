@@ -73,6 +73,15 @@ import java.util.regex.Pattern;
  *   <li>Writes the host state file with this boot id and returns the {@link TailReport}.</li>
  * </ol>
  *
+ * <p>After a host restart at an effective level 0 the loss flag is raised for every active recording, also when
+ * nothing was found to cut (a lost suffix reads as a clean end), and the end position is checked like a cut. A stopped
+ * recording whose catalog stop is older than the data on disk is refused ({@code HOST_RESTART_CATALOG_STALE}).</p>
+ *
+ * <p><b>Never run {@code ArchiveTool verify} on a member's archive.</b> After a cut at a segment base the segment at
+ * the stop is deleted (as Aeron's own truncate does); verify calls that stop an invariant violation and marks the
+ * recording INVALID, although Aeron launches it. Its "y" answer also removes a complete last frame that may be
+ * committed. Every refusal here names its own manual step instead.</p>
+ *
  * <p>Every refusal is an {@link Refused} (exit {@link EngineLifecycle#EXIT_CONFIG}) with one
  * {@code [ARCHIVE-TAIL] REFUSED} line naming the reason, the values and the manual step; files are unchanged by a
  * refusal (every decision is taken before the first write). An I/O error keeps its meaning (exit 1).</p>
@@ -166,7 +175,8 @@ public final class ArchiveBoot {
                     + " member; check the disk and the recorded sync level";
             case "HOST_RESTART_SNAPSHOT_DAMAGED", "HOST_RESTART_CUT_BELOW_SNAPSHOT", "HOST_RESTART_CUT_BELOW_TERM_BASE",
                  "HOST_RESTART_CUT_BELOW_PEER_LOG_START", "HOST_RESTART_CUT_UNSUPPORTED_KIND",
-                 "HOST_RESTART_JOURNAL_GAP", "HOST_RESTART_CUT_BELOW_LEADER_LOG_START" -> "reseed this member";
+                 "HOST_RESTART_JOURNAL_GAP", "HOST_RESTART_CUT_BELOW_LEADER_LOG_START", "HOST_RESTART_CATALOG_STALE" ->
+                    "reseed this member";
             case "ARCHIVE_CHECKSUM_CONFIG" -> "remove the Aeron replay checksum property; replay checksums stay off";
             default -> "not a process-kill tail: copy the directory aside as evidence, restore this member (empty"
                     + " member directory, then rejoin or restore per the member-restore runbook); if a majority"
@@ -263,6 +273,8 @@ public final class ArchiveBoot {
         boolean markerGuardOff;
         /** Throw after step 1, 2 or 3 of a repair (intent and evidence, erase, later segments deleted). */
         int crashAfterStep;
+        /** Throw in the middle of the erase (M1), after half of the range was zeroed. */
+        boolean crashInsideErase;
         boolean bootIdIgnored;
         boolean cutWithoutLostPage;
         boolean keepLaterSegments;
@@ -427,6 +439,11 @@ public final class ArchiveBoot {
                         startTimestamp, stopTimestamp, startPosition, stopPosition, initialTermId, segmentFileLength,
                         termBufferLength, mtuLength, sessionId, streamId, strippedChannel, originalChannel,
                         sourceIdentity) -> stop[0] = stopPosition);
+                if (stop[0] == ArchiveCatalogFile.NULL_POSITION) {
+                    // the consensus module or the backup already extended the recording from the repaired stop: an
+                    // extension is accepted by Aeron only when it joins exactly at the stop, so the stop held
+                    continue;
+                }
                 if (stop[0] != e.getValue()) {
                     throw new IllegalStateException(LOG + " FATAL recording " + e.getKey() + " has stop " + stop[0]
                             + " after launch, the repair computed " + e.getValue());
@@ -734,6 +751,7 @@ public final class ArchiveBoot {
                             + " verify=" + durability.hostRestartVerify().text() + " min_segments="
                             + durability.hostRestartMinSegments());
                     checkSnapshotSet();
+                    checkCatalogFresh();
                 }
                 for (final ArchiveCatalogFile.Descriptor d : catalog.descriptors()) {
                     if (!(d.active() || (seams.selectStopped && d.valid()))) {
@@ -744,6 +762,8 @@ public final class ArchiveBoot {
                             : tailPlan(d);
                     if (p.cut) {
                         checkCutAllowed(p);
+                    } else if (p.hostLevel0) {
+                        checkPositionAllowed(p, p.endPosition, "end_position");
                     }
                     plans.add(p);
                 }
@@ -760,9 +780,12 @@ public final class ArchiveBoot {
         return r;
     }
 
-    private boolean hasSegmentFiles() {
+    private boolean hasSegmentFiles() throws IOException {
         final String[] names = dir.list();
-        if (names != null) {
+        if (names == null) {
+            throw new IOException("the archive directory " + dir + " cannot be listed");
+        }
+        {
             for (final String n : names) {
                 if (n.endsWith(ArchiveSegmentScan.SUFFIX)) {
                     return true;
@@ -919,6 +942,10 @@ public final class ArchiveBoot {
         long bytesRemoved;
         String extra = "";
         boolean verified;
+        /** Judged after a host restart at effective level 0: the loss flag is raised whatever the outcome. */
+        boolean hostLevel0;
+        /** Where the log of this recording ends after this boot (the cut, or the end of the walk). */
+        long endPosition = -1;
         int verifiedSegments;
         long verifiedBytes;
         long verifyMs;
@@ -933,7 +960,7 @@ public final class ArchiveBoot {
         return k != null ? k : "other";
     }
 
-    private NavigableMap<Long, File> segmentsOf(final ArchiveCatalogFile.Descriptor d) {
+    private NavigableMap<Long, File> segmentsOf(final ArchiveCatalogFile.Descriptor d) throws IOException {
         try {
             return ArchiveSegmentScan.segments(dir, d.recordingId());
         } catch (final ArchiveSegmentScan.BadName e) {
@@ -952,6 +979,7 @@ public final class ArchiveBoot {
     private Plan tailPlan(final ArchiveCatalogFile.Descriptor d) throws IOException {
         final Plan p = newPlan(d);
         final NavigableMap<Long, File> segs = segmentsOf(d);
+        p.endPosition = d.startPosition();
         if (segs.isEmpty()) {
             p.cls = "EMPTY";
             return p;
@@ -963,6 +991,7 @@ public final class ArchiveBoot {
         final long size = file.length();
         if (size == 0) {
             p.cls = "EMPTY";
+            p.endPosition = Math.max(base, d.startPosition());
             return p;
         }
         if (size != d.segmentFileLength()) {
@@ -987,6 +1016,7 @@ public final class ArchiveBoot {
         if (w.nonZeroAfterEnd >= 0 && !seams.zeroTailCheckOff) {
             throw refuse("DATA_AFTER_TAIL", at + " walk_end=" + w.end + " first_non_zero=" + w.nonZeroAfterEnd);
         }
+        p.endPosition = base + w.end;
         if (w.frames == 0) {
             p.cls = "EMPTY";
             return;
@@ -1020,6 +1050,7 @@ public final class ArchiveBoot {
                     + " crc_computed=" + hex(w.lastCrcComputed));
         }
         p.cls = "TORN";
+        p.endPosition = base + last;
         p.eraseFrom = last;
         p.tailRepair = true;
         p.evidence.add(new Range(p.segment, last, end));
@@ -1065,9 +1096,11 @@ public final class ArchiveBoot {
     /** After a host restart at effective level 0: verify the window, cut at the first lost write. */
     private Plan hostPlanLevel0(final ArchiveCatalogFile.Descriptor d, final HostState previous) throws IOException {
         final Plan p = newPlan(d);
+        p.hostLevel0 = true;
         final NavigableMap<Long, File> segs = segmentsOf(d);
         if (segs.isEmpty()) {
             p.cls = "EMPTY";
+            p.endPosition = d.startPosition();
             return p;
         }
         final long segLen = d.segmentFileLength();
@@ -1118,6 +1151,7 @@ public final class ArchiveBoot {
         final long ms = (System.nanoTime() - t0) / 1_000_000;
         if (damage == Long.MAX_VALUE) {
             final Plan tail = tailPlan(d);
+            tail.hostLevel0 = true;
             tail.verified = true;
             tail.verifiedSegments = verified;
             tail.verifiedBytes = bytes;
@@ -1203,6 +1237,7 @@ public final class ArchiveBoot {
         p.cut = true;
         p.flag = flag;
         p.cutPosition = c;
+        p.endPosition = c;
         p.stop = c;
         p.expectedStop = c;
         long previousEnd = c;
@@ -1253,16 +1288,26 @@ public final class ArchiveBoot {
         if (CONTINUITY_KINDS.contains(p.kind) && !options.continuityProven.contains(p.kind)) {
             throw refuse("HOST_RESTART_CUT_UNSUPPORTED_KIND", at);
         }
+        checkPositionAllowed(p, p.cutPosition, "cut_position");
+    }
+
+    /**
+     * For the member's log recording: where its log ends after this boot (a cut, or the end found after a host
+     * restart at level 0, which may already miss a lost suffix) must not be below the newest snapshot, the last term
+     * base or every peer's log start.
+     */
+    private void checkPositionAllowed(final Plan p, final long position, final String name) {
+        final String at = "recording=" + p.d.recordingId() + " kind=" + p.kind + " " + name + "=" + position;
         if (!role.member() || options.clusterDir == null || !logRecording(p.d)) {
             return;
         }
         try (RecordingLog recordingLog = new RecordingLog(options.clusterDir, false)) {
             final RecordingLog.Entry snapshot = recordingLog.getLatestSnapshot(ConsensusModule.Configuration.SERVICE_ID);
-            if (snapshot != null && p.cutPosition < snapshot.logPosition) {
+            if (snapshot != null && position < snapshot.logPosition) {
                 throw refuse("HOST_RESTART_CUT_BELOW_SNAPSHOT", at + " snapshot_log_position=" + snapshot.logPosition);
             }
             final RecordingLog.Entry term = recordingLog.findLastTerm();
-            if (term != null && p.cutPosition < term.termBaseLogPosition) {
+            if (term != null && position < term.termBaseLogPosition) {
                 throw refuse("HOST_RESTART_CUT_BELOW_TERM_BASE", at + " term_base_log_position="
                         + term.termBaseLogPosition + " leadership_term_id=" + term.leadershipTermId);
             }
@@ -1273,7 +1318,7 @@ public final class ArchiveBoot {
                 boolean allAbove = true;
                 final StringBuilder list = new StringBuilder();
                 for (final long s : starts) {
-                    allAbove &= s > p.cutPosition;
+                    allAbove &= s > position;
                     list.append(list.length() == 0 ? "" : ",").append(s);
                 }
                 if (allAbove) {
@@ -1290,6 +1335,43 @@ public final class ArchiveBoot {
         try (RecordingLog recordingLog = new RecordingLog(options.clusterDir, false)) {
             final long id = recordingLog.findLastTermRecordingId();
             return id >= 0 ? id == d.recordingId() : "log".equals(kindOf(d));
+        }
+    }
+
+    /**
+     * After a host restart: the catalog itself may have lost writes (it is forced only above level 0). A stopped
+     * recording whose stop is older than its data on disk (non-zero bytes at or after the stop, or a segment file
+     * above the stop's segment) would boot with a stop that hides recorded log: refused, read only.
+     */
+    private void checkCatalogFresh() throws IOException {
+        for (final ArchiveCatalogFile.Descriptor d : catalog.descriptors()) {
+            if (!d.valid() || d.stopPosition() == ArchiveCatalogFile.NULL_POSITION) {
+                continue;
+            }
+            final NavigableMap<Long, File> segs = segmentsOf(d);
+            if (segs.isEmpty()) {
+                continue;
+            }
+            final long segLen = d.segmentFileLength();
+            final long startTermBase = d.startPosition() - (d.startPosition() & (d.termBufferLength() - 1));
+            final long stopBase = startTermBase + ((d.stopPosition() - startTermBase) / segLen) * segLen;
+            final String at = "recording=" + d.recordingId() + " kind=" + kindOf(d) + " stop=" + d.stopPosition();
+            if (segs.lastKey() > stopBase) {
+                throw refuse("HOST_RESTART_CATALOG_STALE", at + " segment_file_above_stop="
+                        + segs.lastEntry().getValue().getName());
+            }
+            final File file = segs.get(stopBase);
+            if (file == null || file.length() == 0) {
+                continue;
+            }
+            try (ArchiveSegmentScan.Mapped m = new ArchiveSegmentScan.Mapped(file)) {
+                final int from = (int)(d.stopPosition() - stopBase);
+                final int nonZero = from < m.length ? m.firstNonZero(from, m.length) : -1;
+                if (nonZero >= 0) {
+                    throw refuse("HOST_RESTART_CATALOG_STALE", at + " segment=" + file.getName()
+                            + " data_after_stop_at=" + (stopBase + nonZero));
+                }
+            }
         }
     }
 
@@ -1349,6 +1431,15 @@ public final class ArchiveBoot {
     private void execute(final Plan p, final HostState previous) throws IOException {
         final ArchiveCatalogFile.Descriptor d = p.d;
         report.classes.put(d.recordingId(), p.cls);
+        if (p.hostLevel0 && !p.cut && !seams.flagOff) {
+            // nothing was found to cut, but a lost suffix reads as a clean end: the loss stays possible, so loud
+            ArchiveLossAck.raise(dir, "recording=" + d.recordingId() + " kind=" + p.kind + " end_position="
+                    + p.endPosition + " boot_id_before=" + previous.bootId + " boot_id_now=" + bootId
+                    + " at_epoch_ms=" + options.clock.getAsLong());
+            log.accept(HOST_LOG + " FLAGGED archive=" + role.text() + " recording=" + d.recordingId() + " kind="
+                    + p.kind + " end_position=" + p.endPosition + ": rejoining after a host restart at sync level 0;"
+                    + " a lost suffix of acknowledged log cannot be seen");
+        }
         if (p.verified) {
             report.verifications.merge(p.kind, 1L, Long::sum);
             log.accept(HOST_LOG + " VERIFIED archive=" + role.text() + " recording=" + d.recordingId() + " kind="
@@ -1366,13 +1457,22 @@ public final class ArchiveBoot {
         // (1) intent and evidence, both durable before the first byte is touched
         final String evidence = writeEvidence(p);
         appendRecord(p, "intent", event, evidence);
+        if (p.cut && p.flag && !seams.flagOff) {
+            // raised before the first destructive step: a crash from here on cannot lose it
+            ArchiveLossAck.raise(dir, cutLine(p.d.recordingId(), p.kind, p.cutPosition, p.previousEnd,
+                    p.bytesRemoved, previous.bootId));
+        }
         crash(1);
         if (seams.stopBeforeErase && p.stop >= 0) {
             writeStop(p);
         }
         // (2) erase (M1)
         if (p.eraseFrom >= 0) {
-            erase(p.segment, p.eraseFrom, d.segmentFileLength());
+            erase(p.segment, p.eraseFrom, d.segmentFileLength(), seams.crashInsideErase
+                    ? () -> {
+                        throw new SimulatedCrash(2);
+                    }
+                    : null);
         }
         if (p.deleteSegment != null) {
             Files.deleteIfExists(p.deleteSegment.toPath());
@@ -1412,12 +1512,6 @@ public final class ArchiveBoot {
                     + " cut_position=" + p.cutPosition + " previous_end=" + p.previousEnd + " bytes_removed="
                     + p.bytesRemoved + " segments_deleted=" + deleted(p).size() + " effective_sync_level=0"
                     + p.extra + " " + evidence);
-            if (!seams.flagOff) {
-                ArchiveLossAck.raise(dir, "recording=" + d.recordingId() + " kind=" + p.kind + " cut_position="
-                        + p.cutPosition + " previous_end=" + p.previousEnd + " bytes_removed=" + p.bytesRemoved
-                        + " boot_id_before=" + previous.bootId + " boot_id_now=" + bootId + " at_epoch_ms="
-                        + options.clock.getAsLong());
-            }
         }
         final String action = p.cut ? "cut " + p.cutPosition
                 : p.eraseFrom >= 0 ? "zeroed " + (p.segmentBase + p.eraseFrom) + "-" + (p.segmentBase + p.eraseFrom
@@ -1425,6 +1519,13 @@ public final class ArchiveBoot {
                 : "stop-set " + p.stop;
         log.accept(line(p, action) + (p.tailRepair || p.cut ? p.extra + " " + evidence : ""));
         completePendingIntents(p, "rerun");
+    }
+
+    private String cutLine(final long recordingId, final String kind, final long cut, final long previousEnd,
+                           final long removed, final String bootIdBefore) {
+        return "recording=" + recordingId + " kind=" + kind + " cut_position=" + cut + " previous_end=" + previousEnd
+                + " bytes_removed=" + removed + " boot_id_before=" + bootIdBefore + " boot_id_now=" + bootId
+                + " at_epoch_ms=" + options.clock.getAsLong();
     }
 
     private void crash(final int step) {
@@ -1440,13 +1541,36 @@ public final class ArchiveBoot {
                 + (p.expectedStop >= 0 ? p.expectedStop : -1) + " action=" + action;
     }
 
-    /** M1: Aeron's own erase: truncate at {@code from}, one zero byte at the last offset, force. */
-    static void erase(final File segment, final int from, final int segmentLength) throws IOException {
+    /**
+     * M1: zero {@code [from, segmentLength)} in place, then force. The bytes read the same as after Aeron's own erase
+     * (truncate, then one byte at the end), but the file never changes size, so a crash in the middle leaves a file
+     * of full length that the next boot erases again.
+     */
+    static void erase(final File segment, final int from, final int segmentLength, final Runnable midway)
+            throws IOException {
+        final ByteBuffer zeros = ByteBuffer.allocateDirect(1 << 20);
         try (FileChannel channel = FileChannel.open(segment.toPath(), StandardOpenOption.READ,
                 StandardOpenOption.WRITE)) {
-            channel.truncate(from);
-            ArchiveKvFile.writeFully(channel, ByteBuffer.wrap(new byte[1]), segmentLength - 1L);
+            final long half = from + (segmentLength - (long)from) / 2;
+            zeroRange(channel, zeros, from, half);
+            if (midway != null) {
+                channel.force(true);
+                midway.run();
+            }
+            zeroRange(channel, zeros, half, segmentLength);
             channel.force(true);
+        } finally {
+            org.agrona.BufferUtil.free(zeros);
+        }
+    }
+
+    private static void zeroRange(final FileChannel channel, final ByteBuffer zeros, final long from, final long to)
+            throws IOException {
+        for (long at = from; at < to; ) {
+            zeros.clear().limit((int)Math.min(zeros.capacity(), to - at));
+            while (zeros.hasRemaining()) {
+                at += channel.write(zeros, at);
+            }
         }
     }
 
@@ -1502,7 +1626,9 @@ public final class ArchiveBoot {
             sb.append(p.extra.replace('\n', ' '));
         }
         if (p.cut) {
-            sb.append(" host_restart=").append(report.hostRestart ? 1 : 0)
+            sb.append(" flag=").append(p.flag && !seams.flagOff ? 1 : 0)
+                    .append(" previous_end=").append(p.previousEnd)
+                    .append(" host_restart=").append(report.hostRestart ? 1 : 0)
                     .append(" effective_sync_level=").append(report.effectiveLevel)
                     .append(" cut_position=").append(p.cutPosition)
                     .append(" bytes_removed=").append(p.bytesRemoved)
@@ -1539,7 +1665,7 @@ public final class ArchiveBoot {
         if (!Files.exists(file)) {
             return;
         }
-        final Map<String, Long> open = new LinkedHashMap<>();
+        final Map<String, String> open = new LinkedHashMap<>();
         for (final String line : Files.readAllLines(file, StandardCharsets.US_ASCII)) {
             final String event = token(line, "event");
             final String phase = token(line, "phase");
@@ -1548,13 +1674,27 @@ public final class ArchiveBoot {
                 continue;
             }
             if (phase.equals("intent")) {
-                open.put(event, Long.parseLong(recording));
+                open.put(event, line);
             } else if (phase.equals("done")) {
                 open.remove(event);
             }
         }
-        for (final Map.Entry<String, Long> e : open.entrySet()) {
-            pendingIntents.computeIfAbsent(e.getValue(), k -> new ArrayList<>()).add(e.getKey());
+        for (final Map.Entry<String, String> e : open.entrySet()) {
+            final String line = e.getValue();
+            final long recording = Long.parseLong(token(line, "recording"));
+            pendingIntents.computeIfAbsent(recording, k -> new ArrayList<>()).add(e.getKey());
+            // a host-restart cut that crashed before its completion: whatever the files show now, the loss stays
+            // flagged at the position the cut chose (raise ignores a cut it already holds)
+            final String cut = token(line, "cut_position");
+            if ("1".equals(token(line, "flag")) && cut != null) {
+                if (!seams.flagOff) {
+                    ArchiveLossAck.raise(dir, "recording=" + recording + " kind=" + token(line, "kind")
+                            + " cut_position=" + cut + " previous_end=" + token(line, "previous_end")
+                            + " bytes_removed=" + token(line, "bytes_removed") + " boot_id_now=" + token(line, "boot_id")
+                            + " completed_by=file_state at_epoch_ms=" + options.clock.getAsLong());
+                }
+                report.cutPositions.put(recording, Long.parseLong(cut));
+            }
         }
     }
 

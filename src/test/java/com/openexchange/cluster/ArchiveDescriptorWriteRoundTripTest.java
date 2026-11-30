@@ -38,6 +38,10 @@ public class ArchiveDescriptorWriteRoundTripTest {
     }
 
     private void writeStopAndCheck(final long id, final long stop) throws Exception {
+        writeStopAndCheck(id, stop, true);
+    }
+
+    private void writeStopAndCheck(final long id, final long stop, final boolean verifyAccepts) throws Exception {
         final ArchiveCatalogFile.Descriptor d = ArchiveCatalogFile.read(a.dir).byId(id);
         ArchiveCatalogFile.writeStop(a.dir, d, stop, 1_764_000_000_000L);
 
@@ -58,6 +62,14 @@ public class ArchiveDescriptorWriteRoundTripTest {
         final boolean ok = ArchiveTool.verify(new PrintStream(verified, true, StandardCharsets.UTF_8), a.dir,
                 EnumSet.of(ArchiveTool.VerifyOption.APPLY_CHECKSUM, ArchiveTool.VerifyOption.VERIFY_ALL_SEGMENT_FILES),
                 "CRC-32C", f -> false);
+        if (!verifyAccepts) {
+            // the state a cut at a segment base leaves (the segment at the stop deleted, as Aeron's own truncate
+            // does): ArchiveTool verify calls the stop past the last segment an invariant violation and marks the
+            // recording INVALID. Archive.launch accepts it. Hence: never run ArchiveTool verify on a member.
+            assertTrue(verified.toString(StandardCharsets.UTF_8), !ok
+                    && verified.toString(StandardCharsets.UTF_8).contains("exceed max segment file position"));
+            return;
+        }
         assertTrue(verified.toString(StandardCharsets.UTF_8), ok);
         assertEquals(RecordingState.VALID.value(), CatalogFixture.state(a.dir, id));
         assertEquals(stop, a.stopOf(id));
@@ -79,8 +91,7 @@ public class ArchiveDescriptorWriteRoundTripTest {
         final ArchiveTestSupport.Segment s = a.segment(id, 0, 0);
         s.fill(3000);
         s.write();
-        a.segment(id, a.segment, 0).write(); // the next segment, preallocated and empty
-        writeStopAndCheck(id, a.segment);
+        writeStopAndCheck(id, a.segment, false); // no file at the stop: the state after a cut at a segment base
     }
 
     @Test

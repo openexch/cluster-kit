@@ -99,7 +99,10 @@ public class HostRestartWindowTest {
         assertEquals(1, r.hostRestartVerifications());
         assertTrue(a.lines.toString(), a.lines.toString().contains("[ARCHIVE-HOST-RESTART] VERIFIED archive=staging"
                 + " recording=" + id + " kind=log segments=2"));
-        assertFalse(ArchiveLossAck.status(a.dir).pending());
+        // nothing to cut, but after a host restart at level 0 a lost suffix reads as a clean end: still flagged
+        final ArchiveLossAck.Status flag = ArchiveLossAck.status(a.dir);
+        assertTrue(flag.pending());
+        assertTrue(flag.healthText(), flag.healthText().contains("log ends at "));
     }
 
     @Test
@@ -116,9 +119,8 @@ public class HostRestartWindowTest {
         segs.get(4).zero(frame - frame % 4096, frame - frame % 4096 + 4096);
         writeAll();
         final ArchiveBoot.TailReport r = a.prepare();
-        // the zeroed page holds the start of frame 1 or the end of frame 0; the cut is the first frame it touches
-        final int first = segs.get(4).frames.get(0);
-        final long c = r.cutPositions().get(id);
-        assertTrue("cut " + c + " at frame 0 or frame 1", c == pos(4, first) || c == pos(4, frame));
+        // the zeroed page [8192, 12288) holds the end of frame 0 and the header of frame 1: frame 0's CRC fails and
+        // it has a zero page within it, so it is the first damage
+        assertEquals(java.util.Map.of(id, pos(4, segs.get(4).frames.get(0))), r.cutPositions());
     }
 }

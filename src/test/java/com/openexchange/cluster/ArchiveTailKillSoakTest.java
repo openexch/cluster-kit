@@ -84,6 +84,8 @@ public class ArchiveTailKillSoakTest {
             }
         }
         System.out.println("[SOAK] " + kills + " kills, classes " + seen);
+        assertTrue("the kills produced no torn tail, so the repair was never exercised: " + seen,
+                seen.getOrDefault("TORN", 0) > 0);
     }
 
     private static List<String> childCommand(final ArchiveTestSupport a) {

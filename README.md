@@ -574,10 +574,17 @@ the start is refused with a named reason (exit 78, one
    stays flagged (`oe-host-restart-loss.pending`,
    `<prefix>_archive_host_restart_loss_unacked 1`) until an operator runs
    `java -cp <kit> com.openexchange.cluster.ArchiveLossAck <archiveDir> --operator <name> --note <text>`.
-   A cut below the newest snapshot, below the last term base, below every peer's
-   log start, on a journal whose continuity the engine has not shown, or damage
-   that is not a lost write, is refused instead. At level 1 or 2 only the one
-   unforced block may be cut, without a flag.
+   The flag is raised on every such host restart, also when nothing was found to
+   cut: a lost suffix reads as a clean end. A cut or an end below the newest
+   snapshot, below the last term base or below every peer's log start, a cut on a
+   journal whose continuity the engine has not shown, damage that is not a lost
+   write, or a catalog stop older than the data on disk is refused instead. At
+   level 1 or 2 only the one unforced block may be cut, without a flag.
+
+Never run `ArchiveTool verify` on a member's archive: after a cut at a segment
+base it reports the stop as an invariant violation and marks the recording
+INVALID (Aeron launches it), and its "y" answer removes a complete last frame
+that may be committed. Every refusal names its own manual step instead.
 
 The engine keeps the returned `TailReport` for the life of the process (it holds
 the lock), calls `verifyAfterLaunch` once the archive runs, adds

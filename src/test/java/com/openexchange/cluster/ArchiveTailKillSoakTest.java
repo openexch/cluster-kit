@@ -47,11 +47,13 @@ public class ArchiveTailKillSoakTest {
         final int kills = Integer.getInteger(KILLS, 0);
         Assume.assumeTrue("soak: set -D" + KILLS + "=<kills>", kills > 0);
         final Map<String, Integer> seen = new TreeMap<>();
-        try (ArchiveTestSupport a = new ArchiveTestSupport()) {
-            a.term = 16 * 1024 * 1024;
-            a.segment = 64 * 1024 * 1024;
-            a.firstBoot();
-            for (int i = 0; i < kills; i++) {
+        // one fresh archive per kill, deleted after it: the child records at full speed, and one directory for
+        // all kills fills the disk (the recorder then stops its recording on ENOSPC)
+        for (int i = 0; i < kills; i++) {
+            try (ArchiveTestSupport a = new ArchiveTestSupport()) {
+                a.term = 16 * 1024 * 1024;
+                a.segment = 64 * 1024 * 1024;
+                a.firstBoot();
                 final Path out = a.root.toPath().resolve("child-" + i + ".log");
                 final Process p = new ProcessBuilder(childCommand(a)).redirectErrorStream(true)
                         .redirectOutput(out.toFile()).start();
@@ -75,7 +77,14 @@ public class ArchiveTailKillSoakTest {
                 a.lines.clear();
                 final ArchiveBoot.TailReport r = a.prepare();
                 final String cls = r.classes().get(recording);
-                assertTrue("kill " + i + " class " + cls + ": " + a.lines, cls != null && ACCEPTED.contains(cls));
+                if (cls == null) {
+                    final ArchiveCatalogFile.Descriptor d = ArchiveCatalogFile.read(a.dir).byId(recording);
+                    final List<String> childLines = Files.readAllLines(out);
+                    throw new AssertionError("kill " + i + ": recording " + recording + " not selected, descriptor "
+                            + d + ", free bytes " + a.dir.getUsableSpace() + ", child log tail "
+                            + childLines.subList(Math.max(0, childLines.size() - 15), childLines.size()));
+                }
+                assertTrue("kill " + i + " class " + cls + ": " + a.lines, ACCEPTED.contains(cls));
                 seen.merge(cls, 1, Integer::sum);
                 assertNull(a.bootAeron());
                 final long stop = a.stopOf(recording);

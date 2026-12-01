@@ -2,7 +2,7 @@
 package com.openexchange.cluster.time;
 
 import com.openexchange.cluster.EngineLifecycle;
-import io.aeron.cluster.MillisecondClusterClock;
+import io.aeron.cluster.service.ClusterClock;
 import org.junit.Test;
 
 import java.util.HashMap;
@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -39,32 +40,34 @@ public class ClusterTimeUnitSettingTest {
     }
 
     @Test
-    public void millisecondsParsesAndBuildsTheMillisecondClock() {
-        final ClusterTimeUnitSetting s = parse(env("ms"), Map.of());
-        assertSame(TimeUnit.MILLISECONDS, s.unit());
-        assertEquals("ms", s.text());
-        assertSame(ClusterTime.of(TimeUnit.MILLISECONDS), s.clusterTime());
-        assertTrue(s.newClock() instanceof MillisecondClusterClock);
-        assertSame(TimeUnit.MILLISECONDS, s.newClock().timeUnit());
+    public void microsecondsParsesAndBuildsTheMicrosecondClock() {
+        final ClusterTimeUnitSetting s = parse(env("us"), Map.of());
+        assertSame(TimeUnit.MICROSECONDS, s.unit());
+        assertEquals("us", s.text());
+        assertSame(ClusterTime.of(TimeUnit.MICROSECONDS), s.clusterTime());
+        final ClusterClock clock = s.newClock();
+        assertTrue(clock.getClass().getName(), clock instanceof MicrosecondClusterClock);
+        assertSame(TimeUnit.MICROSECONDS, clock.timeUnit());
+        assertNotSame("a new clock per call", clock, s.newClock());
     }
 
     @Test
     public void thePropertyIsReadWhenTheVariableIsAbsent() {
-        final ClusterTimeUnitSetting s = parse(Map.of(), Map.of(ClusterTimeUnitSetting.PROP, "ms"));
-        assertSame(TimeUnit.MILLISECONDS, s.unit());
+        final ClusterTimeUnitSetting s = parse(Map.of(), Map.of(ClusterTimeUnitSetting.PROP, "us"));
+        assertSame(TimeUnit.MICROSECONDS, s.unit());
     }
 
     @Test
     public void theVariableWinsOverTheProperty() {
-        final String text = refused(env("micros"), Map.of(ClusterTimeUnitSetting.PROP, "ms"));
+        final String text = refused(env("micros"), Map.of(ClusterTimeUnitSetting.PROP, "us"));
         assertTrue(text, text.contains("CLUSTER_TIME_UNIT='micros'"));
     }
 
     @Test
     public void absentRefusesNamingTheVariable() {
         final String text = refused(Map.of(), Map.of());
-        assertTrue(text, text.contains("CLUSTER_TIME_UNIT is not set"));
-        assertTrue(text, text.contains("no default"));
+        assertEquals("[CLUSTER-TIME] REFUSED CLUSTER_TIME_UNIT is not set (nor -Dcluster.time.unit): set it to us; it"
+                + " has no default", text);
     }
 
     @Test
@@ -73,25 +76,27 @@ public class ClusterTimeUnitSettingTest {
                 "US", " us"}) {
             final String text = refused(env(bad), Map.of());
             assertTrue(bad + ": " + text, text.contains("CLUSTER_TIME_UNIT='" + bad + "'"));
-            assertTrue(bad + ": " + text, text.contains("expected exactly ms or us"));
+            assertTrue(bad + ": " + text,
+                    text.endsWith("is not a cluster time unit: expected exactly us (lowercase, no whitespace)"));
         }
         final String prop = refused(Map.of(), Map.of(ClusterTimeUnitSetting.PROP, "MS"));
         assertTrue(prop, prop.contains("cluster.time.unit='MS'"));
     }
 
     @Test
-    public void microsecondsParsesThenRefusesInThisBuild() {
-        final String text = refused(env("us"), Map.of());
-        assertTrue(text, text.contains("CLUSTER_TIME_UNIT=us is not supported by this build"));
-        final String viaProp = refused(Map.of(), Map.of(ClusterTimeUnitSetting.PROP, "us"));
-        assertTrue(viaProp, viaProp.contains("CLUSTER_TIME_UNIT=us is not supported by this build"));
+    public void millisecondsParsesThenRefusesInThisBuild() {
+        final String text = refused(env("ms"), Map.of());
+        assertEquals("[CLUSTER-TIME] REFUSED CLUSTER_TIME_UNIT=ms is not supported by this build: cluster time is"
+                + " microseconds; set CLUSTER_TIME_UNIT=us", text);
+        final String viaProp = refused(Map.of(), Map.of(ClusterTimeUnitSetting.PROP, "ms"));
+        assertEquals(text, viaProp);
     }
 
     @Test
     public void aeronClockPropertyRefusesEvenWhenItAgrees() {
         for (final String clock : new String[] {"io.aeron.cluster.MillisecondClusterClock",
-                "io.aeron.cluster.NanosecondClusterClock", ""}) {
-            final String text = refused(env("ms"), Map.of(ClusterTimeUnitSetting.AERON_CLOCK_PROP, clock));
+                "io.aeron.cluster.NanosecondClusterClock", MicrosecondClusterClock.class.getName(), ""}) {
+            final String text = refused(env("us"), Map.of(ClusterTimeUnitSetting.AERON_CLOCK_PROP, clock));
             assertTrue(text, text.contains("-Daeron.cluster.clock='" + clock + "' is set"));
         }
         assertEquals("aeron.cluster.clock", ClusterTimeUnitSetting.AERON_CLOCK_PROP);
@@ -99,10 +104,10 @@ public class ClusterTimeUnitSettingTest {
 
     @Test
     public void mismatchNamesBothUnits() {
-        final ClusterTimeUnitSetting s = parse(env("ms"), Map.of());
-        assertNull(s.mismatch(TimeUnit.MILLISECONDS));
-        assertEquals("[CLUSTER-TIME] log unit MICROSECONDS != configured MILLISECONDS (CLUSTER_TIME_UNIT=ms)",
-                s.mismatch(TimeUnit.MICROSECONDS));
+        final ClusterTimeUnitSetting s = parse(env("us"), Map.of());
+        assertNull(s.mismatch(TimeUnit.MICROSECONDS));
+        assertEquals("[CLUSTER-TIME] log unit MILLISECONDS != configured MICROSECONDS (CLUSTER_TIME_UNIT=us)",
+                s.mismatch(TimeUnit.MILLISECONDS));
         assertTrue(s.mismatch(TimeUnit.NANOSECONDS).startsWith("[CLUSTER-TIME] log unit NANOSECONDS"));
     }
 

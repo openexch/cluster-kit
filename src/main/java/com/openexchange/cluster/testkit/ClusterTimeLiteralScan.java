@@ -28,8 +28,12 @@ import java.util.stream.Stream;
  *   <li>a trigger: a decimal literal that is a multiple of 1000 and at least 1000 ({@code 1_000L}, {@code 60_000},
  *       {@code 86_400_000}; {@link Rule#LITERAL}), a {@code TimeUnit.} conversion ({@link Rule#TIME_UNIT}), or an
  *       identifier matching {@code [A-Z0-9_]*_(MS|SEC|SECONDS|MIN|MINUTES)} ({@link Rule#UNIT_CONSTANT});</li>
- *   <li>a cluster-time name: {@code now}, {@code logTime}, {@code lastLogTime}, {@code timestamp}, {@code deadline},
- *       {@code expiresAt*}, {@code clusterTime}, {@code atMs}, {@code bucket} (whole identifiers);</li>
+ *   <li>a cluster-time name (whole identifiers): {@code now}, {@code logTime}, {@code lastLogTime},
+ *       {@code timestamp}, {@code deadline}, {@code clusterTime}, {@code bucket}, {@code expiresAt*}; the same with a
+ *       unit suffix {@code Ms} or {@code Us} ({@code nowUs}, {@code deadlineMs}, {@code clusterTimeUs}, {@code atMs},
+ *       {@code atUs}); and a camelCase name ending in {@code Deadline}, {@code Timestamp}, {@code LogTime},
+ *       {@code ClusterTime} or {@code At}, with or without that suffix ({@code replaceDeadlineMs},
+ *       {@code meTimestampUs}, {@code appliedClusterTime}, {@code createdAtUs});</li>
  *   <li>an arithmetic or comparison operator;</li>
  * </ul>
  * <p>and the trigger is not an argument of a {@code ClusterTime} conversion ({@code x.millis(..)},
@@ -37,8 +41,9 @@ import java.util.stream.Stream;
  * {@code x.minutes(..)}, {@code x.fromEpochMillis(..)}, {@code ClusterTime.of(..)}).</p>
  *
  * <p>It is a regex scan, not a parser: it over-reports rather than under-reports, and a wall-clock variable that
- * shares a cluster-time name is renamed with its unit ({@code nowNs}, {@code deadlineNs}) rather than allowed. The
- * scaling-invariance tests are the semantic backstop.</p>
+ * shares a cluster-time name is renamed with its nanosecond unit ({@code nowNs}, {@code deadlineNs}) rather than
+ * allowed. A duration name ({@code requestTtlMs}, {@code fallbackMs}) is not a cluster-time name: it is caught where
+ * it meets one. The scaling-invariance tests are the semantic backstop.</p>
  *
  * <p>An allowlist file holds one {@code path:line reason} row per accepted finding ({@code #} starts a comment); the
  * path is relative to the scanned root. A row that matches no finding is itself reported, so the list cannot go
@@ -57,9 +62,11 @@ public final class ClusterTimeLiteralScan {
         }
     }
 
-    private static final Pattern CLUSTER_TIME_NAME = Pattern.compile(
-            "(?<![\\w$])(?:now|logTime|lastLogTime|timestamp|deadline|clusterTime|atMs|bucket|expiresAt[\\w$]*)"
-                    + "(?![\\w$])");
+    private static final Pattern CLUSTER_TIME_NAME = Pattern.compile("(?<![\\w$])(?:"
+            + "now|logTime|lastLogTime|timestamp|deadline|clusterTime|bucket|expiresAt[\\w$]*"
+            + "|(?:now|deadline|timestamp|logTime|clusterTime|at)(?:Ms|Us)"
+            + "|[a-z][A-Za-z0-9]*(?:Deadline|Timestamp|LogTime|ClusterTime|At)(?:Ms|Us)?"
+            + ")(?![\\w$])");
     private static final Pattern OPERATOR = Pattern.compile("==|!=|<=|>=|[-+*/%<>]");
     private static final Pattern LITERAL = Pattern.compile("(?<![\\w$.])(\\d[\\d_]*)[lL]?(?![\\w$.])");
     private static final Pattern TIME_UNIT = Pattern.compile("(?<![\\w$.])TimeUnit\\s*\\.");

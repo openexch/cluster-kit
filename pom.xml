@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.42-runtime.20261201.clustertime.gf1fdd8c</version>
+    <version>0.1.43-runtime.20261201.clustertimeus.g5806e2b</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

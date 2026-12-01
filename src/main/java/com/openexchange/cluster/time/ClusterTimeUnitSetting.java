@@ -3,7 +3,6 @@ package com.openexchange.cluster.time;
 
 import com.openexchange.cluster.EngineLifecycle;
 import io.aeron.cluster.ConsensusModule;
-import io.aeron.cluster.MillisecondClusterClock;
 import io.aeron.cluster.service.ClusterClock;
 
 import java.util.Objects;
@@ -15,12 +14,14 @@ import java.util.function.Function;
  * module's clock.
  *
  * <p>{@value #ENV} (system property {@value #PROP}; the variable wins when it is set at all) accepts exactly
- * {@code ms} or {@code us}, lowercase, without whitespace. It has no default: an absent, empty or differently spelled
- * value ({@code MS}, {@code " ms"}, {@code micros}, {@code ns}, {@code 1000}) refuses the start with exit
+ * {@code us}, lowercase, without whitespace: cluster time is microseconds of the epoch
+ * ({@link MicrosecondClusterClock}). It has no default: an absent, empty or differently spelled value ({@code US},
+ * {@code " us"}, {@code micros}, {@code ns}, {@code 1000}) refuses the start with exit
  * {@value EngineLifecycle#EXIT_CONFIG}, naming the variable and the value.</p>
  *
- * <p>This build has no microsecond cluster clock yet: {@code us} parses and is then refused with the same exit, so the
- * build is correct on milliseconds by construction.</p>
+ * <p>{@code ms} is refused by name with the same exit: this build has one cluster time unit, and a member that
+ * would stamp milliseconds next to members stamping microseconds cannot join their log. The variable stays required
+ * so a profile states the unit its consumers decode, and the engines cross-check it against the log.</p>
  *
  * <p>Aeron's own {@value #AERON_CLOCK_PROP} property is refused when set at all: this setting is the one source of the
  * clock, and a property that silently picks another one would make the configured unit a lie.</p>
@@ -62,28 +63,25 @@ public final class ClusterTimeUnitSetting {
         final String raw = fromEnv != null ? fromEnv : props.apply(PROP);
         final String source = fromEnv != null ? ENV : PROP;
         if (raw == null) {
-            throw new Refused(ENV + " is not set (nor -D" + PROP + "): set it to ms or us; it has no default");
+            throw new Refused(ENV + " is not set (nor -D" + PROP + "): set it to us; it has no default");
         }
-        final TimeUnit parsed;
-        switch (raw) {
-            case "ms" -> parsed = TimeUnit.MILLISECONDS;
-            case "us" -> parsed = TimeUnit.MICROSECONDS;
-            default -> throw new Refused(source + "='" + raw + "' is not a cluster time unit: expected exactly ms or"
-                    + " us (lowercase, no whitespace)");
+        if ("ms".equals(raw)) {
+            throw new Refused(ENV + "=ms is not supported by this build: cluster time is microseconds; set " + ENV
+                    + "=us");
         }
-        if (parsed == TimeUnit.MICROSECONDS) {
-            throw new Refused(ENV + "=us is not supported by this build (microsecond cluster time is not available"
-                    + " yet): set " + ENV + "=ms");
+        if (!"us".equals(raw)) {
+            throw new Refused(source + "='" + raw + "' is not a cluster time unit: expected exactly us (lowercase, no"
+                    + " whitespace)");
         }
-        return new ClusterTimeUnitSetting(parsed, raw);
+        return new ClusterTimeUnitSetting(TimeUnit.MICROSECONDS, raw);
     }
 
-    /** {@link TimeUnit#MILLISECONDS} or {@link TimeUnit#MICROSECONDS}. */
+    /** {@link TimeUnit#MICROSECONDS}. */
     public TimeUnit unit() {
         return unit;
     }
 
-    /** The configured spelling, {@code ms} or {@code us}. */
+    /** The configured spelling, {@code us}. */
     public String text() {
         return text;
     }
@@ -95,10 +93,7 @@ public final class ClusterTimeUnitSetting {
 
     /** A new consensus module clock of the configured unit, for {@code ConsensusModule.Context.clusterClock}. */
     public ClusterClock newClock() {
-        if (unit == TimeUnit.MILLISECONDS) {
-            return new MillisecondClusterClock();
-        }
-        throw new IllegalStateException("no cluster clock for " + unit + " in this build");
+        return new MicrosecondClusterClock();
     }
 
     /**

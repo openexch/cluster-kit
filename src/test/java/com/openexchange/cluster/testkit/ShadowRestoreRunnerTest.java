@@ -25,6 +25,8 @@ import static org.junit.Assert.fail;
 
 /** The runner passes the production wiring and catches every O4 mutation, naming the path. */
 public class ShadowRestoreRunnerTest {
+    private static final com.openexchange.cluster.time.ClusterTime CLUSTER_MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     private static final int APP = SemanticVersion.compose(0, 0, 1);
     private static final int STRIDE = 7;
@@ -120,7 +122,8 @@ public class ShadowRestoreRunnerTest {
 
     @Test
     public void productionWiringPassesOnTheSyntheticLog() {
-        final ShadowRestoreRunner.Report report = ShadowRestoreRunner.run(HashChainEngine::new, synthetic, STRIDE,
+        final ShadowRestoreRunner.Report report = ShadowRestoreRunner.run(HashChainEngine::new, synthetic, CLUSTER_MS,
+                STRIDE,
                 ShadowRestoreRunner.Variant.PRODUCTION, HashChainEngine::events);
         assertEquals(600, report.frames());
         assertTrue(report.equal() > 0 && report.skip() > 0 && report.tail() > 0);
@@ -130,7 +133,7 @@ public class ShadowRestoreRunnerTest {
 
     @Test
     public void productionWiringPassesOnAnArchiveCapturedLog() {
-        final ShadowRestoreRunner.Report report = ShadowRestoreRunner.run(HashChainEngine::new, captured, 3,
+        final ShadowRestoreRunner.Report report = ShadowRestoreRunner.run(HashChainEngine::new, captured, CLUSTER_MS, 3,
                 ShadowRestoreRunner.Variant.PRODUCTION, HashChainEngine::events);
         assertTrue(report.frames() > 100);
         assertTrue(report.equal() > 0 && report.skip() > 0 && report.tail() > 0);
@@ -150,7 +153,7 @@ public class ShadowRestoreRunnerTest {
                                                               final ShadowRestoreRunner.Path path) {
         AssertionError caught = null;
         try {
-            ShadowRestoreRunner.run(fresh, synthetic, STRIDE, variant, probe);
+            ShadowRestoreRunner.run(fresh, synthetic, CLUSTER_MS, STRIDE, variant, probe);
         } catch (final AssertionError e) {
             caught = e;
         }

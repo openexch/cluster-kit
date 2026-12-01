@@ -34,9 +34,11 @@ public class ReaderRegistryTest {
     private static final long MIN = 60_000L;
     private static final long T0 = 1_700_000_000_000L;
     private static final int[] MEMBERS = {0, 1, 2};
+    private static final com.openexchange.cluster.time.ClusterTime MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     private static ReaderRegistry registry() {
-        final ReaderRegistry r = new ReaderRegistry(EPOCH, MEMBERS);
+        final ReaderRegistry r = new ReaderRegistry(EPOCH, MEMBERS, MS);
         r.configure(2 * GIB, 30 * MIN, 1 * GIB, false);
         return r;
     }
@@ -243,7 +245,7 @@ public class ReaderRegistryTest {
 
         final ExpandableArrayBuffer buf = new ExpandableArrayBuffer();
         final int len = r.serialize(buf, 0);
-        final ReaderRegistry restored = new ReaderRegistry(EPOCH, MEMBERS);
+        final ReaderRegistry restored = new ReaderRegistry(EPOCH, MEMBERS, MS);
         assertEquals(len, restored.deserialize(buf, 0));
         final ReaderRegistry.Decision a = r.decide(60_000L, 60_000L, T0 + 12 * MIN);
         final ReaderRegistry.Decision b = restored.decide(60_000L, 60_000L, T0 + 12 * MIN);
@@ -254,7 +256,7 @@ public class ReaderRegistryTest {
         assertEquals(a.gate, b.gate);
 
         // Restart from an OLDER snapshot (empty registry) and replay the same committed inputs: same answer.
-        final ReaderRegistry replayed = new ReaderRegistry(EPOCH, MEMBERS);
+        final ReaderRegistry replayed = new ReaderRegistry(EPOCH, MEMBERS, MS);
         replayed.configure(2 * GIB, 30 * MIN, 1 * GIB, false);
         observeAll(replayed, T0, 50_000L, 50_000L, 50_000L);
         replayed.register("bridge", BRIDGE, EPOCH, 10 * MIN, T0);
@@ -277,7 +279,7 @@ public class ReaderRegistryTest {
 
     @Test
     public void enforceIsReplicatedConfigAndOffByDefault() {
-        final ReaderRegistry r = new ReaderRegistry(EPOCH, MEMBERS);
+        final ReaderRegistry r = new ReaderRegistry(EPOCH, MEMBERS, MS);
         assertFalse(r.enforce());
         r.configure(GIB, MIN, GIB, true);
         assertTrue(r.enforce());

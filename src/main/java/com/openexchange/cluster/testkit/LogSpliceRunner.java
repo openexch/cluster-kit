@@ -5,6 +5,7 @@ import com.openexchange.cluster.log.FrameKind;
 import com.openexchange.cluster.log.LogCursor;
 import com.openexchange.cluster.log.ReplayContainer;
 import com.openexchange.cluster.log.ShadowEngine;
+import com.openexchange.cluster.time.ClusterTime;
 import io.aeron.cluster.codecs.ClusterAction;
 import org.agrona.ExpandableArrayBuffer;
 import org.agrona.concurrent.UnsafeBuffer;
@@ -69,9 +70,11 @@ public final class LogSpliceRunner {
     private LogSpliceRunner() {
     }
 
+    /** @param time the unit of the log's cluster time (the containers refuse a term event of another unit) */
     public static <E extends ShadowEngine> Report run(final Supplier<? extends E> fresh, final RecordedLog log,
-                                                      final Cuts cuts, final ShadowRestoreRunner.Probe<? super E> probe) {
-        return run(fresh, log, cuts, probe, ShadowRestoreRunner.DEFAULT_APP_VERSION,
+                                                      final ClusterTime time, final Cuts cuts,
+                                                      final ShadowRestoreRunner.Probe<? super E> probe) {
+        return run(fresh, log, time, cuts, probe, ShadowRestoreRunner.DEFAULT_APP_VERSION,
                 ShadowRestoreRunner.DEFAULT_VALIDATOR);
     }
 
@@ -81,9 +84,11 @@ public final class LogSpliceRunner {
      * validator, the pair its members ran with.
      */
     public static <E extends ShadowEngine> Report run(final Supplier<? extends E> fresh, final RecordedLog log,
-                                                      final Cuts cuts, final ShadowRestoreRunner.Probe<? super E> probe,
+                                                      final ClusterTime time, final Cuts cuts,
+                                                      final ShadowRestoreRunner.Probe<? super E> probe,
                                                       final int appVersion,
                                                       final io.aeron.cluster.VersionValidator validator) {
+        Objects.requireNonNull(time, "time");
         Objects.requireNonNull(validator, "validator");
         Objects.requireNonNull(fresh, "fresh");
         Objects.requireNonNull(log, "log");
@@ -118,7 +123,8 @@ public final class LogSpliceRunner {
         // the genesis replay: image, cursor and event count at every point
         final ExpandableArrayBuffer scratch = new ExpandableArrayBuffer(256);
         final E baselineEngine = fresh.get();
-        final ReplayContainer baseline = new ReplayContainer(baselineEngine, appVersion, validator, (p, t, ts, fl) -> false);
+        final ReplayContainer baseline = new ReplayContainer(baselineEngine, appVersion, validator, time,
+                (p, t, ts, fl) -> false);
         baseline.genesis();
         final long[] at = points.stream().mapToLong(Long::longValue).toArray();
         final byte[][] image = new byte[at.length][];
@@ -153,7 +159,8 @@ public final class LogSpliceRunner {
             cutCount++;
             final long cut = at[k];
             final E engine = fresh.get();
-            final ReplayContainer leg = new ReplayContainer(engine, appVersion, validator, (p, t, ts, fl) -> false);
+            final ReplayContainer leg = new ReplayContainer(engine, appVersion, validator, time,
+                    (p, t, ts, fl) -> false);
             final int eventsMark;
             try {
                 leg.restore(new UnsafeBuffer(image[k]), image[k].length, cut, cursor[k]);

@@ -89,9 +89,9 @@ final class AttachRefusalLog {
         }
     }
 
-    private void count(final long now) {
+    private void count(final long nowNs) {
         out.println("[REPLICA] replay refusals: " + windowCount + " refused attaches in the last "
-                + TimeUnit.NANOSECONDS.toMillis(now - windowStartNs) + " ms, " + windowReasons.size()
+                + TimeUnit.NANOSECONDS.toMillis(nowNs - windowStartNs) + " ms, " + windowReasons.size()
                 + " distinct reasons (total " + total + "); last: " + lastReason);
         windowCount = 0;
         windowReasons.clear();

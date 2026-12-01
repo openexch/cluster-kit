@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import com.openexchange.cluster.time.ClusterTime;
 import org.agrona.DirectBuffer;
 import org.agrona.MutableDirectBuffer;
 
@@ -10,6 +11,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 
 /**
@@ -19,7 +21,9 @@ import java.util.TreeMap;
  * <p>Everything in here is REPLICATED STATE. Every mutator stands for one message that arrived through
  * the cluster log ({@code ReaderRegister}, {@code ReaderCheckpoint}, {@code ReaderUnregister},
  * {@code StrandReader}, {@code StrandMember}, {@code MemberPositionsObserved}, {@code RetentionConfig})
- * and every {@code nowMs} is the log timestamp of that message (cluster time, ms). Nothing reads a wall
+ * and every {@code now} is the log timestamp of that message (cluster time, in the log's unit). The bounds
+ * ({@code leaseMs}, {@code maxLagMs}) are milliseconds by name and are converted through {@link ClusterTime}
+ * where they meet cluster time. Nothing reads a wall
  * clock, nothing reads a node's environment, so three members fed the same log reach the same
  * boundary, and a snapshot of this object is a function of state, not of history.</p>
  *
@@ -69,10 +73,10 @@ public final class ReaderRegistry {
         public long position = -1;
         public long chainPosition = -1;
         public long logicalSeq = -1;
-        public long lastSeenMs;
+        public long lastSeen;
         public long leaseMs;
         public Status status = Status.ACTIVE;
-        public long holdSinceMs = -1;
+        public long holdSince = -1;
         public String strandReason = "";
 
         Reader(final String id) {
@@ -89,8 +93,8 @@ public final class ReaderRegistry {
     private static final class Member {
         final int id;
         long position = -1;        // -1 = never observed
-        long observedAtMs = -1;
-        long lastFreshAtMs = -1;
+        long observedAt = -1;
+        long lastFreshAt = -1;
         boolean stranded;
         String strandReason = "";
 
@@ -131,6 +135,7 @@ public final class ReaderRegistry {
     private static final int SNAPSHOT_MAGIC = 0x52445231; // "RDR1"
 
     private final long epoch;
+    private final ClusterTime time;
     private final TreeMap<Integer, Member> members = new TreeMap<>();
     private final TreeMap<String, Reader> readers = new TreeMap<>();
     private PositionMapper mapper = PositionMapper.IDENTITY;
@@ -144,8 +149,9 @@ public final class ReaderRegistry {
     private long previousBoundary;
     private final long[] rejects = new long[Reject.values().length];
 
-    public ReaderRegistry(final long epoch, final int[] memberIds) {
+    public ReaderRegistry(final long epoch, final int[] memberIds, final ClusterTime time) {
         this.epoch = epoch;
+        this.time = Objects.requireNonNull(time, "time");
         for (final int id : memberIds) {
             members.put(id, new Member(id));
         }
@@ -171,7 +177,8 @@ public final class ReaderRegistry {
     }
 
     /** {@code ReaderRegister}. A re-registration refreshes the lease; a stranded reader stays stranded. */
-    public Reject register(final String id, final Kind kind, final long readerEpoch, final long leaseMs, final long nowMs) {
+    public Reject register(final String id, final Kind kind, final long readerEpoch, final long leaseMs,
+                           final long now) {
         if (readerEpoch != epoch) {
             return reject(Reject.WRONG_EPOCH);
         }
@@ -185,9 +192,9 @@ public final class ReaderRegistry {
         r.kind = kind;
         r.epoch = readerEpoch;
         r.leaseMs = leaseMs;
-        r.lastSeenMs = nowMs;
+        r.lastSeen = now;
         r.status = Status.ACTIVE;
-        r.holdSinceMs = -1;
+        r.holdSince = -1;
         return Reject.NONE;
     }
 
@@ -196,7 +203,7 @@ public final class ReaderRegistry {
      * is a reader bug and is refused; so is one that goes backwards along the chain.
      */
     public Reject checkpoint(final String id, final long readerEpoch, final long recordingId, final long position,
-                             final long logicalSeq, final long head, final long nowMs) {
+                             final long logicalSeq, final long head, final long now) {
         final Reader r = readers.get(id);
         if (r == null) {
             return reject(Reject.UNKNOWN_READER);
@@ -218,9 +225,9 @@ public final class ReaderRegistry {
         r.position = position;
         r.chainPosition = chain;
         r.logicalSeq = logicalSeq;
-        r.lastSeenMs = nowMs;
+        r.lastSeen = now;
         r.status = Status.ACTIVE;
-        r.holdSinceMs = -1;
+        r.holdSince = -1;
         return Reject.NONE;
     }
 
@@ -230,19 +237,19 @@ public final class ReaderRegistry {
     }
 
     /** {@code StrandReader}: an operator's replicated decision; the reader must be reseeded to return. */
-    public Reject strandReader(final String id, final String reason, final long nowMs) {
+    public Reject strandReader(final String id, final String reason, final long now) {
         final Reader r = readers.get(id);
         if (r == null) {
             return reject(Reject.UNKNOWN_READER);
         }
         r.status = Status.STRANDED;
         r.strandReason = reason == null ? "" : reason;
-        r.holdSinceMs = r.holdSinceMs < 0 ? nowMs : r.holdSinceMs;
+        r.holdSince = r.holdSince < 0 ? now : r.holdSince;
         return Reject.NONE;
     }
 
     /** {@code StrandMember}: same, for a cluster member that will be reseeded by hand. */
-    public void strandMember(final int memberId, final String reason, final long nowMs) {
+    public void strandMember(final int memberId, final String reason, final long now) {
         final Member m = members.computeIfAbsent(memberId, Member::new);
         m.stranded = true;
         m.strandReason = reason == null ? "" : reason;
@@ -253,13 +260,13 @@ public final class ReaderRegistry {
      * never decreases (a late message from an old leader cannot pull a member back); a stale observation
      * keeps the member at its last committed position and only refreshes the "seen stale" clock.
      */
-    public void observeMembers(final long nowMs, final int[] memberIds, final long[] positions, final boolean[] fresh) {
+    public void observeMembers(final long now, final int[] memberIds, final long[] positions, final boolean[] fresh) {
         for (int i = 0; i < memberIds.length; i++) {
             final Member m = members.computeIfAbsent(memberIds[i], Member::new);
-            m.observedAtMs = nowMs;
+            m.observedAt = now;
             if (fresh[i]) {
                 m.position = Math.max(m.position, positions[i]);
-                m.lastFreshAtMs = nowMs;
+                m.lastFreshAt = now;
             }
         }
     }
@@ -272,9 +279,9 @@ public final class ReaderRegistry {
      *
      * @param floorOwn this node's own recovery floor (snapshot / shadow rule); nothing above it is in play
      * @param head     the producer's current chain head
-     * @param nowMs    cluster time of the committed event that triggered the decision
+     * @param now    cluster time of the committed event that triggered the decision
      */
-    public Decision decide(final long floorOwn, final long head, final long nowMs) {
+    public Decision decide(final long floorOwn, final long head, final long now) {
         final Map<String, Long> detail = new LinkedHashMap<>();
         detail.put("floorOwn", floorOwn);
         detail.put("head", head);
@@ -286,13 +293,13 @@ public final class ReaderRegistry {
         final List<String> holds = new ArrayList<>();
         final List<String> stranded = new ArrayList<>();
         for (final Reader r : readers.values()) {
-            if (r.status == Status.ACTIVE && r.lastSeenMs + r.leaseMs < nowMs) {
+            if (r.status == Status.ACTIVE && time.plus(r.lastSeen, time.millis(r.leaseMs)) < now) {
                 r.status = Status.HOLD;
-                r.holdSinceMs = nowMs; // the first committed point at which the lease was seen expired
+                r.holdSince = now; // the first committed point at which the lease was seen expired
             }
             if (r.status == Status.HOLD) {
                 final boolean bytesBlown = head - r.floor() >= maxLagBytes;
-                final boolean timeBlown = nowMs - r.holdSinceMs >= maxLagMs;
+                final boolean timeBlown = now - r.holdSince >= time.millis(maxLagMs);
                 if (bytesBlown && timeBlown) {
                     r.status = Status.STRANDED;
                     r.strandReason = "bound: lag>=" + maxLagBytes + "B for >=" + maxLagMs + "ms";
@@ -316,8 +323,8 @@ public final class ReaderRegistry {
                 stranded.add("member" + m.id);
                 continue;
             }
-            if (m.position >= 0 && m.lastFreshAtMs >= 0 && head - m.position >= maxLagBytes
-                    && nowMs - m.lastFreshAtMs >= maxLagMs) {
+            if (m.position >= 0 && m.lastFreshAt >= 0 && head - m.position >= maxLagBytes
+                    && now - m.lastFreshAt >= time.millis(maxLagMs)) {
                 m.stranded = true;
                 m.strandReason = "bound: lag>=" + maxLagBytes + "B, no fresh observation for >=" + maxLagMs + "ms";
                 stranded.add("member" + m.id);
@@ -385,8 +392,8 @@ public final class ReaderRegistry {
         for (final Member m : members.values()) {
             dst.putInt(pos, m.id); pos += 4;
             dst.putLong(pos, m.position); pos += 8;
-            dst.putLong(pos, m.observedAtMs); pos += 8;
-            dst.putLong(pos, m.lastFreshAtMs); pos += 8;
+            dst.putLong(pos, m.observedAt); pos += 8;
+            dst.putLong(pos, m.lastFreshAt); pos += 8;
             dst.putByte(pos, (byte) (m.stranded ? 1 : 0)); pos += 1;
             pos = putString(dst, pos, m.strandReason);
         }
@@ -399,10 +406,10 @@ public final class ReaderRegistry {
             dst.putLong(pos, r.position); pos += 8;
             dst.putLong(pos, r.chainPosition); pos += 8;
             dst.putLong(pos, r.logicalSeq); pos += 8;
-            dst.putLong(pos, r.lastSeenMs); pos += 8;
+            dst.putLong(pos, r.lastSeen); pos += 8;
             dst.putLong(pos, r.leaseMs); pos += 8;
             dst.putByte(pos, (byte) r.status.ordinal()); pos += 1;
-            dst.putLong(pos, r.holdSinceMs); pos += 8;
+            dst.putLong(pos, r.holdSince); pos += 8;
             pos = putString(dst, pos, r.strandReason);
         }
         return pos - offset;
@@ -429,8 +436,8 @@ public final class ReaderRegistry {
             final int id = src.getInt(pos); pos += 4;
             final Member m = members.computeIfAbsent(id, Member::new);
             m.position = src.getLong(pos); pos += 8;
-            m.observedAtMs = src.getLong(pos); pos += 8;
-            m.lastFreshAtMs = src.getLong(pos); pos += 8;
+            m.observedAt = src.getLong(pos); pos += 8;
+            m.lastFreshAt = src.getLong(pos); pos += 8;
             m.stranded = src.getByte(pos) != 0; pos += 1;
             final String[] s = new String[1];
             pos = getString(src, pos, s);
@@ -447,10 +454,10 @@ public final class ReaderRegistry {
             r.position = src.getLong(pos); pos += 8;
             r.chainPosition = src.getLong(pos); pos += 8;
             r.logicalSeq = src.getLong(pos); pos += 8;
-            r.lastSeenMs = src.getLong(pos); pos += 8;
+            r.lastSeen = src.getLong(pos); pos += 8;
             r.leaseMs = src.getLong(pos); pos += 8;
             r.status = Status.values()[src.getByte(pos)]; pos += 1;
-            r.holdSinceMs = src.getLong(pos); pos += 8;
+            r.holdSince = src.getLong(pos); pos += 8;
             pos = getString(src, pos, s);
             r.strandReason = s[0];
             readers.put(r.id, r);

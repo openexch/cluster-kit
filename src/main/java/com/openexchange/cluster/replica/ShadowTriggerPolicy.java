@@ -8,6 +8,7 @@ import com.openexchange.cluster.shadow.ShadowImageBuffer;
 import com.openexchange.cluster.shadow.ShadowKind;
 import com.openexchange.cluster.shadow.ShadowWriter;
 import com.openexchange.cluster.shadow.ShadowWriterThread;
+import com.openexchange.cluster.time.ClusterTime;
 import io.aeron.archive.client.ArchiveException;
 import org.agrona.MutableDirectBuffer;
 import org.agrona.concurrent.IdleStrategy;
@@ -120,6 +121,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     private final IdleStrategy idle;
     private final long alignedWaitNs;
     private final long fallbackMs;
+    /** {@link #fallbackMs} in the log's cluster time unit, converted once. */
+    private final long fallbackClusterTime;
     private final int bufferMb;
     private final Fence fence;
     private final ReplicaFaults faults;
@@ -158,12 +161,14 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
 
     /**
      * @param alignedWaitNs {@code REPLICA_ALIGNED_WAIT_MS}
-     * @param fallbackMs    {@code SHADOW_STANDBY_FALLBACK_MINUTES} in ms of cluster time, 0 disables LOCAL
+     * @param time          the unit of the log's cluster time
+     * @param fallbackMs    {@code SHADOW_STANDBY_FALLBACK_MINUTES} in ms, measured on cluster time; 0 disables LOCAL
      * @param bufferMb      {@code REPLICA_SHADOW_BUFFER_MB}, for the overflow fence text
      */
     public ShadowTriggerPolicy(final ShadowImageBuffer image, final int engineId, final Supplier<LogCursor> cursor,
                                final ShadowIdentitySource identity, final Serializer serializer, final NanoClock clock,
-                               final IdleStrategy idle, final long alignedWaitNs, final long fallbackMs,
+                               final IdleStrategy idle, final long alignedWaitNs, final ClusterTime time,
+                               final long fallbackMs,
                                final int bufferMb, final Fence fence, final ReplicaFaults faults,
                                final Set<ReplicaNegativeControl> off) {
         this.image = Objects.requireNonNull(image, "image");
@@ -178,6 +183,7 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         }
         this.alignedWaitNs = alignedWaitNs;
         this.fallbackMs = fallbackMs;
+        this.fallbackClusterTime = Objects.requireNonNull(time, "time").millis(fallbackMs);
         this.bufferMb = bufferMb;
         this.fence = Objects.requireNonNull(fence, "fence");
         this.faults = Objects.requireNonNull(faults, "faults");
@@ -247,7 +253,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         if (off.contains(ReplicaNegativeControl.LOCAL_ON_WALL_CLOCK)) {
             return; // the control decides in idleTick, on the wall clock
         }
-        if (fallbackMs > 0 && pending == null && at.clusterTime() - lastActionClusterTime >= fallbackMs) {
+        if (fallbackClusterTime > 0 && pending == null
+                && at.clusterTime() - lastActionClusterTime >= fallbackClusterTime) {
             fireLocal(at.logPosition(), at.clusterTime());
         }
     }

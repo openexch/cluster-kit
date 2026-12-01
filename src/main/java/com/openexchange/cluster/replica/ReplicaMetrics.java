@@ -3,6 +3,7 @@ package com.openexchange.cluster.replica;
 
 import com.openexchange.cluster.shadow.ShadowCounters;
 import com.openexchange.cluster.shadow.ShadowKind;
+import com.openexchange.cluster.time.ClusterTime;
 import org.agrona.concurrent.EpochClock;
 import org.agrona.concurrent.NanoClock;
 
@@ -26,12 +27,13 @@ public final class ReplicaMetrics {
     private final LongSupplier backupState;
     private final NanoClock clock;
     private final EpochClock wall;
+    private final ClusterTime time;
     private volatile ReplicaHousekeeping housekeeping;
     private volatile LongSupplier selfCheckMsLast = () -> -1;
 
     public ReplicaMetrics(final ReplicaFollower follower, final BackupEvents events, final ReplicaReadiness readiness,
                           final ShadowCounters shadowCounters, final LongSupplier backupState, final NanoClock clock,
-                          final EpochClock wall) {
+                          final EpochClock wall, final ClusterTime time) {
         this.follower = Objects.requireNonNull(follower, "follower");
         this.events = Objects.requireNonNull(events, "events");
         this.readiness = Objects.requireNonNull(readiness, "readiness");
@@ -39,6 +41,7 @@ public final class ReplicaMetrics {
         this.backupState = Objects.requireNonNull(backupState, "backupState");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.wall = Objects.requireNonNull(wall, "wall");
+        this.time = Objects.requireNonNull(time, "time");
     }
 
     public void housekeeping(final ReplicaHousekeeping housekeeping) {
@@ -71,7 +74,7 @@ public final class ReplicaMetrics {
         line(sb, "shadow_replica_recorded_position", recorded);
         line(sb, "shadow_replica_internal_lag_bytes", applied < 0 || recorded < 0 ? -1 : Math.max(0, recorded - applied));
         final long act = follower.appliedClusterTime();
-        line(sb, "shadow_replica_time_lag_ms", act < 0 ? -1 : wall.time() - act);
+        line(sb, "shadow_replica_time_lag_ms", ReplicaReadiness.timeLagMs(wall.time(), act, time));
         line(sb, "shadow_replica_backup_state", backupState.getAsLong());
         line(sb, "shadow_replica_backup_queries_total", events.queries());
         line(sb, "shadow_replica_backup_responses_total", events.responses());

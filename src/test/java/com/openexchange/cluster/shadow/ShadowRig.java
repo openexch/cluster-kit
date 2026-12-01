@@ -27,6 +27,8 @@ import java.util.Set;
  * crash shapes and corruptions the writer never produces.
  */
 final class ShadowRig implements AutoCloseable {
+    private static final com.openexchange.cluster.time.ClusterTime CLUSTER_MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     static final String T = "64k";
     static final int TERM = 64 * 1024;
@@ -160,7 +162,7 @@ final class ShadowRig implements AutoCloseable {
         }
         final RecordedLog log = b.build();
         final ReplayContainer container = new ReplayContainer(new HashChainEngine(), APP,
-                AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR, ShadowTriggerListener.NONE);
+                AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR, CLUSTER_MS, ShadowTriggerListener.NONE);
         container.genesis();
         log.replay(-1, log.endPosition(), container);
         return container.cursor();

@@ -16,6 +16,8 @@ import static org.junit.Assert.fail;
  * refuse a skip that a correct SKIP window could never produce, and an engine apply of a frame the image already holds.
  */
 public class ReviewKitRedSkipGuardTest {
+    private static final com.openexchange.cluster.time.ClusterTime CLUSTER_MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     private static final int APP = SemanticVersion.compose(0, 0, 1);
     private static final long C = 1024;
@@ -27,6 +29,7 @@ public class ReviewKitRedSkipGuardTest {
         final ExpandableArrayBuffer img = new ExpandableArrayBuffer();
         final int length = source.serialize(img);
         final ReplayContainer c = new ReplayContainer(engine, APP, AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR,
+                CLUSTER_MS,
                 (p, t, ts, f) -> false);
         c.restore(new UnsafeBuffer(img.byteArray(), 0, length), length, S, new LogCursor(C, 5, 1, 0));
         return c;
@@ -52,7 +55,7 @@ public class ReviewKitRedSkipGuardTest {
     @Test
     public void aSkipAfterGenesisIsRefused() {
         final ReplayContainer c = new ReplayContainer(new HashChainEngine(), APP,
-                AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR, (p, t, ts, f) -> false);
+                AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR, CLUSTER_MS, (p, t, ts, f) -> false);
         c.genesis();
         refused("onSkipped(TIMER_EVENT) after genesis (image position 0)",
                 () -> c.onSkipped(FrameKind.TIMER_EVENT, 64, 1));

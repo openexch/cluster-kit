@@ -8,6 +8,7 @@ import com.openexchange.cluster.log.ShadowEngine;
 import com.openexchange.cluster.log.ShadowTriggerListener;
 import com.openexchange.cluster.log.SkipRule;
 import com.openexchange.cluster.log.SkipWindow;
+import com.openexchange.cluster.time.ClusterTime;
 import io.aeron.cluster.AppVersionValidator;
 import io.aeron.cluster.VersionValidator;
 import org.agrona.ExpandableArrayBuffer;
@@ -115,9 +116,11 @@ public final class ShadowRestoreRunner {
         }
     }
 
+    /** @param time the unit of the log's cluster time (the containers refuse a term event of another unit) */
     public static <E extends ShadowEngine> Report run(final Supplier<? extends E> fresh, final RecordedLog log,
-                                                      final int stride, final Variant variant,
+                                                      final ClusterTime time, final int stride, final Variant variant,
                                                       final Probe<? super E> probe) {
+        Objects.requireNonNull(time, "time");
         Objects.requireNonNull(fresh, "fresh");
         Objects.requireNonNull(log, "log");
         Objects.requireNonNull(variant, "variant");
@@ -150,6 +153,7 @@ public final class ShadowRestoreRunner {
         final E baselineEngine = fresh.get();
         final RecordingTriggers baselineTriggers = new RecordingTriggers();
         final ReplayContainer baseline = new ReplayContainer(baselineEngine, DEFAULT_APP_VERSION, DEFAULT_VALIDATOR,
+                time,
                 baselineTriggers);
         baseline.genesis();
         final int points = pointIndexes.size();
@@ -195,6 +199,7 @@ public final class ShadowRestoreRunner {
                 final E engine = fresh.get();
                 final RecordingTriggers triggers = new RecordingTriggers();
                 final ReplayContainer container = new ReplayContainer(engine, DEFAULT_APP_VERSION, DEFAULT_VALIDATOR,
+                        time,
                         triggers);
                 final long max = Math.max(s, c);
                 final int eventsMark;

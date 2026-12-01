@@ -220,7 +220,7 @@ public final class ReplicaProcess implements AutoCloseable {
         final ShadowVerdicts verdicts = new ShadowVerdicts();
         final ReplicaFollower[] followerRef = new ReplicaFollower[1];
         readiness = new ReplicaReadiness(cfg.readyStaleMs, cfg.livenessStaleMs, cfg.readyMaxLagBytes,
-                cfg.readyShadowAgeMs, cfg.readyTimeLagMs, clock, wall, this::backupState, () -> {
+                cfg.readyShadowAgeMs, cfg.readyTimeLagMs, clock, wall, cfg.clusterTime, this::backupState, () -> {
                     final ReplicaFollower f = followerRef[0];
                     final ShadowTriggerPolicy policy = f == null ? null : f.policy();
                     return policy == null ? -1 : policy.lastWriteCompletedNs();
@@ -248,7 +248,8 @@ public final class ReplicaProcess implements AutoCloseable {
                 readiness, shadowCounters, verdicts, clock, host::fatal);
         follower.suspectPurge(housekeeping);
         housekeeping.backupState(this::backupState);
-        metrics = new ReplicaMetrics(follower, events, readiness, shadowCounters, this::backupState, clock, wall);
+        metrics = new ReplicaMetrics(follower, events, readiness, shadowCounters, this::backupState, clock, wall,
+                cfg.clusterTime);
         metrics.housekeeping(housekeeping);
         metrics.archive(archiveBoot);
         endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build());

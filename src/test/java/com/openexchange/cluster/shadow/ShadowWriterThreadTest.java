@@ -265,7 +265,9 @@ public class ShadowWriterThreadTest {
                         dst.putBytes(0, source.payloadView(), 0, source.payloadLength());
                         return source.payloadLength();
                     }, CLOCK_FOR_POLICY, new org.agrona.concurrent.SleepingMillisIdleStrategy(1),
-                            TimeUnit.SECONDS.toNanos(10), 0, 16, fences::add,
+                            TimeUnit.SECONDS.toNanos(10),
+                            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS),
+                            0, 16, fences::add,
                             com.openexchange.cluster.replica.ReplicaFaults.NONE, Set.of());
             policy.fencedProbe(fenced::get);
             policy.attachWriter(new com.openexchange.cluster.replica.ShadowTriggerPolicy.WriterPort() {

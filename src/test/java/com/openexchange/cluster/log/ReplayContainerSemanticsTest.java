@@ -43,6 +43,8 @@ import static org.junit.Assert.fail;
 
 /** Every 3.3 row, the app-version and time-unit rules, the SKIP window and the never-schedules rule. */
 public class ReplayContainerSemanticsTest {
+    private static final com.openexchange.cluster.time.ClusterTime CLUSTER_MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     private static final int APP = SemanticVersion.compose(0, 0, 1);
     private static final VersionValidator DEFAULT = AppVersionValidator.SEMANTIC_VERSIONING_VALIDATOR;
@@ -142,7 +144,7 @@ public class ReplayContainerSemanticsTest {
     public void everyCallbackForwardsTheFrameEndAndTheFrameTimestamp() {
         final ProbeEngine engine = new ProbeEngine();
         final Triggers triggers = new Triggers();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, triggers);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, triggers);
         c.genesis();
         assertEquals(LogCursor.GENESIS, c.cursor());
         assertEquals(0, c.imagePosition());
@@ -177,7 +179,7 @@ public class ReplayContainerSemanticsTest {
         final ProbeEngine engine = new ProbeEngine();
         final Triggers triggers = new Triggers();
         triggers.answer = true;
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, triggers);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, triggers);
         c.genesis();
         assertTrue(c.onClusterAction(3, 64, 10, ClusterAction.SNAPSHOT, 0));
         assertTrue(c.onClusterAction(3, 128, 11, ClusterAction.SNAPSHOT, 1));
@@ -195,7 +197,7 @@ public class ReplayContainerSemanticsTest {
     @Test
     public void nonMonotonicPositionStopsAndLatches() {
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         c.genesis();
         c.onTimerEvent(128, 1, 1);
         assertEquals(ReplayStoppedException.Reason.NON_MONOTONIC_POSITION, refusal(() -> c.onTimerEvent(128, 2, 2)));
@@ -207,7 +209,7 @@ public class ReplayContainerSemanticsTest {
     @Test
     public void callsBeforeStartAndASecondStartAreRefused() {
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         assertEquals(ReplayStoppedException.Reason.NOT_STARTED, refusal(() -> c.onTimerEvent(64, 1, 1)));
         assertEquals(ReplayStoppedException.Reason.NOT_STARTED, refusal(() -> c.serialize(new ExpandableArrayBuffer())));
         assertEquals(ReplayStoppedException.Reason.NOT_STARTED,
@@ -223,7 +225,7 @@ public class ReplayContainerSemanticsTest {
     @Test
     public void anEngineThrowLatchesTheContainer() {
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         c.genesis();
         final IllegalStateException boom = new IllegalStateException("engine refuses");
         engine.throwOnMessage = boom;
@@ -251,7 +253,7 @@ public class ReplayContainerSemanticsTest {
                 throw new IllegalStateException("bad image");
             }
         };
-        final ReplayContainer c = new ReplayContainer(refusing, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(refusing, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         assertEquals(ReplayStoppedException.Reason.ENGINE_FAILED,
                 refusal(() -> c.restore(new UnsafeBuffer(new byte[1]), 1, 0, LogCursor.GENESIS)));
         assertTrue(c.failed());
@@ -266,13 +268,14 @@ public class ReplayContainerSemanticsTest {
         assertFalse(DEFAULT.isVersionCompatible(APP, SemanticVersion.compose(1, 0, 0)));
 
         final ProbeEngine ok = new ProbeEngine();
-        final ReplayContainer accepting = new ReplayContainer(ok, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer accepting = new ReplayContainer(ok, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         accepting.genesis();
         accepting.onNewLeadershipTermEvent(1, 96, 5, 0, 0, 1, TimeUnit.MILLISECONDS, SemanticVersion.compose(0, 7, 3));
         assertEquals(List.of("genesis", "term 1 pos=96 ts=5 MILLISECONDS"), ok.calls);
 
         final ProbeEngine refused = new ProbeEngine();
-        final ReplayContainer refusing = new ReplayContainer(refused, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer refusing = new ReplayContainer(refused, APP, DEFAULT, CLUSTER_MS,
+                ShadowTriggerListener.NONE);
         refusing.genesis();
         assertEquals(ReplayStoppedException.Reason.INCOMPATIBLE_APP_VERSION,
                 refusal(() -> refusing.onNewLeadershipTermEvent(1, 96, 5, 0, 0, 1, TimeUnit.MILLISECONDS,
@@ -285,7 +288,7 @@ public class ReplayContainerSemanticsTest {
     @Test
     public void microsecondsStopUnsupportedTimeUnit() {
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         c.genesis();
         assertEquals(ReplayStoppedException.Reason.UNSUPPORTED_TIME_UNIT,
                 refusal(() -> c.onNewLeadershipTermEvent(1, 96, 5, 0, 0, 1, TimeUnit.MICROSECONDS, APP)));
@@ -300,14 +303,14 @@ public class ReplayContainerSemanticsTest {
         final long cm = 1024;
         final long s = 2048;
         final ProbeEngine refused = new ProbeEngine();
-        final ReplayContainer bad = new ReplayContainer(refused, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer bad = new ReplayContainer(refused, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         assertEquals(ReplayStoppedException.Reason.REPLAY_AFTER_IMAGE,
                 refusal(() -> bad.restore(new UnsafeBuffer(new byte[] {1}), 1, s, new LogCursor(s + 32, 1, 2, 0))));
         assertTrue("nothing restored", refused.calls.isEmpty());
 
         final ProbeEngine engine = new ProbeEngine();
         final Triggers triggers = new Triggers();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, triggers);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, triggers);
         final LogCursor atCm = new LogCursor(cm, 77, 2, 0);
         c.restore(new UnsafeBuffer(new byte[] {8, 9}), 2, s, atCm);
         assertEquals(atCm, c.cursor());
@@ -336,7 +339,7 @@ public class ReplayContainerSemanticsTest {
         final long s = 2048;
         final ProbeEngine engine = new ProbeEngine();
         final Triggers triggers = new Triggers();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, triggers);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, triggers);
         c.restore(new UnsafeBuffer(new byte[] {8}), 1, s, new LogCursor(cm, 77, 2, 0));
         final ClusterLogListener gated = SkipWindow.gate(new SkipWindow(s), c);
         gated.onSessionMessage(cm + 256, 1, 90, new UnsafeBuffer(new byte[1]), 0, 1);
@@ -353,7 +356,7 @@ public class ReplayContainerSemanticsTest {
     @Test
     public void restoreWithReplayFromEqualToTheImageIsAccepted() {
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         c.restore(new UnsafeBuffer(new byte[] {1}), 1, 512, new LogCursor(512, 5, 1, 0));
         assertEquals(3, c.serialize(new ExpandableArrayBuffer()));
         assertEquals(ReplayStoppedException.Reason.NON_MONOTONIC_POSITION,
@@ -382,7 +385,7 @@ public class ReplayContainerSemanticsTest {
 
             final HashChainEngine engine = new HashChainEngine();
             final List<Long> triggered = new ArrayList<>();
-            final ReplayContainer container = new ReplayContainer(engine, APP, DEFAULT,
+            final ReplayContainer container = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS,
                     (p, term, ts, flags) -> triggered.add(p));
             container.genesis();
             final ClusterLogReader reader = new ClusterLogReader(container, 64, 0);
@@ -395,7 +398,8 @@ public class ReplayContainerSemanticsTest {
             final int length = container.serialize(atTrigger);
 
             final HashChainEngine freshEngine = new HashChainEngine();
-            final ReplayContainer fresh = new ReplayContainer(freshEngine, APP, DEFAULT, ShadowTriggerListener.NONE);
+            final ReplayContainer fresh = new ReplayContainer(freshEngine, APP, DEFAULT, CLUSTER_MS,
+                    ShadowTriggerListener.NONE);
             fresh.genesis();
             final ClusterLogReader freshReader = new ClusterLogReader(fresh, 64, 0);
             Logs.drain(freshReader, fixture.replay(rec.recordingId(), 0, AeronArchive.NULL_LENGTH), snapshotAt);
@@ -412,6 +416,7 @@ public class ReplayContainerSemanticsTest {
 
     /** Everything the kit half may reach: cluster.log and the pure new testkit classes (nested included). */
     private static final Pattern KIT_INPUT = Pattern.compile("com/openexchange/cluster/log/[^/]+"
+            + "|com/openexchange/cluster/time/ClusterTime"
             + "|com/openexchange/cluster/testkit/(RecordedLog|LogFrame|HashChainEngine|ShadowRestoreRunner"
             + "|ShadowEngineConformance|TextDiff)(\\$.*)?");
     /** The kit half's roots; the scan is their transitive closure inside com/openexchange/. */
@@ -489,7 +494,7 @@ public class ReplayContainerSemanticsTest {
 
         // Behavioural: three timer events reach the engine three times; nothing is re-armed.
         final ProbeEngine engine = new ProbeEngine();
-        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, ShadowTriggerListener.NONE);
+        final ReplayContainer c = new ReplayContainer(engine, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         c.genesis();
         c.onTimerEvent(64, 1, 1);
         c.onTimerEvent(128, 1, 2);
@@ -497,7 +502,8 @@ public class ReplayContainerSemanticsTest {
         assertEquals(List.of("genesis", "timer corr=1 pos=64 ts=1", "timer corr=1 pos=128 ts=2",
                 "timer corr=2 pos=192 ts=3"), engine.calls);
 
-        // Field types: this package, Agrona buffers, the JDK, codec enums, VersionValidator. Nothing else.
+        // Field types: this package, Agrona buffers, the JDK, codec enums, VersionValidator, the ClusterTime value.
+        // Nothing else.
         for (final Field field : ReplayContainer.class.getDeclaredFields()) {
             if (Modifier.isStatic(field.getModifiers()) && field.getType().isPrimitive()) {
                 continue;
@@ -513,7 +519,8 @@ public class ReplayContainerSemanticsTest {
                     || name.startsWith("com.openexchange.cluster.log.")
                     || name.equals("org.agrona.DirectBuffer") || name.equals("org.agrona.MutableDirectBuffer")
                     || (name.startsWith("io.aeron.cluster.codecs.") && type.isEnum())
-                    || type == VersionValidator.class;
+                    || type == VersionValidator.class
+                    || type == com.openexchange.cluster.time.ClusterTime.class;
             assertTrue("ReplayContainer field " + field.getName() + " has a forbidden type " + name, allowed);
         }
     }

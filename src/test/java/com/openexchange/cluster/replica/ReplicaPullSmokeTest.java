@@ -219,6 +219,7 @@ public class ReplicaPullSmokeTest {
             throws IOException {
         final ReplicaConfig.Builder builder = ReplicaConfig.builder()
                 .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
+                .clusterTime(com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS))
                 .memberHosts(List.of("localhost"))
                 .sourceType(ClusterBackup.SourceType.ANY)
                 .replicaAddress("localhost")

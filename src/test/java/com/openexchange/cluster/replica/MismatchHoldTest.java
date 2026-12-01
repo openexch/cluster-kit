@@ -60,6 +60,7 @@ public class MismatchHoldTest {
     void wire(final long holdMs, final Set<ReplicaNegativeControl> off, final MismatchDump.Io io) throws IOException {
         dumpDir = tmp.newFolder("mismatch");
         readiness = new ReplicaReadiness(5_000, 30_000, 1L << 20, 0, 0, () -> o.t.now[0], () -> 1_000L,
+                com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS),
                 () -> -1, () -> -1, EnumSet.noneOf(ReplicaNegativeControl.class));
         readiness.restored(restoredAt == 0 ? ReplicaReadiness.RestorePath.GENESIS
                 : ReplicaReadiness.RestorePath.LOCAL_SHADOW);

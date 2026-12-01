@@ -210,6 +210,8 @@ public final class ReplicaConfig {
     final ReplicaFaults faults;
     /** The profile's archive durability settings; the replica archive passes {@code ArchiveBoot.prepare}. */
     public final com.openexchange.cluster.ArchiveDurability archiveDurability;
+    /** The cluster time unit of the followed log ({@code CLUSTER_TIME_UNIT}); a term event of another unit stops. */
+    final com.openexchange.cluster.time.ClusterTime clusterTime;
     final Set<ReplicaNegativeControl> off;
 
     private ReplicaConfig(final Builder b) {
@@ -283,6 +285,7 @@ public final class ReplicaConfig {
         this.rebootstrapNotTakenLogMs = b.rebootstrapNotTakenLogMs;
         this.faults = b.faults;
         this.archiveDurability = b.archiveDurability;
+        this.clusterTime = b.clusterTime;
         this.off = b.off.isEmpty() ? EnumSet.noneOf(ReplicaNegativeControl.class) : EnumSet.copyOf(b.off);
     }
 
@@ -378,6 +381,11 @@ public final class ReplicaConfig {
 
     public long memberBackupWindowMs() {
         return memberBackupWindowMs;
+    }
+
+    /** The cluster time unit of the followed log. */
+    public com.openexchange.cluster.time.ClusterTime clusterTime() {
+        return clusterTime;
     }
 
     public long readyTimeLagMs() {
@@ -677,6 +685,7 @@ public final class ReplicaConfig {
         private long rebootstrapNotTakenLogMs = DEFAULT_REBOOTSTRAP_NOT_TAKEN_LOG_MS;
         private ReplicaFaults faults = ReplicaFaults.NONE;
         private com.openexchange.cluster.ArchiveDurability archiveDurability;
+        private com.openexchange.cluster.time.ClusterTime clusterTime;
         private Set<ReplicaNegativeControl> off = EnumSet.noneOf(ReplicaNegativeControl.class);
 
         private Builder() {
@@ -850,6 +859,15 @@ public final class ReplicaConfig {
         /** Required: the profile's archive durability settings ({@code ArchiveDurability.fromEnv()}). */
         public Builder archiveDurability(final com.openexchange.cluster.ArchiveDurability v) {
             this.archiveDurability = v;
+            return this;
+        }
+
+        /**
+         * Required: the cluster time unit of the followed log, from
+         * {@code ClusterTimeUnitSetting.fromEnv().clusterTime()}; it has no default.
+         */
+        public Builder clusterTime(final com.openexchange.cluster.time.ClusterTime v) {
+            this.clusterTime = v;
             return this;
         }
 
@@ -1193,6 +1211,10 @@ public final class ReplicaConfig {
             if (archiveDurability == null) {
                 throw refused(com.openexchange.cluster.ArchiveDurability.FILE_SYNC_LEVEL_ENV, "and the other archive"
                         + " durability settings are required (archiveDurability); they have no default");
+            }
+            if (clusterTime == null) {
+                throw refused(com.openexchange.cluster.time.ClusterTimeUnitSetting.ENV, "is required (clusterTime);"
+                        + " it has no default");
             }
             nonNegative("SHADOW_STANDBY_FALLBACK_MINUTES", standbyFallbackMs);
             nonNegative("REPLICA_READY_SHADOW_AGE_MS", readyShadowAgeMs);

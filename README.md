@@ -31,7 +31,8 @@ auth policy, its image format), the engine passes it in.
 | `com.openexchange.cluster.log` | `ClusterLogReader` (reads a committed cluster log without a cluster), `ReplayContainer`, `ShadowEngine` (the apply interface an engine implements), `SkipWindow`. |
 | `com.openexchange.cluster.replica` | The replica process: a non-member that follows the cluster through `ClusterBackup`, applies the log into its own engine instance and writes shadow images, with a trust check after every restore. See [docs/replica.md](docs/replica.md). |
 | `com.openexchange.cluster.shadow` | Shadow images: a verified engine image at a log position written by a non-leader producer, plus the catalog, loader, floor and retention that use it. The follower producer's kit side: `ShadowProducerSettings`, `ProducerDesignation`, `ProducerWindowGuard`, `CrashedWriteSweep`, `WitnessAlarm`. See [docs/shadow.md](docs/shadow.md). |
-| `com.openexchange.cluster.testkit` | JUnit-free determinism harnesses the engines run in their own tests: `RunTwiceAssert`, `SnapshotSpliceRunner`, `ShadowEngineConformance`, `ShadowRestoreRunner`, `LogSpliceRunner` (restore at every SNAPSHOT action of a recorded log, equal image at every later action), `FakeTimerService`, recorded-log fixtures. |
+| `com.openexchange.cluster.time` | `ClusterTime` (the unit of cluster time as one value: durations in ms converted into cluster units, saturating; buckets; conversions out to ms and µs), `ClusterTimeUnitSetting` (`CLUSTER_TIME_UNIT`, the consensus module's clock). |
+| `com.openexchange.cluster.testkit` | JUnit-free determinism harnesses the engines run in their own tests: `RunTwiceAssert`, `SnapshotSpliceRunner`, `ShadowEngineConformance`, `ShadowRestoreRunner`, `LogSpliceRunner` (restore at every SNAPSHOT action of a recorded log, equal image at every later action), `ClusterTimeLiteralScan` (a source scan that fails on a duration mixed into cluster time without `ClusterTime`), `FakeTimerService`, recorded-log fixtures. |
 
 Readiness semantics are in [docs/readiness.md](docs/readiness.md); the replica's own `/ready` is in [docs/replica.md](docs/replica.md#readiness).
 
@@ -120,6 +121,7 @@ system property:
 | `ARCHIVE_HOST_RESTART_VERIFY` / `-Darchive.host.restart.verify` | `ArchiveDurability`, `ArchiveBoot` | none, required: `recent` or `all`. What is verified after a host restart: the newest segments, or every segment of every active recording. |
 | `ARCHIVE_HOST_RESTART_MIN_SEGMENTS` / `-Darchive.host.restart.min.segments` | `ArchiveDurability`, `ArchiveBoot` | none, required: `1..1024`. The newest segments `recent` verifies at least. |
 | `ARCHIVE_EVIDENCE_MAX_BYTES` / `-Darchive.evidence.max.bytes` | `ArchiveDurability`, `ArchiveBoot` | none, required: `0..1099511627776`. The bound on the bytes kept under `oe-tail-evidence/`. |
+| `CLUSTER_TIME_UNIT` / `-Dcluster.time.unit` | `time.ClusterTimeUnitSetting` | none, required: exactly `ms` or `us` (lowercase, no whitespace). The unit of the consensus module's clock, cross-checked against the unit the log reports. `us` is refused by this build. `-Daeron.cluster.clock` must not be set: this setting is the one source of the clock. A refusal exits 78. |
 
 A value outside its range refuses the start: `EngineLifecycle.install` parses
 every row above before any thread starts. The `JOURNAL_RETENTION_*` rows are the

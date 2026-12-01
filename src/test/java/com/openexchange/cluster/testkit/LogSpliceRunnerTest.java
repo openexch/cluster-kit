@@ -22,6 +22,8 @@ import static org.junit.Assert.fail;
  * action, naming the cut; a log with no action and no stride is refused as vacuous.
  */
 public class LogSpliceRunnerTest {
+    private static final com.openexchange.cluster.time.ClusterTime CLUSTER_MS =
+            com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS);
 
     private static final int APP = SemanticVersion.compose(0, 0, 1);
 
@@ -106,12 +108,12 @@ public class LogSpliceRunnerTest {
     @Test
     public void aStateOnlyEngineReproducesEveryLaterActionImageFromEveryActionCut() {
         final RecordedLog log = ShadowRestoreRunnerTest.syntheticLog();
-        final LogSpliceRunner.Report r = LogSpliceRunner.run(HashChainEngine::new, log,
+        final LogSpliceRunner.Report r = LogSpliceRunner.run(HashChainEngine::new, log, CLUSTER_MS,
                 LogSpliceRunner.Cuts.actions(), ShadowRestoreRunner.Probe.none());
         assertTrue("actions in the log: " + r, r.actions() >= 10);
         assertEquals("one cut per action", r.actions(), r.cuts());
         assertTrue("comparisons >= cuts: " + r, r.comparisons() >= r.cuts());
-        final LogSpliceRunner.Report h = LogSpliceRunner.run(() -> new HistoryDependent(false), log,
+        final LogSpliceRunner.Report h = LogSpliceRunner.run(() -> new HistoryDependent(false), log, CLUSTER_MS,
                 LogSpliceRunner.Cuts.actionsAndStride(50), ShadowRestoreRunner.Probe.none());
         assertTrue("stride adds cuts: " + h, h.cuts() > r.cuts());
         System.out.println("GREEN log splice: " + r + "; with stride 50: " + h);
@@ -133,7 +135,7 @@ public class LogSpliceRunnerTest {
             }
         }
         try {
-            LogSpliceRunner.run(() -> new HistoryDependent(true), log, LogSpliceRunner.Cuts.actions(),
+            LogSpliceRunner.run(() -> new HistoryDependent(true), log, CLUSTER_MS, LogSpliceRunner.Cuts.actions(),
                     ShadowRestoreRunner.Probe.none());
             fail("a history-dependent engine passed the log splice runner");
         } catch (final AssertionError expected) {
@@ -154,13 +156,13 @@ public class LogSpliceRunnerTest {
         b.message(1, 3, new byte[] {9});
         b.timer(7, 4);
         try {
-            LogSpliceRunner.run(HashChainEngine::new, b.build(), LogSpliceRunner.Cuts.actions(),
+            LogSpliceRunner.run(HashChainEngine::new, b.build(), CLUSTER_MS, LogSpliceRunner.Cuts.actions(),
                     ShadowRestoreRunner.Probe.none());
             fail("an empty cut set was accepted");
         } catch (final IllegalArgumentException expected) {
             assertEquals("vacuous: the log holds no SNAPSHOT action and no stride was given", expected.getMessage());
         }
-        final LogSpliceRunner.Report r = LogSpliceRunner.run(HashChainEngine::new, b.build(),
+        final LogSpliceRunner.Report r = LogSpliceRunner.run(HashChainEngine::new, b.build(), CLUSTER_MS,
                 LogSpliceRunner.Cuts.actionsAndStride(1), ShadowRestoreRunner.Probe.none());
         assertEquals(0, r.actions());
         assertTrue("stride cuts compare at the log end: " + r, r.comparisons() >= r.cuts() - 1);

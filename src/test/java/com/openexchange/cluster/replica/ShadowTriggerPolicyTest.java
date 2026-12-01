@@ -64,6 +64,9 @@ public class ShadowTriggerPolicyTest {
     final List<FenceFamily> families = new ArrayList<>();
     /** Called after each recorded fence (a test wires the replica's fence latch here), or null. */
     ShadowTriggerPolicy.Fence onFence;
+    /** The unit of the log's cluster time; the unit-time test sets microseconds. */
+    com.openexchange.cluster.time.ClusterTime time =
+            com.openexchange.cluster.time.ClusterTime.of(TimeUnit.MILLISECONDS);
     LogCursor cursor = new LogCursor(4096, 1_000, 1, 0);
     long genesis = 7;
     int serializeCalls;
@@ -118,7 +121,7 @@ public class ShadowTriggerPolicyTest {
                     dst.setMemory(0, serializeLength, (byte)0);
                     return new com.openexchange.cluster.SnapshotEnvelope().seal(dst,
                             serializeLength - com.openexchange.cluster.SnapshotEnvelope.envelopedLength(0));
-                }, () -> now[0], idle, TimeUnit.MILLISECONDS.toNanos(1_000), FALLBACK_MS, 16,
+                }, () -> now[0], idle, TimeUnit.MILLISECONDS.toNanos(1_000), time, FALLBACK_MS, 16,
                 new ShadowTriggerPolicy.Fence() {
                     @Override
                     public void fence(final String reason) {
@@ -157,7 +160,7 @@ public class ShadowTriggerPolicyTest {
         return policy(EnumSet.noneOf(ReplicaNegativeControl.class));
     }
 
-    private void frame(final ShadowTriggerPolicy p, final long position, final long clusterTime) {
+    void frame(final ShadowTriggerPolicy p, final long position, final long clusterTime) {
         cursor = new LogCursor(position, clusterTime, 1, 0);
         p.observeFrames(cursor);
     }
@@ -363,7 +366,7 @@ public class ShadowTriggerPolicyTest {
                     throw new com.openexchange.cluster.log.ReplayStoppedException(
                             com.openexchange.cluster.log.ReplayStoppedException.Reason.ENGINE_FAILED, "serialize",
                             new IndexOutOfBoundsException("index=4096 length=8 capacity=" + dst.capacity()));
-                }, () -> now[0], idle, TimeUnit.MILLISECONDS.toNanos(1_000), FALLBACK_MS, 16, fences::add,
+                }, () -> now[0], idle, TimeUnit.MILLISECONDS.toNanos(1_000), time, FALLBACK_MS, 16, fences::add,
                 ReplicaFaults.NONE, EnumSet.noneOf(ReplicaNegativeControl.class));
         p.startAt(cursor);
         p.attachWriter(writer);

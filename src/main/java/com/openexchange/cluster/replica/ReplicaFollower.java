@@ -388,6 +388,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
     private boolean bootstrap() {
         container = new ReplayContainer(binding.engine(), binding.appVersion(), binding.validator(),
+                cfg.clusterTime,
                 (logPosition, termId, timestamp, flags) -> policy != null
                         && policy.onSnapshotAction(logPosition, termId, timestamp, flags));
 
@@ -608,6 +609,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                     System.err.println("[REPLICA] NC TWO_RESTORES_ALLOWED: two restore attempts in one process"
                             + " after " + failed);
                     container = new ReplayContainer(binding.engine(), binding.appVersion(), binding.validator(),
+                            cfg.clusterTime,
                             (logPosition, termId, timestamp, flags) -> policy != null
                                     && policy.onSnapshotAction(logPosition, termId, timestamp, flags));
                     continue;
@@ -645,7 +647,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     }
 
     private Recording awaitLogRecording() {
-        final long deadline = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.bootstrapWaitMs);
+        final long deadlineNs = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.bootstrapWaitMs);
         idle.reset();
         while (running) {
             logView.beginPass();
@@ -657,7 +659,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                     return r;
                 }
             }
-            if (clock.nanoTime() - deadline >= 0) {
+            if (clock.nanoTime() - deadlineNs >= 0) {
                 refuse("FATAL replica: no live log recording within REPLICA_BOOTSTRAP_WAIT_MS=" + cfg.bootstrapWaitMs
                         + " (bootstrap: waiting for log recording; backup queries=" + events.queries()
                         + " responses=" + events.responses() + " authRejected=" + events.authRejected()
@@ -717,7 +719,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 (int)Math.min(Integer.MAX_VALUE, bufferBytes + ShadowHeader.LENGTH))));
         policy = new ShadowTriggerPolicy(imageBuffer, cfg.engineId, () -> container.cursor(), binding.identity(),
                 dst -> container.serialize(dst), clock, ReplicaContexts.idle(cfg),
-                TimeUnit.MILLISECONDS.toNanos(cfg.alignedWaitMs), cfg.standbyFallbackMs, cfg.shadowBufferMb,
+                TimeUnit.MILLISECONDS.toNanos(cfg.alignedWaitMs), cfg.clusterTime, cfg.standbyFallbackMs,
+                cfg.shadowBufferMb,
                 new ShadowTriggerPolicy.Fence() {
                     @Override
                     public void fence(final String reason) {
@@ -1028,13 +1031,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         final String text = notTakenText(lStop, cfg.pullSettings.kinds(), r);
         rebootstrapNotTaken = text;
         readiness.rebootstrapNotTaken(text);
-        final long now = clock.nanoTime();
-        if (notTakenLogged && now - nextNotTakenLogNs < 0) {
+        final long nowNs = clock.nanoTime();
+        if (notTakenLogged && nowNs - nextNotTakenLogNs < 0) {
             notTakenSuppressed++;
             return;
         }
         notTakenLogged = true;
-        nextNotTakenLogNs = now + TimeUnit.MILLISECONDS.toNanos(cfg.rebootstrapNotTakenLogMs);
+        nextNotTakenLogNs = nowNs + TimeUnit.MILLISECONDS.toNanos(cfg.rebootstrapNotTakenLogMs);
         System.err.println("[REPLICA] " + text + " (pull: " + r.text() + "; not taken total "
                 + rebootstrapNotTakenTotal + ", lines suppressed since the last " + notTakenSuppressed
                 + "); following continues");
@@ -1102,10 +1105,10 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         replaySessionId = sessionId;
         subscription = aeron.addSubscription(ChannelUri.addSessionId(REPLAY_CHANNEL, (int)sessionId),
                 cfg.replayStreamId);
-        final long deadline = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
+        final long deadlineNs = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
         while ((image = subscription.imageBySessionId((int)sessionId)) == null) {
             readiness.followerTick();
-            if (!running || clock.nanoTime() - deadline >= 0) {
+            if (!running || clock.nanoTime() - deadlineNs >= 0) {
                 attachFailuresTotal++;
                 System.err.println("[REPLICA] replay image of L=" + l + " from " + from + " not available within"
                         + " SHADOW_LOAD_TIMEOUT_MS=" + cfg.loadTimeoutMs);

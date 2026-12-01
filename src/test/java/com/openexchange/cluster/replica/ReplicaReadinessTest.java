@@ -25,12 +25,15 @@ public class ReplicaReadinessTest {
 
     final long[] nano = {TimeUnit.SECONDS.toNanos(10)};
     final long[] wallMs = {1_700_000_000_000L};
+    /** The unit of the log's cluster time; the unit-time test sets microseconds. */
+    com.openexchange.cluster.time.ClusterTime time =
+            com.openexchange.cluster.time.ClusterTime.of(TimeUnit.MILLISECONDS);
     final long[] backupState = {5};
     final long[] lastWritten = {-1};
 
     ReplicaReadiness readiness(final long shadowAgeMs, final long timeLagMs, final Set<ReplicaNegativeControl> off) {
         return new ReplicaReadiness(5_000, 30_000, MAX_LAG, shadowAgeMs, timeLagMs, () -> nano[0], () -> wallMs[0],
-                () -> backupState[0], () -> lastWritten[0], off);
+                time, () -> backupState[0], () -> lastWritten[0], off);
     }
 
     ReplicaReadiness readiness() {

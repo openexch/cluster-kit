@@ -31,6 +31,7 @@ public class ReplicaContextsTest {
     static ReplicaConfig.Builder base() {
         return ReplicaConfig.builder()
                 .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
+                .clusterTime(com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS))
                 .memberHosts(List.of("10.0.0.1", "10.0.0.2", "10.0.0.3"))
                 .replicaAddress("10.0.0.9")
                 .portBase(9300)

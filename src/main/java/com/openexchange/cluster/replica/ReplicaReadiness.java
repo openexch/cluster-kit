@@ -2,6 +2,7 @@
 package com.openexchange.cluster.replica;
 
 import com.openexchange.cluster.NodeReadiness;
+import com.openexchange.cluster.time.ClusterTime;
 import org.agrona.concurrent.EpochClock;
 import org.agrona.concurrent.NanoClock;
 
@@ -25,7 +26,7 @@ import java.util.function.LongSupplier;
  *   <li>{@code recorded - applied <= REPLICA_READY_MAX_LAG_BYTES};</li>
  *   <li>the newest shadow written within {@code REPLICA_READY_SHADOW_AGE_MS} (0 disables; counted from boot while
  *       none was written in this process, so the first window after boot is "not ready until the first shadow");</li>
- *   <li>{@code wallNow - clusterTime(last applied frame) <=
+ *   <li>{@code wallNow - toMillis(clusterTime(last applied frame)) <=
  *       REPLICA_READY_TIME_LAG_MS} (default 3 000, 0 disables), caught up or not. The core leader arms its 10 ms drain
  *       belt on leadership gain, so a healthy log ticks every ~10 ms of cluster time; a still log is a
  *       frozen or partitioned supplier, which a quiet cluster can no longer be mistaken for. The former idle branch
@@ -64,6 +65,7 @@ public final class ReplicaReadiness {
     private final long timeLagMs;
     private final NanoClock clock;
     private final EpochClock wall;
+    private final ClusterTime time;
     private final LongSupplier backupState;
     private final LongSupplier lastShadowWrittenNs;
     private final Set<ReplicaNegativeControl> off;
@@ -98,7 +100,8 @@ public final class ReplicaReadiness {
      */
     public ReplicaReadiness(final long readyStaleMs, final long livenessStaleMs, final long maxLagBytes,
                             final long shadowAgeMs, final long timeLagMs, final NanoClock clock, final EpochClock wall,
-                            final LongSupplier backupState, final LongSupplier lastShadowWrittenNs,
+                            final ClusterTime time, final LongSupplier backupState,
+                            final LongSupplier lastShadowWrittenNs,
                             final Set<ReplicaNegativeControl> off) {
         if (readyStaleMs <= 0 || livenessStaleMs < readyStaleMs || maxLagBytes <= 0 || shadowAgeMs < 0
                 || timeLagMs < 0) {
@@ -113,6 +116,7 @@ public final class ReplicaReadiness {
         this.timeLagMs = timeLagMs;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.wall = Objects.requireNonNull(wall, "wall");
+        this.time = Objects.requireNonNull(time, "time");
         this.backupState = Objects.requireNonNull(backupState, "backupState");
         this.lastShadowWrittenNs = Objects.requireNonNull(lastShadowWrittenNs, "lastShadowWrittenNs");
         this.off = off.isEmpty() ? EnumSet.noneOf(ReplicaNegativeControl.class) : EnumSet.copyOf(off);
@@ -190,9 +194,9 @@ public final class ReplicaReadiness {
         this.recorded = recorded;
     }
 
-    /** The cluster time (ms) of the last applied frame. */
-    public void appliedClusterTime(final long clusterTimeMs) {
-        appliedClusterTime = clusterTimeMs;
+    /** The cluster time of the last applied frame, in the log's unit. */
+    public void appliedClusterTime(final long clusterTime) {
+        appliedClusterTime = clusterTime;
     }
 
     /**
@@ -217,6 +221,14 @@ public final class ReplicaReadiness {
         return fenced;
     }
 
+    /**
+     * The wall clock minus the cluster time of the last applied frame, in milliseconds; -1 before any frame. The
+     * cluster time is converted out of the log's unit first: the bound and the metric are milliseconds.
+     */
+    public static long timeLagMs(final long wallMs, final long appliedClusterTime, final ClusterTime time) {
+        return appliedClusterTime < 0 ? -1 : wallMs - time.toMillis(appliedClusterTime);
+    }
+
     // ------------------------------------------------------------------------------------------------ probe
 
     public NodeReadiness.Probe probe() {
@@ -229,13 +241,13 @@ public final class ReplicaReadiness {
         final long r = recorded;
         final long act = appliedClusterTime;
         final long written = lastShadowWrittenNs.getAsLong();
-        final long now = clock.nanoTime();
-        final long timeLag = act < 0 ? -1 : wall.time() - act;
-        final long shadowAge = age(now, written < 0 ? bootNs : written);
+        final long nowNs = clock.nanoTime();
+        final long timeLag = timeLagMs(wall.time(), act, time);
+        final long shadowAge = age(nowNs, written < 0 ? bootNs : written);
         final boolean alive = liveAlive;
         final String reason = off.contains(ReplicaNegativeControl.READINESS_FROM_BACKUP_STATE)
-                ? backupStateReason() : reason(now, ft, ftNs, a, r, alive, timeLag, shadowAge);
-        final boolean live = ft && age(now, ftNs) < livenessStaleNs && ht && age(now, htNs) < livenessStaleNs;
+                ? backupStateReason() : reason(nowNs, ft, ftNs, a, r, alive, timeLag, shadowAge);
+        final boolean live = ft && age(nowNs, ftNs) < livenessStaleNs && ht && age(nowNs, htNs) < livenessStaleNs;
         final boolean ready = reason.equals("ready") || reason.equals("ready time-lag-idle");
         final String detail = "role=REPLICA recovery=" + reason
                 + " restore=" + restorePath
@@ -246,13 +258,13 @@ public final class ReplicaReadiness {
                 + " shadowAgeMs=" + TimeUnit.NANOSECONDS.toMillis(shadowAge)
                 + " liveRecording=" + (alive ? "alive" : "none")
                 + " backupState=" + backupState.getAsLong()
-                + " followerTickAgeMs=" + (ft ? TimeUnit.NANOSECONDS.toMillis(age(now, ftNs)) : -1)
-                + " housekeepingTickAgeMs=" + (ht ? TimeUnit.NANOSECONDS.toMillis(age(now, htNs)) : -1)
+                + " followerTickAgeMs=" + (ft ? TimeUnit.NANOSECONDS.toMillis(age(nowNs, ftNs)) : -1)
+                + " housekeepingTickAgeMs=" + (ht ? TimeUnit.NANOSECONDS.toMillis(age(nowNs, htNs)) : -1)
                 + (verified ? " verify=VERIFIED" : " verify=" + verifyDetail);
         return new NodeReadiness.Probe(live, ready, detail);
     }
 
-    private String reason(final long now, final boolean ft, final long ftNs, final long a, final long r,
+    private String reason(final long nowNs, final boolean ft, final long ftNs, final long a, final long r,
                           final boolean alive, final long timeLag, final long shadowAge) {
         final String early = gate();
         if (early != null) {
@@ -265,7 +277,7 @@ public final class ReplicaReadiness {
         if (!verified) {
             return "unverified continuation"; // the detail names what the trust waits for
         }
-        if (!ft || age(now, ftNs) >= readyStaleNs) {
+        if (!ft || age(nowNs, ftNs) >= readyStaleNs) {
             return "stale-follower";
         }
         final String disk = diskFull;

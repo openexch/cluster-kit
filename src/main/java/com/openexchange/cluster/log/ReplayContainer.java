@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.log;
 
+import com.openexchange.cluster.time.ClusterTime;
 import io.aeron.cluster.VersionValidator;
 import io.aeron.cluster.codecs.ClusterAction;
 import io.aeron.cluster.codecs.CloseReason;
@@ -37,6 +38,7 @@ public final class ReplayContainer implements ClusterLogListener {
     private final ShadowEngine engine;
     private final int appVersion;
     private final VersionValidator validator;
+    private final ClusterTime time;
     private final ShadowTriggerListener triggers;
     private final long[] counts = new long[FrameKind.values().length];
 
@@ -55,9 +57,11 @@ public final class ReplayContainer implements ClusterLogListener {
     /**
      * @param appVersion the member's {@code ClusteredServiceContainer.Context.appVersion()}
      * @param validator  the member's {@code appVersionValidator()}
+     * @param time       the configured cluster time unit: a term event of another unit stops UNSUPPORTED_TIME_UNIT
      */
     public ReplayContainer(final ShadowEngine engine, final int appVersion, final VersionValidator validator,
-                           final ShadowTriggerListener triggers) {
+                           final ClusterTime time, final ShadowTriggerListener triggers) {
+        this.time = Objects.requireNonNull(time, "time");
         this.engine = Objects.requireNonNull(engine, "engine");
         this.appVersion = appVersion;
         this.validator = Objects.requireNonNull(validator, "validator");
@@ -200,8 +204,9 @@ public final class ReplayContainer implements ClusterLogListener {
             throw latch(ReplayStoppedException.Reason.INCOMPATIBLE_APP_VERSION,
                     "container=" + appVersion + " log=" + logAppVersion + " @" + logPosition, null);
         }
-        if (timeUnit != TimeUnit.MILLISECONDS) {
-            throw latch(ReplayStoppedException.Reason.UNSUPPORTED_TIME_UNIT, timeUnit + " @" + logPosition, null);
+        if (timeUnit != time.unit()) {
+            throw latch(ReplayStoppedException.Reason.UNSUPPORTED_TIME_UNIT,
+                    "log=" + timeUnit + " configured=" + time.unit() + " @" + logPosition, null);
         }
         this.logPosition = logPosition;
         this.clusterTime = timestamp;

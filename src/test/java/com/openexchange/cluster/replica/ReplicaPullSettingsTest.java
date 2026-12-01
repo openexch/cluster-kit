@@ -78,6 +78,7 @@ public class ReplicaPullSettingsTest {
 
     static ReplicaReadiness readiness() {
         return new ReplicaReadiness(5_000, 30_000, 1024, 0, 0, SystemNanoClock.INSTANCE, SystemEpochClock.INSTANCE,
+                com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS),
                 () -> 5, () -> -1, Set.of());
     }
 

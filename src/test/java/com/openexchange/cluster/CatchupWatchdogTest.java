@@ -109,6 +109,60 @@ public class CatchupWatchdogTest {
         assertEquals(List.of(1), halts);
     }
 
+    /**
+     * The member cut its own log after a host restart (the loss flag is pending): the cut range is what it misses,
+     * a restart cannot bring it back, so the exit is 78 with the named reason and the cut in the line.
+     */
+    @Test
+    public void belowTheLeadersLogStartAfterAHostRestartCutItExits78NamingTheCut() throws Exception {
+        final java.io.File dir = java.nio.file.Files.createTempDirectory("catchup-loss-").toFile();
+        try {
+            ArchiveLossAck.raise(dir, "recording=0 kind=log cut_position=3105056 previous_end=3200000"
+                    + " bytes_removed=94944");
+            final EngineLifecycle lf = lifecycle();
+            final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+                    () -> ArchiveLossAck.status(dir));
+            assertFalse(failedAttempt(w));
+            assertFalse(failedAttempt(w));
+            assertTrue(failedAttempt(w));
+            final List<String> critical = logs.stream().filter(l -> l.contains("CRITICAL")).toList();
+            assertEquals(logs.toString(), 1, critical.size());
+            assertTrue(critical.get(0), critical.get(0).contains("this member's log position 3105056 is below the"
+                    + " log start position 3145728 of the leader (member 2) after this member cut its log at a host"
+                    + " restart")
+                    && critical.get(0).contains("cut at 3105056")
+                    && critical.get(0).contains("reason=HOST_RESTART_CUT_BELOW_LEADER_LOG_START")
+                    && critical.get(0).contains("step=reseed this member")
+                    && critical.get(0).contains("exiting 78"));
+            lf.awaitStop();
+            lf.finish();
+            assertEquals(List.of(78), halts);
+        } finally {
+            org.agrona.IoUtil.delete(dir, true);
+        }
+    }
+
+    /** Without a pending flag (acknowledged, or never raised) the exit stays 1. */
+    @Test
+    public void anAcknowledgedFlagLeavesTheExitAtOne() throws Exception {
+        final java.io.File dir = java.nio.file.Files.createTempDirectory("catchup-acked-").toFile();
+        try {
+            ArchiveLossAck.raise(dir, "recording=0 kind=log cut_position=3105056");
+            ArchiveLossAck.ack(dir, "op", "reviewed", 1L);
+            final EngineLifecycle lf = lifecycle();
+            final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+                    () -> ArchiveLossAck.status(dir));
+            for (int i = 0; i < 3; i++) {
+                failedAttempt(w);
+            }
+            lf.awaitStop();
+            lf.finish();
+            assertEquals(List.of(1), halts);
+        } finally {
+            org.agrona.IoUtil.delete(dir, true);
+        }
+    }
+
     /** The log is there: the failures have another cause, so the member says so and keeps trying. */
     @Test
     public void notBelowTheLogStartItSaysSoAndKeepsTrying() {

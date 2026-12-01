@@ -384,6 +384,16 @@ public final class EngineLifecycle {
      *                                  ({@code ENGINE_REJOIN_PROBE_STREAM_ID}) equals the context's consensus stream
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context) {
+        return watchQuorum(context, null);
+    }
+
+    /**
+     * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context)}, with the member's archive directory: when its
+     * host-restart loss flag is pending, the catch-up watchdog exits {@link #EXIT_CONFIG} naming the cut instead of
+     * {@link #EXIT_FATAL}.
+     */
+    public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
+                                      final java.io.File archiveDir) {
         // before anything is armed: on the consensus stream the probe would count a restoring peer as reachable
         final int probeStreamId = PeerReachability.probeStreamId();
         final String probeRefusal = PeerReachability.probeStreamRefusal(probeStreamId, context.consensusStreamId());
@@ -398,7 +408,7 @@ public final class EngineLifecycle {
         watchRejoin(RejoinWatchdog.of(this, context, rejoinWaitMs, leaderElectWaitMs, rejoinPeerWindowMs,
                 probeStreamId), "peer probe on participation stream " + probeStreamId + " ("
                 + PeerReachability.PROBE_STREAM_ID_ENV + ")");
-        watchCatchup(CatchupWatchdog.of(this, context, catchupRefusals, catchupRefusalWaitMs));
+        watchCatchup(CatchupWatchdog.of(this, context, catchupRefusals, catchupRefusalWaitMs, archiveDir));
         return quorum;
     }
 

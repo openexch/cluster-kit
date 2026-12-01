@@ -218,6 +218,7 @@ public class ReplicaPullSmokeTest {
                                         final ShadowPullSettings pull, final java.util.Set<ReplicaNegativeControl> off)
             throws IOException {
         final ReplicaConfig.Builder builder = ReplicaConfig.builder()
+                .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
                 .memberHosts(List.of("localhost"))
                 .sourceType(ClusterBackup.SourceType.ANY)
                 .replicaAddress("localhost")

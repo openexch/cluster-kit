@@ -877,6 +877,10 @@ public final class BundleCapture {
             if (!result.captured) {
                 System.exit(0);
             }
+        } catch (final ArchiveBoot.Refused refused) {
+            // a refused staging archive is a decision about its files, not a crash
+            System.err.println("[BUNDLE] " + refused.line());
+            System.exit(refused.exitCode());
         } catch (final Exception e) {
             System.err.println("[BUNDLE] FAILED: " + e.getMessage());
             e.printStackTrace();

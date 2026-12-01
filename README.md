@@ -25,7 +25,7 @@ auth policy, its image format), the engine passes it in.
 
 | Package | What it holds |
 |---|---|
-| `com.openexchange.cluster` | Snapshots and retention: `SnapshotCadence` (leader-side snapshot trigger, by log bytes with a timer floor), `SnapshotEnvelope` (magic, version, length, CRC32C around a snapshot payload), `SnapshotLayouts` (the snapshot layouts one build reads, the current and the previous one, and the layout it writes, picked by the recorded behaviour version), `WireCeiling` (the ingress wire gate: a frame above the recorded ceiling is dropped from its header before the jar range is consulted; the ceiling only rises; a jar below it stops), `SnapshotImageReader`, `SnapshotLogPruner`, `ArchiveHousekeeping`, `RetentionWatermark`, `ReaderRegistry`, `ClusterMemberPositions`, `StagingArchive`, `BundleCapture`. Node process: `EngineLifecycle`, `QuorumWatchdog`, `NodeEndpoint` (`/health`, `/ready`, `/metrics`), `NodeReadiness`, `ConsensusReadiness`, `ConsensusCommitObserver`, `StallMetrics` (Aeron's duty-cycle and snapshot-duration counters as `/metrics` series), `LogTimestamps` (one time format at the start of every log line). Wiring: `ClusterPorts` (UDP offsets 1..5 and the HTTP endpoint at offset 6), `ConsensusChannel` (the consensus term), `TimerPort`, `TermTimerId`. Driver and transport checks: `EmbeddedDriverDir` (refuses a live driver's directory, replaces a stale one), `SocketBufferProbe` (the kernel's grant of a socket buffer against the configured size). |
+| `com.openexchange.cluster` | Snapshots and retention: `SnapshotCadence` (leader-side snapshot trigger, by log bytes with a timer floor), `SnapshotEnvelope` (magic, version, length, CRC32C around a snapshot payload), `SnapshotLayouts` (the snapshot layouts one build reads, the current and the previous one, and the layout it writes, picked by the recorded behaviour version), `WireCeiling` (the ingress wire gate: a frame above the recorded ceiling is dropped from its header before the jar range is consulted; the ceiling only rises; a jar below it stops), `SnapshotImageReader`, `SnapshotLogPruner`, `ArchiveHousekeeping`, `RetentionWatermark`, `ReaderRegistry`, `ClusterMemberPositions`, `StagingArchive`, `BundleCapture`. Archive boot: `ArchiveBoot` (record checksums, format marker, tail repair after a hard stop, host-restart verify and cut), `ArchiveDurability` (the four required durability settings), `ArchiveLossAck` (the host-restart loss flag and its acknowledgement). Node process: `EngineLifecycle`, `QuorumWatchdog`, `NodeEndpoint` (`/health`, `/ready`, `/metrics`), `NodeReadiness`, `ConsensusReadiness`, `ConsensusCommitObserver`, `StallMetrics` (Aeron's duty-cycle and snapshot-duration counters as `/metrics` series), `LogTimestamps` (one time format at the start of every log line). Wiring: `ClusterPorts` (UDP offsets 1..5 and the HTTP endpoint at offset 6), `ConsensusChannel` (the consensus term), `TimerPort`, `TermTimerId`. Driver and transport checks: `EmbeddedDriverDir` (refuses a live driver's directory, replaces a stale one), `SocketBufferProbe` (the kernel's grant of a socket buffer against the configured size). |
 | `com.openexchange.cluster.auth` | Session authentication and authorisation shared by both engines: credentials, principals, key table, `ClusterAuthenticator`, `ClassAuthorisationService`. See [docs/auth.md](docs/auth.md). |
 | `com.openexchange.cluster.journal` | Journal retention: `JournalRetention` (the one purge owner for a member's journal recordings: a record goes only when every registered reader has applied it), `JournalRetentionAgent` (its thread inside a member), `JournalReaders` and `JournalReaderTool` (the reader cursor files and the command that writes them), `JournalProfile` (what an engine tells the kit about one journal), `RecordingTail` (the last message of a recording, read without a replay that starts inside a frame). See "Journal retention" below. |
 | `com.openexchange.cluster.log` | `ClusterLogReader` (reads a committed cluster log without a cluster), `ReplayContainer`, `ShadowEngine` (the apply interface an engine implements), `SkipWindow`. |
@@ -48,6 +48,10 @@ CI (`.github/workflows/build.yml`) runs the same. The Aeron and Agrona versions 
 constants (message block lengths, the schema version) into the kit's classes, so
 the kit is only correct on the Aeron it was compiled against. An Aeron bump moves
 the kit, both engines and the C++ dependency lock together.
+
+Every archive records with CRC-32C, and Agrona's CRC-32C needs
+`--add-opens java.base/java.util.zip=ALL-UNNAMED` on JDK 21; the surefire
+`argLine` passes it, and so must every launcher that runs an archive.
 
 Test settings (system properties, defaults in brackets):
 
@@ -111,6 +115,11 @@ system property:
 | `JOURNAL_RETENTION_PASS_TIMEOUT_MS` / `-Djournal.retention.pass.timeout.ms` | `JournalRetentionAgent` | `10000` (1000..600000). The budget of one pass over one journal (listing, one-record reads, purges). |
 | `JOURNAL_RETENTION_ALARM_BYTES` / `-Djournal.retention.alarm.bytes` | `JournalRetention` | `2147483648` (1048576..1099511627776). Bytes of one journal a member holds above which every pass prints a CRITICAL line. An alarm, not a limit. |
 | `JOURNAL_RETENTION_STALE_MS` / `-Djournal.retention.stale.ms` | `JournalRetention` | `3600000` (1000..604800000). Age of the oldest reader file above which every pass prints a CRITICAL line. It does not change the bound. |
+
+| `ARCHIVE_FILE_SYNC_LEVEL` / `-Darchive.file.sync.level` | `ArchiveDurability`, `ArchiveBoot` | none, required: `0`, `1` or `2`. The archive's file and catalog sync level and the consensus module's file sync level; the settlement journal archive runs at `max(level, 1)`. An Aeron sync property that is set must equal it. See [Archive boot after a hard stop](#archive-boot-after-a-hard-stop). |
+| `ARCHIVE_HOST_RESTART_VERIFY` / `-Darchive.host.restart.verify` | `ArchiveDurability`, `ArchiveBoot` | none, required: `recent` or `all`. What is verified after a host restart: the newest segments, or every segment of every active recording. |
+| `ARCHIVE_HOST_RESTART_MIN_SEGMENTS` / `-Darchive.host.restart.min.segments` | `ArchiveDurability`, `ArchiveBoot` | none, required: `1..1024`. The newest segments `recent` verifies at least. |
+| `ARCHIVE_EVIDENCE_MAX_BYTES` / `-Darchive.evidence.max.bytes` | `ArchiveDurability`, `ArchiveBoot` | none, required: `0..1099511627776`. The bound on the bytes kept under `oe-tail-evidence/`. |
 
 A value outside its range refuses the start: `EngineLifecycle.install` parses
 every row above before any thread starts. The `JOURNAL_RETENTION_*` rows are the
@@ -530,6 +539,60 @@ the snapshot cadence thresholds (`SnapshotCadence`, defaults 1 GiB of log or
 `SHADOW_DEEP_READ_PACE_MS`, `SHADOW_RETAIN_N`, `SHADOW_FLOOR_MARGIN`,
 `SHADOW_ANCHOR_RULE` and the `SHADOW_PULL_*` puller settings (ranges in
 [docs/shadow.md](docs/shadow.md)). The engine READMEs list the names they read.
+
+### Archive boot after a hard stop
+
+`ArchiveBoot.prepare` runs before every archive launch (both engines' member
+archives, the settlement journal archive, the replica, the bundle staging
+archive; `ArchiveLaunchSitesTest` scans for launches without it). After a hard
+stop the archive then boots with a log that is exactly what it durably holds, or
+the start is refused with a named reason (exit 78, one
+`[ARCHIVE-TAIL] REFUSED reason=<NAME> ... step=<manual step>` line). In order:
+
+1. One CRC-32C is computed: without the `java.util.zip` opens the start is refused
+   (`CRC32C_UNAVAILABLE`) before anything is written.
+2. The record checksum (CRC-32C, always on), no replay checksum, and the profile's
+   sync level are set on the archive context.
+3. An exclusive OS lock on `oe-archive.lock` is taken for the life of the process;
+   Aeron's mark file is checked too (a moving activity timestamp is a live archive;
+   a killed one is waited out, never refused).
+4. `oe-archive-format` marks a directory whose every data frame carries a CRC. A
+   directory with data and no valid marker, or a catalog entry without a checksum,
+   is refused: such an archive cannot be told apart from a damaged one.
+5. `oe-archive-host` records the kernel boot id. The same boot id means only a
+   process died and the page cache survived; another one means the host restarted.
+6. Every active recording's last segment is walked frame by frame, every data
+   frame's CRC checked, and its tail classified: a torn last frame (a page-aligned
+   zero suffix) is erased with Aeron's own erase and its bytes kept as evidence; a
+   complete last frame Aeron's own recovery would refuse (a padding frame across a
+   page, a frame across its 1 MiB read chunk) gets its stop position written; any
+   other shape is refused by name. Every step is recorded in `oe-tail-repairs.log`
+   and repeated safely after a crash in between.
+7. After a host restart at an effective sync level 0 (the lowest level any run
+   used since the host last booted), the newest segments (or all) are verified and
+   the log is cut at the first lost write: the member rejoins and catches up, and
+   stays flagged (`oe-host-restart-loss.pending`,
+   `<prefix>_archive_host_restart_loss_unacked 1`) until an operator runs
+   `java -cp <kit> com.openexchange.cluster.ArchiveLossAck <archiveDir> --operator <name> --note <text>`.
+   The flag is raised on every such host restart, also when nothing was found to
+   cut: a lost suffix reads as a clean end. A cut or an end below the newest
+   snapshot, below the last term base or below every peer's log start, a cut on a
+   journal whose continuity the engine has not shown, damage that is not a lost
+   write, or a catalog stop older than the data on disk is refused instead. At
+   level 1 or 2 only the one unforced block may be cut, without a flag.
+
+Never run `ArchiveTool verify` on a member's archive: after a cut at a segment
+base it reports the stop as an invariant violation and marks the recording
+INVALID (Aeron launches it), and its "y" answer removes a complete last frame
+that may be committed. Every refusal names its own manual step instead.
+
+The engine keeps the returned `TailReport` for the life of the process (it holds
+the lock), calls `verifyAfterLaunch` once the archive runs, adds
+`TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
+and passes its archive directory to `EngineLifecycle.watchQuorum(context,
+archiveDir)` so the catch-up watchdog exits 78
+(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START`) instead of 1 when a member that cut
+its log can no longer catch up.
 
 ## License
 

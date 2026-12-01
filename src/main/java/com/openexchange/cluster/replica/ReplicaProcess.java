@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.replica;
 
+import com.openexchange.cluster.ArchiveBoot;
+import com.openexchange.cluster.ArchiveRole;
 import com.openexchange.cluster.EngineLifecycle;
 import com.openexchange.cluster.NodeEndpoint;
 import com.openexchange.cluster.shadow.ShadowCounters;
@@ -120,6 +122,7 @@ public final class ReplicaProcess implements AutoCloseable {
 
     private ClusterBackupMediaDriver embedded;
     private Archive archiveProcess;
+    private ArchiveBoot.TailReport archiveBoot;
     private ClusterBackup backup;
     private Aeron aeron;
     private AeronArchive followerArchive;
@@ -141,7 +144,15 @@ public final class ReplicaProcess implements AutoCloseable {
      * {@code startupFailed} on a throw and {@code finish} after the return (the AC:58-67 discipline).
      */
     public static void run(final ReplicaConfig cfg, final ReplicaEngine engine, final EngineLifecycle lifecycle) {
-        try (ReplicaProcess ignored = launch(cfg, engine, of(lifecycle), null)) {
+        final ReplicaProcess p;
+        try {
+            p = launch(cfg, engine, of(lifecycle), null);
+        } catch (final ArchiveBoot.Refused refused) {
+            // a refused archive is a decision about the files, not a crash: exit 78, the unit does not restart
+            lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, refused.line());
+            return;
+        }
+        try (ReplicaProcess ignored = p) {
             lifecycle.awaitStop();
         }
     }
@@ -186,16 +197,21 @@ public final class ReplicaProcess implements AutoCloseable {
             }
         });
         cfg.faults.backupContext(backupCtx); // a test seam (the named-copy rig); NONE in production
+        final Archive.Context archiveCtx = ReplicaContexts.archive(cfg, errorHandler);
+        // record checksums, the profile's sync level, the tail repair; held for the life of the process
+        archiveBoot = ArchiveBoot.prepare(archiveCtx, ArchiveRole.REPLICA, cfg.archiveDurability, "replica",
+                engine.build(), line -> System.out.println("[REPLICA] " + line));
         if (external) {
             System.out.println("[REPLICA] Driver mode EXTERNAL: connecting to media driver at " + cfg.aeronDir);
             host.awaitExternalDriver(cfg.aeronDir, cfg.externalDriverTimeoutMs);
-            archiveProcess = Archive.launch(ReplicaContexts.archive(cfg, errorHandler));
+            archiveProcess = Archive.launch(archiveCtx);
             backup = ClusterBackup.launch(backupCtx);
         } else {
             System.out.println("[REPLICA] Driver mode EMBEDDED: driver at " + cfg.aeronDir);
             embedded = ClusterBackupMediaDriver.launch(ReplicaContexts.driver(cfg).errorHandler(errorHandler),
-                    ReplicaContexts.archive(cfg, errorHandler), backupCtx);
+                    archiveCtx, backupCtx);
         }
+        archiveBoot.verifyAfterLaunch(archiveCtx, cfg.archiveDurability.archiveLevel(ArchiveRole.REPLICA));
         aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(cfg.aeronDir).errorHandler(errorHandler));
         followerArchive = AeronArchive.connect(ReplicaContexts.localArchiveClient(cfg).aeron(aeron)
                 .ownsAeronClient(false));
@@ -234,6 +250,7 @@ public final class ReplicaProcess implements AutoCloseable {
         housekeeping.backupState(this::backupState);
         metrics = new ReplicaMetrics(follower, events, readiness, shadowCounters, this::backupState, clock, wall);
         metrics.housekeeping(housekeeping);
+        metrics.archive(archiveBoot);
         endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build());
         try {
             endpoint.start(cfg.nodePort);
@@ -333,6 +350,7 @@ public final class ReplicaProcess implements AutoCloseable {
             CloseHelper.quietClose(backup);
             CloseHelper.quietClose(archiveProcess);
         }
+        CloseHelper.quietClose(archiveBoot);
         if (rebootstrap != null && !early) {
             moveClusterAside(rebootstrap, true);
         }

@@ -45,6 +45,13 @@ public final class ReplicaMetrics {
         this.housekeeping = housekeeping;
     }
 
+    /** The replica archive's boot report: its tail counters and the host-restart loss flag join the body. */
+    public void archive(final com.openexchange.cluster.ArchiveBoot.TailReport report) {
+        this.archive = report;
+    }
+
+    private volatile com.openexchange.cluster.ArchiveBoot.TailReport archive;
+
     /** The host's self-check timing ({@code shadow_selfcheck_ms_last}). */
     public void selfCheckMsLast(final LongSupplier supplier) {
         this.selfCheckMsLast = Objects.requireNonNull(supplier, "supplier");
@@ -52,6 +59,12 @@ public final class ReplicaMetrics {
 
     public String body() {
         final StringBuilder sb = new StringBuilder(4096);
+        final com.openexchange.cluster.ArchiveBoot.TailReport boot = archive;
+        if (boot != null) {
+            sb.append(boot.metrics("replica"));
+            sb.append(com.openexchange.cluster.ArchiveLossAck.metricsLines(boot.archiveDir(), "replica",
+                    boot.role()));
+        }
         final long applied = follower.appliedPosition();
         final long recorded = follower.recordedPosition();
         line(sb, "shadow_replica_applied_position", applied);

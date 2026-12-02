@@ -185,7 +185,9 @@ public final class ReplicaProcess implements AutoCloseable {
             System.err.println("[REPLICA] " + line);
         }
         final boolean external = cfg.driverMode == ReplicaConfig.DriverMode.EXTERNAL;
+        final ReplayImageWait.MapFailures replayMapFailures = new ReplayImageWait.MapFailures();
         final ErrorHandler errorHandler = t -> {
+            replayMapFailures.onError(t); // the follower's pending replay ends at its mapping failure
             final long n = aeronErrors.incrementAndGet();
             System.err.println("[REPLICA] Aeron error #" + n + ": " + t);
             host.onError(t, external);
@@ -242,7 +244,7 @@ public final class ReplicaProcess implements AutoCloseable {
             }
         };
         follower = new ReplicaFollower(cfg, engine, aeron, followerArchive, ReplicaContexts.localArchiveClient(cfg),
-                events, readiness, shadowCounters, verdicts, clock, ReplicaContexts.idle(cfg), halt);
+                events, readiness, shadowCounters, verdicts, clock, ReplicaContexts.idle(cfg), halt, replayMapFailures);
         followerRef[0] = follower;
         housekeeping = new ReplicaHousekeeping(cfg, aeron, ReplicaContexts.localArchiveClient(cfg), follower,
                 readiness, shadowCounters, verdicts, clock, host::fatal);

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.replica;
 
-import com.openexchange.cluster.NodeEndpoint;
 import com.openexchange.cluster.shadow.ShadowKind;
 import org.junit.Test;
 
@@ -156,7 +155,7 @@ public class ReplicaActivityTest {
         a.emit(ReplicaActivity.Kind.FOLLOW_STARTED, 0, "following \"L\"\n");
         a.emit(ReplicaActivity.Kind.ORACLE_MATCH, ShadowKind.ALIGNED, 4096, ReplicaActivity.NONE,
                 ReplicaActivity.NONE, "equal");
-        final NodeEndpoint.JsonReply r = a.reply("after=0&limit=5", sb -> sb.append("\"appliedPosition\":4096"));
+        final ReplicaActivity.Reply r = a.reply("after=0&limit=5", sb -> sb.append("\"appliedPosition\":4096"));
         assertEquals(200, r.status());
         final String b = r.body();
         assertTrue(b, b.startsWith("{\"schema\":1,\"instance\":1700000000000000,\"capacity\":16,\"newestSeq\":2,"
@@ -172,7 +171,7 @@ public class ReplicaActivityTest {
     public void theReplyWithoutAQueryUsesTheDefaults() {
         final ReplicaActivity a = feed(16);
         a.emit(ReplicaActivity.Kind.CAUGHT_UP, 1, "c");
-        final NodeEndpoint.JsonReply r = a.reply(null, null);
+        final ReplicaActivity.Reply r = a.reply(null, null);
         assertEquals(200, r.status());
         assertTrue(r.body(), r.body().contains("\"after\":0,") && r.body().endsWith("\"message\":\"c\"}]}"));
         assertFalse(r.body(), r.body().contains(",,"));
@@ -193,7 +192,7 @@ public class ReplicaActivityTest {
     }
 
     private static void assertRefused(final ReplicaActivity a, final String query, final String why) {
-        final NodeEndpoint.JsonReply r = a.reply(query, null);
+        final ReplicaActivity.Reply r = a.reply(query, null);
         assertEquals(query, 400, r.status());
         assertEquals("{\"error\":\"" + why + "\"}", r.body());
     }

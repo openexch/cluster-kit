@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.replica;
 
-import com.openexchange.cluster.NodeEndpoint;
 import com.openexchange.cluster.shadow.ShadowKind;
 
 import java.util.ArrayList;
@@ -24,6 +23,9 @@ import java.util.function.LongSupplier;
  * a duration in microseconds and a size in bytes where they apply (-1 otherwise), and a short message.
  * {@link #instance} is the process's start time in microseconds: a reader that sees it change knows the sequence
  * restarted.</p>
+ *
+ * <p>The wall clock is injected ({@link ReplicaProcess} passes the epoch clock): the timestamps are for the reader,
+ * never an input of a decision, and the follower's closure reads no clock of its own.</p>
  */
 public final class ReplicaActivity {
 
@@ -174,12 +176,6 @@ public final class ReplicaActivity {
         this.instance = epochMicros.getAsLong();
     }
 
-    /** The feed of a process: the wall clock and standard out. */
-    public static ReplicaActivity of(final ReplicaConfig cfg) {
-        return new ReplicaActivity(cfg.activityCapacity, org.agrona.concurrent.HighResolutionClock::epochMicros,
-                System.out::println);
-    }
-
     /** An event about no shadow, with no duration or size. */
     public long emit(final Kind kind, final long position, final String message) {
         return emit(kind, null, position, NONE, NONE, message);
@@ -281,12 +277,20 @@ public final class ReplicaActivity {
     // ------------------------------------------------------------------------------------------------ JSON
 
     /**
+     * The answer of {@code GET /activity}: an HTTP status and a JSON body. Its own type, not the endpoint's: this class
+     * is in the closure of the follower and the trigger policy, which must never reach the node endpoint (an HTTP
+     * server, and the member readiness it can be built from); {@link ReplicaProcess} adapts it to the route.
+     */
+    public record Reply(int status, String body) {
+    }
+
+    /**
      * {@code GET /activity?after=<seq>&limit=<n>}: {@code after} 0 or more (default 0), {@code limit} 1 to the
      * capacity (default {@value #DEFAULT_LIMIT}). Any other parameter, a repeated one or a value that is not a plain
      * decimal number is refused with 400. {@code state} appends the replica's current state as the members of one
      * JSON object (no braces), or nothing.
      */
-    public NodeEndpoint.JsonReply reply(final String rawQuery, final Consumer<StringBuilder> state) {
+    public Reply reply(final String rawQuery, final Consumer<StringBuilder> state) {
         long after = 0;
         int limit = Math.min(DEFAULT_LIMIT, ring.length);
         boolean sawAfter = false;
@@ -352,13 +356,13 @@ public final class ReplicaActivity {
             event(sb, e);
         }
         sb.append("]}");
-        return new NodeEndpoint.JsonReply(200, sb.toString());
+        return new Reply(200, sb.toString());
     }
 
-    private static NodeEndpoint.JsonReply refused(final String why) {
+    private static Reply refused(final String why) {
         final StringBuilder sb = new StringBuilder("{\"error\":");
         string(sb, why);
-        return new NodeEndpoint.JsonReply(400, sb.append('}').toString());
+        return new Reply(400, sb.append('}').toString());
     }
 
     /** A plain decimal number (digits only, at most 18), else -1. */

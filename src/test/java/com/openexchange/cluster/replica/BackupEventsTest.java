@@ -65,4 +65,29 @@ public class BackupEventsTest {
         assertEquals(4, e.replayBelowStart());
         assertEquals(false, BackupEvents.isReplayBelowStart("Live log replay failed: ERROR"));
     }
+    /** The feed hears a newly named member snapshot once, a retrieved set, and every reset. */
+    @Test
+    public void namedRetrievedAndResetsReachTheActivityFeed() {
+        final java.util.List<String> lines = new java.util.ArrayList<>();
+        final ReplicaActivity a = new ReplicaActivity(64, () -> 1L, lines::add);
+        final BackupEvents e = new BackupEvents(SystemNanoClock.INSTANCE);
+        e.activity(a);
+        final java.util.List<io.aeron.cluster.RecordingLog.Snapshot> named = java.util.List.of(
+                new io.aeron.cluster.RecordingLog.Snapshot(11, 2, 0, 65_536, 0, -1),
+                new io.aeron.cluster.RecordingLog.Snapshot(12, 2, 0, 65_536, 0, ClusterIdentityCheck.SERVICE_ID));
+        e.onBackupResponse(null, null, named);
+        e.onBackupResponse(null, null, named); // the same snapshot again: no second event
+        assertEquals(1, a.total(ReplicaActivity.Kind.MEMBER_SNAPSHOT_NAMED));
+        assertEquals(65_536, a.page(0, 1).events().get(0).position());
+        e.onUpdatedRecordingLog(null, java.util.List.of(
+                new io.aeron.cluster.RecordingLog.Snapshot(21, 2, 0, 65_536, 0, ClusterIdentityCheck.SERVICE_ID)));
+        e.onUpdatedRecordingLog(null, java.util.List.of()); // nothing retrieved: no event
+        assertEquals(1, a.total(ReplicaActivity.Kind.MEMBER_SNAPSHOT_RETRIEVED));
+        final ReplicaActivity.Event got = a.page(0, 1).events().get(0);
+        assertEquals(65_536, got.position());
+        org.junit.Assert.assertTrue(got.message(), got.message().contains("rec=21"));
+        e.onPossibleFailure(new ClusterException(BELOW_START));
+        assertEquals(1, a.total(ReplicaActivity.Kind.BACKUP_RESET));
+        assertEquals(3, lines.size());
+    }
 }

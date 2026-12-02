@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.44-runtime.20261202.imagewait.gc008729</version>
+    <version>0.1.45-runtime.20261203.activity.gd900fef</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

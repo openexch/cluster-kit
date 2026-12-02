@@ -158,6 +158,18 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     private volatile long lastWrittenPosition = -1;
     private volatile String diskFull;
     private volatile long failedResults;
+    /** The activity feed, or null (the pure policy tests that do not look at it). */
+    private volatile ReplicaActivity activity;
+    /** When the image now with the writer was handed over (this policy's clock), and its kind; one slot. */
+    private volatile long offeredNs = -1;
+    private final AtomicLongArray failedByKind = new AtomicLongArray(KINDS);
+    private final AtomicLongArray lastBytes = new AtomicLongArray(KINDS);
+    private final AtomicLongArray lastWriteUs = new AtomicLongArray(KINDS);
+    private final AtomicLongArray lastWriteWallUs = new AtomicLongArray(KINDS);
+    /** The last member compare of a held ALIGNED image: its verdict, position and wall time (us); null before. */
+    private volatile String lastVerdict;
+    private volatile long lastVerdictPosition = -1;
+    private volatile long lastVerdictWallUs = -1;
 
     /**
      * @param alignedWaitNs {@code REPLICA_ALIGNED_WAIT_MS}
@@ -190,7 +202,38 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         this.off = off.isEmpty() ? EnumSet.noneOf(ReplicaNegativeControl.class) : EnumSet.copyOf(off);
         for (int i = 0; i < KINDS; i++) {
             lastPosition.set(i, -1);
+            lastBytes.set(i, -1);
+            lastWriteUs.set(i, -1);
+            lastWriteWallUs.set(i, -1);
         }
+    }
+
+    /** The replica's activity feed: every trigger, serialize, hand-off, write result and member compare. */
+    public void activity(final ReplicaActivity activity) {
+        this.activity = Objects.requireNonNull(activity, "activity");
+    }
+
+    private void report(final ReplicaActivity.Kind kind, final ShadowKind shadow, final long position,
+                        final long durationUs, final long bytes, final String message) {
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            a.emit(kind, shadow, position, durationUs, bytes, message);
+        }
+    }
+
+    private void skipped(final ShadowKind kind, final long position, final String why) {
+        report(ReplicaActivity.Kind.SHADOW_SKIPPED, kind, position, ReplicaActivity.NONE, ReplicaActivity.NONE,
+                kind + " at " + position + " not written: " + why);
+    }
+
+    /** The member compare verdict of a held image, for the oracle state and the feed. */
+    private void verdict(final ReplicaActivity.Kind kind, final String verdict, final long position,
+                         final String message) {
+        lastVerdict = verdict;
+        lastVerdictPosition = position;
+        final ReplicaActivity a = activity;
+        lastVerdictWallUs = a == null ? -1 : a.nowUs();
+        report(kind, ShadowKind.ALIGNED, position, ReplicaActivity.NONE, ReplicaActivity.NONE, message);
     }
 
     /**
@@ -228,6 +271,9 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         lastActionClusterTime = timestamp;
         lastWallActionMs = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime());
         triggers.incrementAndGet(kind.ordinal());
+        report(ReplicaActivity.Kind.SHADOW_TRIGGER, kind, logPosition, ReplicaActivity.NONE, ReplicaActivity.NONE,
+                "snapshot action (" + (kind == ShadowKind.ALIGNED ? "cluster snapshot" : "standby toggle")
+                        + ") at " + logPosition + " in term " + leadershipTermId);
         if (kind == ShadowKind.STANDBY && off.contains(ReplicaNegativeControl.TRIGGER_IGNORES_STANDBY)) {
             return false;
         }
@@ -274,6 +320,9 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
 
     private void fireLocal(final long position, final long clusterTime) {
         triggers.incrementAndGet(ShadowKind.LOCAL.ordinal());
+        report(ReplicaActivity.Kind.SHADOW_TRIGGER, ShadowKind.LOCAL, position, ReplicaActivity.NONE,
+                ReplicaActivity.NONE, "no snapshot action for " + TimeUnit.MILLISECONDS.toMinutes(fallbackMs)
+                        + " min of cluster time: LOCAL fallback at " + position);
         fallbackTotal++;
         lastActionClusterTime = clusterTime;
         pending = ShadowKind.LOCAL;
@@ -347,13 +396,15 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         switch (v) {
             case EQUAL -> {
                 held = null;
+                verdict(ReplicaActivity.Kind.ORACLE_MATCH, "EQUAL", p, "ALIGNED image at " + p
+                        + " equals the member snapshot at the same position (" + image.payloadLength() + " B)");
                 if (fenced()) {
                     droppedAfterFence("ALIGNED at " + p + " (compared EQUAL)");
                     return true;
                 }
                 faults.beforeOffer(image, req.at());
                 final WriterPort w = writer;
-                if (w == null || !w.offer(req)) {
+                if (w == null || !handOff(w, req)) {
                     skippedBusy.incrementAndGet(ShadowKind.ALIGNED.ordinal());
                     fenceNow("FATAL replica: ALIGNED shadow at " + p + " refused by an idle writer thread after"
                             + " its member compare");
@@ -362,16 +413,20 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             }
             case DIFFERENT -> {
                 held = null; // the buffer keeps the image for the mismatch dump: nothing serializes after a fence
+                verdict(ReplicaActivity.Kind.ORACLE_MISMATCH, "MISMATCH", p, t.mismatchText());
                 fenceNow(FenceFamily.MISMATCH, t.mismatchText());
                 return true;
             }
             case OTHER_GENESIS -> {
                 held = null;
+                verdict(ReplicaActivity.Kind.ORACLE_OTHER_GENESIS, "OTHER_GENESIS", p, t.otherGenesisText());
                 fenceNow(FenceFamily.HISTORY, t.otherGenesisText());
                 return true;
             }
             case UNVERIFIABLE -> {
                 held = null;
+                verdict(ReplicaActivity.Kind.ORACLE_UNVERIFIABLE, "UNVERIFIABLE", p, "ALIGNED image at " + p
+                        + " can never be compared (no member snapshot at that position will be retrieved): dropped");
                 return true;
             }
             default -> { // PENDING, UNREADABLE (a torn copy), and AMBIGUOUS (never compared, not ready)
@@ -397,6 +452,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         held = null;
         t.heldDropped(p);
         verifyTimeouts++;
+        verdict(ReplicaActivity.Kind.ORACLE_TIMEOUT, "TIMEOUT", p, "no member snapshot at " + p
+                + " retrieved within REPLICA_VERIFY_WAIT_MS: that ALIGNED shadow is not written");
         System.err.println("[REPLICA] CRITICAL: no member snapshot at " + p + " retrieved within"
                 + " REPLICA_VERIFY_WAIT_MS=" + TimeUnit.NANOSECONDS.toMillis(t.verifyWaitNs()) + ": that ALIGNED"
                 + " shadow is not written; the next ALIGNED is compared");
@@ -449,6 +506,7 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         final WriterPort w = writer;
         if (w == null || identity.genesisId() <= 0) {
             unidentifiedTotal++;
+            skipped(kind, at.logPosition(), "the engine holds no genesis yet (before ADOPT)");
             System.out.println("[REPLICA] " + kind + " trigger at " + at.logPosition()
                     + " before the engine holds a genesis (before ADOPT): nothing written");
             return null;
@@ -463,10 +521,12 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         if (comparing && kind != ShadowKind.ALIGNED) {
             if (held != null) {
                 skippedBusy.incrementAndGet(kind.ordinal()); // the buffer holds an ALIGNED image awaiting its compare
+                skipped(kind, at.logPosition(), "the buffer holds an ALIGNED image awaiting its member compare");
                 return null;
             }
             if (!t.trusted()) {
                 untrustedTotal++;
+                skipped(kind, at.logPosition(), "UNVERIFIED (waiting for the first ALIGNED compare)");
                 System.out.println("[REPLICA] " + kind + " trigger at " + at.logPosition() + " while UNVERIFIED: not"
                         + " written (waiting for the first ALIGNED compare)");
                 return null;
@@ -475,6 +535,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
                 final BooleanSupplier rule = freshnessRule;
                 if (rule == null ? !t.fresh() : !rule.getAsBoolean()) {
                     t.staleSkipped(kind, at.logPosition(), t.newestNamed());
+                    skipped(kind, at.logPosition(), "the backup named a member snapshot at " + t.newestNamed()
+                            + ", above the last EQUAL position (stale until the next compare)");
                     return null;
                 }
             }
@@ -489,11 +551,14 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             if (held != null) {
                 held = null;
                 t.superseded(heldAt);
+                verdict(ReplicaActivity.Kind.ORACLE_SUPERSEDED, "SUPERSEDED", heldAt, "ALIGNED image at " + heldAt
+                        + " never compared: the ALIGNED at " + at.logPosition() + " replaces it");
             }
         }
         if (!w.isIdle()) {
             if (kind != ShadowKind.ALIGNED) {
                 skippedBusy.incrementAndGet(kind.ordinal());
+                skipped(kind, at.logPosition(), "the writer is still writing the previous image");
                 return null;
             }
             final long start = clock.nanoTime();
@@ -537,13 +602,17 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             }
             return null;
         }
-        serializeMsLast = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - t0);
+        final long serializeNs = clock.nanoTime() - t0;
+        serializeMsLast = TimeUnit.NANOSECONDS.toMillis(serializeNs);
         if (n > image.payloadCapacity() || n <= 0) {
             fenceNow("FATAL replica: image " + n + " B exceeds REPLICA_SHADOW_BUFFER_MB=" + bufferMb
                     + " (payload capacity " + image.payloadCapacity() + " B) at " + at.logPosition());
             return null;
         }
         image.setPayloadLength(n);
+        report(ReplicaActivity.Kind.SHADOW_SERIALIZED, kind, at.logPosition(), TimeUnit.NANOSECONDS.toMicros(serializeNs),
+                n, kind + " image at " + at.logPosition() + " serialized (" + n + " B)"
+                        + (comparing && kind == ShadowKind.ALIGNED ? "; held for the member snapshot compare" : ""));
         if (comparing && kind == ShadowKind.ALIGNED) {
             // written only after the compare with the member snapshot at the same position (pollHeld)
             held = request;
@@ -558,7 +627,7 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             droppedAfterFence(kind + " shadow at " + at.logPosition() + " (fenced during its serialize)");
             return null;
         }
-        if (!w.offer(request)) {
+        if (!handOff(w, request)) {
             skippedBusy.incrementAndGet(kind.ordinal());
             if (kind == ShadowKind.ALIGNED) {
                 fenceNow("FATAL replica: ALIGNED shadow at " + at.logPosition()
@@ -569,6 +638,24 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         return kind;
     }
 
+    /** The hand-off to the writer thread: stamps the start of the write and reports it when accepted. */
+    private boolean handOff(final WriterPort w, final ShadowWriterThread.Request request) {
+        final long p = request.at().logPosition();
+        // reported before the offer, so the writer's result never precedes it in the feed
+        report(ReplicaActivity.Kind.SHADOW_WRITE_STARTED, request.kind(), p, ReplicaActivity.NONE,
+                image.payloadLength(), request.kind() + " shadow at " + p + " handed to the writer thread ("
+                        + image.payloadLength() + " B)");
+        offeredNs = clock.nanoTime();
+        if (!w.offer(request)) {
+            offeredNs = -1;
+            failedByKind.incrementAndGet(request.kind().ordinal());
+            report(ReplicaActivity.Kind.SHADOW_WRITE_FAILED, request.kind(), p, ReplicaActivity.NONE,
+                    ReplicaActivity.NONE, request.kind() + " shadow at " + p + " refused by the writer thread (busy)");
+            return false;
+        }
+        return true;
+    }
+
     /** This policy fenced, or the replica's fence latch is set. */
     private boolean fenced() {
         return fencedFlag || fencedProbe.getAsBoolean();
@@ -577,6 +664,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     /** A pending trigger or a held image dropped because the replica is fenced; counted, never offered. */
     private void droppedAfterFence(final String what) {
         afterFenceDroppedTotal++;
+        report(ReplicaActivity.Kind.SHADOW_SKIPPED, null, ReplicaActivity.NONE, ReplicaActivity.NONE,
+                ReplicaActivity.NONE, what + " not handed to the shadow writer: the replica is fenced");
         System.err.println("[REPLICA] " + what + " not handed to the shadow writer: the replica is fenced");
     }
 
@@ -611,15 +700,31 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     @Override
     public void onResult(final ShadowWriterThread.Request request, final ShadowWriter.WriteResult result) {
         final ShadowKind kind = request.kind();
+        final long resultNs = clock.nanoTime();
+        final long handedNs = offeredNs;
+        offeredNs = -1;
+        final long writeUs = handedNs < 0 ? ReplicaActivity.NONE : TimeUnit.NANOSECONDS.toMicros(resultNs - handedNs);
+        final long p = request.at().logPosition();
         if (result.ok()) {
             written.incrementAndGet(kind.ordinal());
-            lastPosition.set(kind.ordinal(), request.at().logPosition());
-            lastWrittenPosition = request.at().logPosition();
-            lastWriteCompletedNs = clock.nanoTime();
+            lastPosition.set(kind.ordinal(), p);
+            lastBytes.set(kind.ordinal(), result.bytes());
+            lastWriteUs.set(kind.ordinal(), writeUs);
+            final ReplicaActivity a = activity;
+            lastWriteWallUs.set(kind.ordinal(), a == null ? -1 : a.nowUs());
+            lastWrittenPosition = p;
+            lastWriteCompletedNs = resultNs;
             diskFull = null;
+            report(ReplicaActivity.Kind.SHADOW_WRITE_DONE, kind, p, writeUs, result.bytes(), kind + " shadow at " + p
+                    + " recorded as rec=" + result.recordingId() + " (offer "
+                    + TimeUnit.NANOSECONDS.toMillis(result.offerNs()) + " ms, record "
+                    + TimeUnit.NANOSECONDS.toMillis(result.recordNs()) + " ms)");
             return;
         }
         failedResults++;
+        failedByKind.incrementAndGet(kind.ordinal());
+        report(ReplicaActivity.Kind.SHADOW_WRITE_FAILED, kind, p, writeUs, result.bytes() > 0 ? result.bytes()
+                : ReplicaActivity.NONE, kind + " shadow at " + p + " not written: " + result);
         if (result.reason() == ShadowWriter.Reason.ABORTED
                 && ShadowWriterThread.FENCED_BEFORE_WRITE.equals(result.detail())) {
             afterFenceDroppedTotal++;
@@ -695,6 +800,41 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
 
     public long failedResults() {
         return failedResults;
+    }
+
+    /** {@code shadow_replica_write_failed_total{kind}}: writes of {@code kind} refused, failed or aborted. */
+    public long failedTotal(final ShadowKind kind) {
+        return failedByKind.get(kind.ordinal());
+    }
+
+    /** The recorded size of the last OK write of {@code kind}, -1 before. */
+    public long lastBytes(final ShadowKind kind) {
+        return lastBytes.get(kind.ordinal());
+    }
+
+    /** Hand-off to recorded of the last OK write of {@code kind}, in microseconds, -1 before. */
+    public long lastWriteUs(final ShadowKind kind) {
+        return lastWriteUs.get(kind.ordinal());
+    }
+
+    /** Wall time (microseconds of the epoch) the last OK write of {@code kind} completed, -1 before. */
+    public long lastWriteWallUs(final ShadowKind kind) {
+        return lastWriteWallUs.get(kind.ordinal());
+    }
+
+    /** The verdict of the last member compare (EQUAL, MISMATCH, OTHER_GENESIS, ...), null before the first. */
+    public String lastVerdict() {
+        return lastVerdict;
+    }
+
+    /** The position of the last member compare, -1 before. */
+    public long lastVerdictPosition() {
+        return lastVerdictPosition;
+    }
+
+    /** Wall time (microseconds of the epoch) of the last member compare, -1 before. */
+    public long lastVerdictWallUs() {
+        return lastVerdictWallUs;
     }
 
     /** Non-null while the last write was refused for disk space (cleared by the next OK write). */

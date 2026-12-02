@@ -20,7 +20,7 @@ an environment variable; the engine README lists the setting names (in core:
 | `shadow-reader-R<slot>` | Bootstrap once, then follow L, apply it to the engine, raise shadow triggers. |
 | shadow writer | Serializes, self-checks and records shadow images. Reads the fence latch before every write. |
 | `shadow-housekeeping-R<slot>` | Shadow retention (the only shadow purger), purge of L below the floor, trim of retrieved member sets, purge of orphan recordings. |
-| node endpoint | `/health`, `/ready`, `/metrics`. |
+| node endpoint | `/health`, `/ready`, `/metrics`, `/activity`. |
 
 Media driver: embedded (dev, demo, tests) or an external `aeronmd`
 (production). In embedded mode, when `AERON_DIR` already exists, a driver
@@ -265,6 +265,76 @@ fails:
 The backup agent's own state is never an input. `/health` covers only the
 reader and housekeeping threads (`REPLICA_LIVENESS_STALE_MS`).
 
+## Activity
+
+The replica reports every step it takes. It is off the latency path and sends
+the members nothing for this: the events are kept in the process.
+
+`ReplicaActivity` is a ring of the last `REPLICA_ACTIVITY_CAPACITY` events
+(1024, 16..65 536). Every thread appends to it under one short lock. Each event
+is also one INFO line, `[REPLICA] activity #<seq> <KIND>[ <shadow kind>][
+pos=<p>][ bytes=<n>][ us=<d>]: <message>`, and one count in
+`replica_activity_events_total{kind}`.
+
+An event has a sequence number (1, 2, ... for the life of the process), the
+wall time in microseconds, its kind and severity (INFO, WARN, CRITICAL), the
+shadow kind when it is about one shadow, the log position it is about, a
+duration in microseconds and a size in bytes where they apply, and a message.
+
+| Area | Kinds |
+|---|---|
+| Process | `PROCESS_STARTED`, `STOPPING`, `DRIVER_LOST` (external driver), `AERON_ERROR` |
+| Bootstrap | `LOG_RECORDING_FOUND`, `SHADOW_PULLED` (start and result, with size and duration), `RESTORED` (kind, size, load and restore time), `GENESIS_START`, `REFUSED` |
+| Follow | `FOLLOW_STARTED`, `CAUGHT_UP`, `FELL_BEHIND` (above `REPLICA_READY_MAX_LAG_BYTES`), `APPLIED` (at most one per `REPLICA_ACTIVITY_APPLIED_SAMPLE_MS`, 10 000, 1000..3 600 000, while the log moves), `LIVE_RECORDING_LOST`, `LIVE_RECORDING_ALIVE`, `GENESIS_ADOPTED` |
+| Backup | `MEMBER_SNAPSHOT_NAMED`, `MEMBER_SNAPSHOT_RETRIEVED`, `BACKUP_RESET` |
+| Shadows | `SHADOW_TRIGGER`, `SHADOW_SERIALIZED` (size, serialize time), `SHADOW_SKIPPED` (and why), `SHADOW_WRITE_STARTED`, `SHADOW_WRITE_DONE` (recorded size, hand-off to recorded time), `SHADOW_WRITE_FAILED` |
+| Oracle | `ORACLE_MATCH`, `ORACLE_MISMATCH`, `ORACLE_OTHER_GENESIS`, `ORACLE_UNVERIFIABLE`, `ORACLE_TIMEOUT`, `ORACLE_SUPERSEDED`, `VERIFIED`, `VERIFICATION_LOST` |
+| Housekeeping | `SHADOWS_PURGED` (retention, or a history fence), `FLOOR_MOVED`, `LOG_PURGED` (bytes purged), `RETRIEVED_SETS_TRIMMED`, `ORPHANS_PURGED`, `CRASHED_WRITES_PURGED` |
+| Faults | `REBOOTSTRAP_DECIDED`, `REBOOTSTRAP_NOT_TAKEN` (as often as its log line), `FENCED`, `HELD` |
+
+A member restoring from the replica's archive (a pull) is served by the Aeron
+Archive inside the process. The archive has no hook that names the remote
+caller, so the replica cannot report it; the member's own pull is the record.
+
+`GET /activity?after=<seq>&limit=<n>` answers JSON. `after` is a sequence
+number (0 or more, default 0), `limit` 1 to the capacity (default 100). Any other
+parameter, a repeated one or a value that is not a plain decimal number is 400
+with `{"error": ...}`.
+
+```
+{"schema":1, "instance":<process start, us>, "capacity":1024,
+ "newestSeq":N, "oldestSeq":M, "after":A, "truncated":false, "nowUs":...,
+ "ready":true, "live":true, "detail":"<the /ready detail>",
+ "restorePath":"LOCAL_SHADOW", "restoredPosition":P,
+ "appliedPosition":P, "recordedPosition":R, "internalLagBytes":R-P,
+ "timeLagMs":T, "liveRecordingAlive":true,
+ "supplierMemberId":1, "supplierIsLeader":false, "backupResets":0,
+ "oracle":{"state":"VERIFIED", "verified":true, "verifiedPosition":V,
+           "matchTotal":n, "mismatchTotal":0, "mismatchPosition":-1, "held":false,
+           "lastVerdict":"EQUAL", "lastCheckPosition":V, "lastCheckUs":...},
+ "fenced":null,
+ "shadows":{"ALIGNED":{"position":..,"atUs":..,"bytes":..,"durationUs":..,"written":n,"failed":0},
+            "STANDBY":{...}, "LOCAL":{...}},
+ "events":[{"seq":N, "timeUs":..., "kind":"SHADOW_WRITE_DONE", "severity":"INFO",
+            "shadowKind":"ALIGNED", "position":P, "durationUs":d, "bytes":b,
+            "message":"..."}, ...]}
+```
+
+Events are newest first: those above `after`, at most `limit`. `truncated` is
+true when some events above `after` are not in the answer (overwritten in the
+ring, or beyond the limit). A reader polls with `after` set to the newest
+sequence number it holds; when `instance` changes, the process restarted and the
+numbering began again at 1. `oracle.state` is VERIFIED, UNVERIFIED, MISMATCH
+(the hold), FENCED or BOOTSTRAPPING.
+
+The lag behind the leader's commit position is not in the replica: the backup
+replays the supplier member's log bounded by that member's commit counter, on
+the member's host, and the commit position itself never reaches the replica.
+`internalLagBytes` (recorded minus applied) and `timeLagMs` (wall clock minus
+the cluster time of the last applied frame) are what the replica knows; a
+monitor that reads the members subtracts `appliedPosition` from the leader's
+commit position.
+
 ## Metrics
 
 Prefixes `shadow_replica_*`, `shadow_align_*`, `shadow_oracle_*`,
@@ -283,3 +353,13 @@ and the puller's `shadow_pull_*` (`shadow_pull_total`,
 `shadow_pull_aborted_leader_total`, `shadow_pull_skipped_leader_total`).
 Crashed writes: `shadow_replica_crashed_writes_purged_total` and the shared
 `shadow_crashed_writes_purged_total` (same count).
+Activity and the last write of each kind: `replica_activity_seq`,
+`replica_activity_capacity`, `replica_activity_events_total{kind}`,
+`shadow_replica_write_bytes_last{kind}`, `shadow_replica_write_us_last{kind}`
+(hand-off to recorded), `shadow_replica_write_at_ms{kind}` (epoch ms),
+`shadow_replica_write_failed_total{kind}`; the last member compare:
+`shadow_oracle_last_check_position`, `shadow_oracle_last_check_at_ms`,
+`shadow_oracle_last_check_equal` (1, 0, or -1 before the first).
+
+Every label value is quoted, including the series of the shared counter maps
+(`shadow_write_total{kind="ALIGNED"}`), which those maps name without quotes.

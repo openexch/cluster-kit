@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.replica;
 
+import com.openexchange.cluster.NodeReadiness;
 import com.openexchange.cluster.shadow.ShadowCounters;
 import com.openexchange.cluster.shadow.ShadowKind;
 import com.openexchange.cluster.time.ClusterTime;
@@ -15,8 +16,14 @@ import java.util.function.LongSupplier;
 /**
  * Plain Prometheus exposition of the replica: its own longs, the shadow {@link ShadowCounters} and the
  * {@code ShadowHousekeeping.Counters}. Reads volatile fields only, from the endpoint's HTTP thread; never touches the
- * engine. Commit-vs-applied lag needs the leader's commit position, which the replica cannot see between queries:
- * a monitor reads it from members.
+ * engine. Commit-vs-applied lag needs the leader's commit position, which the replica never receives: its backup
+ * replays the supplier member's log bounded by that member's commit counter, on the member's host. A monitor that
+ * reads the members subtracts {@code shadow_replica_applied_position} from the leader's commit position.
+ *
+ * <p>Label values are always quoted: the shared counter maps name their series {@code name{label=value}}, and a
+ * scraper that follows the exposition format refuses an unquoted value ({@link #quoteLabels}).</p>
+ *
+ * <p>{@link #state} writes the same facts as JSON members for {@code GET /activity}.</p>
  */
 public final class ReplicaMetrics {
 
@@ -30,6 +37,7 @@ public final class ReplicaMetrics {
     private final ClusterTime time;
     private volatile ReplicaHousekeeping housekeeping;
     private volatile LongSupplier selfCheckMsLast = () -> -1;
+    private volatile ReplicaActivity activity;
 
     public ReplicaMetrics(final ReplicaFollower follower, final BackupEvents events, final ReplicaReadiness readiness,
                           final ShadowCounters shadowCounters, final LongSupplier backupState, final NanoClock clock,
@@ -46,6 +54,11 @@ public final class ReplicaMetrics {
 
     public void housekeeping(final ReplicaHousekeeping housekeeping) {
         this.housekeeping = housekeeping;
+    }
+
+    /** The activity feed: its counts per kind join the body. */
+    public void activity(final ReplicaActivity activity) {
+        this.activity = activity;
     }
 
     /** The replica archive's boot report: its tail counters and the host-restart loss flag join the body. */
@@ -155,15 +168,140 @@ public final class ReplicaMetrics {
         line(sb, "shadow_oracle_dump_incomplete", follower.dumpIncomplete() ? 1 : 0);
         line(sb, "shadow_poisoned_purged_total", hk == null ? 0 : hk.poisonedPurgedTotal());
         line(sb, "shadow_align_actions_ring", trust == null ? 0 : trust.actionsRing());
+        for (final ShadowKind k : new ShadowKind[] {ShadowKind.ALIGNED, ShadowKind.STANDBY, ShadowKind.LOCAL}) {
+            line(sb, "shadow_replica_write_bytes_last{kind=\"" + k + "\"}", p == null ? -1 : p.lastBytes(k));
+            line(sb, "shadow_replica_write_us_last{kind=\"" + k + "\"}", p == null ? -1 : p.lastWriteUs(k));
+            line(sb, "shadow_replica_write_at_ms{kind=\"" + k + "\"}", p == null || p.lastWriteWallUs(k) < 0 ? -1
+                    : TimeUnit.MICROSECONDS.toMillis(p.lastWriteWallUs(k)));
+            line(sb, "shadow_replica_write_failed_total{kind=\"" + k + "\"}", p == null ? 0 : p.failedTotal(k));
+        }
+        line(sb, "shadow_oracle_last_check_position", p == null ? -1 : p.lastVerdictPosition());
+        line(sb, "shadow_oracle_last_check_at_ms", p == null || p.lastVerdictWallUs() < 0 ? -1
+                : TimeUnit.MICROSECONDS.toMillis(p.lastVerdictWallUs()));
+        line(sb, "shadow_oracle_last_check_equal", p == null || p.lastVerdict() == null ? -1
+                : "EQUAL".equals(p.lastVerdict()) ? 1 : 0);
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            line(sb, "replica_activity_seq", a.newestSeq());
+            line(sb, "replica_activity_capacity", a.capacity());
+            for (final ReplicaActivity.Kind k : ReplicaActivity.Kind.values()) {
+                line(sb, "replica_activity_events_total{kind=\"" + k + "\"}", a.total(k));
+            }
+        }
         for (final Map.Entry<String, Long> e : shadowCounters.snapshot().entrySet()) {
-            line(sb, e.getKey(), e.getValue());
+            line(sb, quoteLabels(e.getKey()), e.getValue());
         }
         if (hk != null) {
             for (final Map.Entry<String, Long> e : hk.counters().snapshot().entrySet()) {
-                line(sb, e.getKey(), e.getValue());
+                line(sb, quoteLabels(e.getKey()), e.getValue());
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * {@code name{a=x,b=y}} as {@code name{a="x",b="y"}}; a value already quoted, and a name without labels, are
+     * returned unchanged. Quotes and backslashes inside a value are escaped.
+     */
+    static String quoteLabels(final String series) {
+        final int open = series.indexOf('{');
+        if (open < 0 || !series.endsWith("}")) {
+            return series;
+        }
+        final String body = series.substring(open + 1, series.length() - 1);
+        if (body.isEmpty()) {
+            return series;
+        }
+        final StringBuilder sb = new StringBuilder(series.length() + 8).append(series, 0, open + 1);
+        boolean first = true;
+        for (final String pair : body.split(",", -1)) {
+            final int eq = pair.indexOf('=');
+            if (eq < 0) {
+                return series; // not a label list this method understands: leave it as it is
+            }
+            final String name = pair.substring(0, eq);
+            String value = pair.substring(eq + 1);
+            if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+                value = value.substring(1, value.length() - 1);
+            } else {
+                value = value.replace("\\", "\\\\").replace("\"", "\\\"");
+            }
+            sb.append(first ? "" : ",").append(name).append("=\"").append(value).append('"');
+            first = false;
+        }
+        return sb.append('}').toString();
+    }
+
+    /**
+     * The replica's state as JSON object members (no braces), for {@code GET /activity}: follow positions and lag,
+     * readiness, trust and the oracle, and the last shadow of each kind. Every value is read from the same volatile
+     * fields as {@link #body}.
+     */
+    public void state(final StringBuilder sb) {
+        final long applied = follower.appliedPosition();
+        final long recorded = follower.recordedPosition();
+        final NodeReadiness.Probe probe = readiness.probe();
+        sb.append("\"ready\":").append(probe.ready())
+                .append(",\"live\":").append(probe.live())
+                .append(",\"detail\":");
+        ReplicaActivity.string(sb, probe.detail());
+        sb.append(",\"restorePath\":\"").append(readiness.restorePath()).append('"')
+                .append(",\"restoredPosition\":").append(follower.restoredPosition())
+                .append(",\"appliedPosition\":").append(applied)
+                .append(",\"recordedPosition\":").append(recorded)
+                .append(",\"internalLagBytes\":").append(applied < 0 || recorded < 0 ? -1
+                        : Math.max(0, recorded - applied))
+                .append(",\"timeLagMs\":").append(ReplicaReadiness.timeLagMs(wall.time(),
+                        follower.appliedClusterTime(), time))
+                .append(",\"liveRecordingAlive\":").append(follower.liveRecordingAlive())
+                .append(",\"supplierMemberId\":").append(events.supplierMemberId())
+                .append(",\"supplierIsLeader\":").append(events.supplierIsLeader())
+                .append(",\"backupResets\":").append(events.resets());
+        final AlignmentTrust trust = follower.trust();
+        final ShadowTriggerPolicy p = follower.policy();
+        final String fenced = follower.fenced();
+        sb.append(",\"oracle\":{\"state\":\"").append(oracleState(trust, follower.holding(), fenced)).append('"')
+                .append(",\"verified\":").append(trust != null && trust.trusted())
+                .append(",\"verifiedPosition\":").append(trust == null ? -1 : trust.verifiedAt())
+                .append(",\"matchTotal\":").append(trust == null ? 0 : trust.equalTotal())
+                .append(",\"mismatchTotal\":").append(trust == null ? 0 : trust.mismatchTotal())
+                .append(",\"mismatchPosition\":").append(trust == null ? -1 : trust.mismatchAt())
+                .append(",\"held\":").append(p != null && p.holding())
+                .append(",\"lastVerdict\":");
+        ReplicaActivity.string(sb, p == null ? null : p.lastVerdict());
+        sb.append(",\"lastCheckPosition\":").append(p == null ? -1 : p.lastVerdictPosition())
+                .append(",\"lastCheckUs\":").append(p == null ? -1 : p.lastVerdictWallUs())
+                .append('}');
+        sb.append(",\"fenced\":");
+        ReplicaActivity.string(sb, fenced);
+        sb.append(",\"shadows\":{");
+        boolean first = true;
+        for (final ShadowKind k : new ShadowKind[] {ShadowKind.ALIGNED, ShadowKind.STANDBY, ShadowKind.LOCAL}) {
+            sb.append(first ? "" : ",").append('"').append(k).append("\":{")
+                    .append("\"position\":").append(p == null ? -1 : p.lastPosition(k))
+                    .append(",\"atUs\":").append(p == null ? -1 : p.lastWriteWallUs(k))
+                    .append(",\"bytes\":").append(p == null ? -1 : p.lastBytes(k))
+                    .append(",\"durationUs\":").append(p == null ? -1 : p.lastWriteUs(k))
+                    .append(",\"written\":").append(p == null ? 0 : p.writtenTotal(k))
+                    .append(",\"failed\":").append(p == null ? 0 : p.failedTotal(k))
+                    .append('}');
+            first = false;
+        }
+        sb.append('}');
+    }
+
+    /** VERIFIED, UNVERIFIED, MISMATCH (the hold), FENCED or BOOTSTRAPPING (no trust yet). */
+    static String oracleState(final AlignmentTrust trust, final boolean holding, final String fenced) {
+        if (holding) {
+            return "MISMATCH";
+        }
+        if (fenced != null) {
+            return "FENCED";
+        }
+        if (trust == null) {
+            return "BOOTSTRAPPING";
+        }
+        return trust.trusted() ? "VERIFIED" : "UNVERIFIED";
     }
 
     private static void line(final StringBuilder sb, final String name, final long value) {

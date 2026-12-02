@@ -58,6 +58,8 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     private volatile int liveCounterId = -1;
     private volatile long liveLogPosition = -1;
     private volatile long lastLiveProgressNs = -1;
+    /** The activity feed, or null. */
+    private volatile ReplicaActivity activity;
 
     public BackupEvents(final NanoClock clock) {
         this(clock, null);
@@ -66,6 +68,18 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     public BackupEvents(final NanoClock clock, final ClusterBackupEventsListener delegate) {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.delegate = delegate;
+    }
+
+    /** The replica's activity feed: resets, named and retrieved member snapshots. */
+    public void activity(final ReplicaActivity activity) {
+        this.activity = Objects.requireNonNull(activity, "activity");
+    }
+
+    private void report(final ReplicaActivity.Kind kind, final long position, final String message) {
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            a.emit(kind, position, message);
+        }
     }
 
     @Override
@@ -107,6 +121,7 @@ public final class BackupEvents implements ClusterBackupEventsListener {
             otherFailures++;
             System.err.println("[REPLICA-BACKUP] backup reset: " + ex);
         }
+        report(ReplicaActivity.Kind.BACKUP_RESET, liveLogPosition, "backup cycle reset (#" + resets + "): " + ex);
         if (delegate != null) {
             delegate.onPossibleFailure(ex);
         }
@@ -148,6 +163,10 @@ public final class BackupEvents implements ClusterBackupEventsListener {
                     || was.leadershipTermId() != newest.leadershipTermId())) {
                 newestNamed = new GenesisGuard.Named(newest.logPosition(), newest.leadershipTermId(),
                         newest.termBaseLogPosition());
+                report(ReplicaActivity.Kind.MEMBER_SNAPSHOT_NAMED, newest.logPosition(), "member "
+                        + supplierMemberId + (supplierIsLeader ? " (leader)" : " (leader is member " + leaderMemberId
+                        + ")") + " names its snapshot at " + newest.logPosition() + " in term "
+                        + newest.leadershipTermId() + "; " + snapshotsToRetrieve.size() + " recordings to retrieve");
             }
         }
         if (delegate != null) {
@@ -161,10 +180,21 @@ public final class BackupEvents implements ClusterBackupEventsListener {
         recordingLogUpdates++;
         this.snapshotsRetrieved += snapshotsRetrieved == null ? 0 : snapshotsRetrieved.size();
         if (snapshotsRetrieved != null) {
+            long position = -1;
             for (final RecordingLog.Snapshot s : snapshotsRetrieved) {
+                position = Math.max(position, s.logPosition());
                 if (s.serviceId() == ClusterIdentityCheck.SERVICE_ID) {
                     retrievedCopies.put(key(s.logPosition(), s.leadershipTermId()), s.recordingId());
                 }
+            }
+            if (!snapshotsRetrieved.isEmpty()) {
+                final StringBuilder recs = new StringBuilder();
+                for (final RecordingLog.Snapshot s : snapshotsRetrieved) {
+                    recs.append(recs.isEmpty() ? "" : ", ").append("service ").append(s.serviceId()).append(" rec=")
+                            .append(s.recordingId());
+                }
+                report(ReplicaActivity.Kind.MEMBER_SNAPSHOT_RETRIEVED, position, "retrieved the member snapshot set"
+                        + " at " + position + " into this archive (" + recs + ")");
             }
         }
         if (delegate != null) {

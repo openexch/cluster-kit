@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -34,6 +35,12 @@ public final class NodeEndpoint {
     private volatile String buildTokens = BuildInfo.unknown().tokens();
     /** The capability tokens after {@code build=} ({@link #capabilities}); empty by default. */
     private volatile Supplier<String> capabilities = () -> "";
+    /** Extra JSON routes ({@link #jsonRoute}), registered by {@link #start}. */
+    private final java.util.Map<String, Function<String, JsonReply>> jsonRoutes = new java.util.LinkedHashMap<>();
+
+    /** The answer of a {@link #jsonRoute}: an HTTP status and a JSON body. */
+    public record JsonReply(int status, String body) {
+    }
 
     /**
      * @param readiness   the node's own view of itself
@@ -84,6 +91,27 @@ public final class NodeEndpoint {
         return this;
     }
 
+    /**
+     * One more GET path that answers JSON (the replica's {@code /activity}). The handler gets the raw query string
+     * (null when none) on the endpoint's HTTP thread, so it must not take a lock the node's duty cycle holds for
+     * long. Call before {@link #start}; a path the endpoint already serves is refused.
+     *
+     * @return this endpoint, for chaining at construction
+     */
+    public NodeEndpoint jsonRoute(final String path, final Function<String, JsonReply> handler) {
+        java.util.Objects.requireNonNull(path, "path");
+        java.util.Objects.requireNonNull(handler, "handler");
+        if (server != null) {
+            throw new IllegalStateException("jsonRoute " + path + " after start");
+        }
+        if (!path.startsWith("/") || path.equals("/health") || path.equals("/ready") || path.equals("/metrics")
+                || jsonRoutes.containsKey(path)) {
+            throw new IllegalArgumentException("jsonRoute path refused: " + path);
+        }
+        jsonRoutes.put(path, handler);
+        return this;
+    }
+
     private String suffix() {
         return buildTokens + capabilities.get();
     }
@@ -117,6 +145,32 @@ public final class NodeEndpoint {
             });
         }
 
+        for (final java.util.Map.Entry<String, Function<String, JsonReply>> route : jsonRoutes.entrySet()) {
+            final String path = route.getKey();
+            final Function<String, JsonReply> handler = route.getValue();
+            server.createContext(path, exchange -> {
+                JsonReply reply;
+                if (!"GET".equals(exchange.getRequestMethod())) {
+                    reply = new JsonReply(405, "{\"error\":\"GET only\"}");
+                } else if (!path.equals(exchange.getRequestURI().getPath())) {
+                    reply = new JsonReply(404, "{\"error\":\"not found\"}");
+                } else {
+                    try {
+                        reply = handler.apply(exchange.getRequestURI().getRawQuery());
+                    } catch (final RuntimeException failed) {
+                        reply = new JsonReply(500, "{\"error\":\"" + failed.getClass().getSimpleName() + "\"}");
+                    }
+                }
+                final byte[] body = reply.body().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                exchange.sendResponseHeaders(reply.status(), body.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+            });
+        }
+
         server.setExecutor(runnable -> {
             final Thread t = new Thread(runnable, "node-endpoint-http");
             t.setDaemon(true);
@@ -124,7 +178,7 @@ public final class NodeEndpoint {
         });
         server.start();
         System.out.println("NODE: /health /ready" + (metricsBody != null ? " /metrics" : "")
-            + " on port " + port);
+            + (jsonRoutes.isEmpty() ? "" : " " + String.join(" ", jsonRoutes.keySet())) + " on port " + port);
     }
 
     /** The bound port (the one {@link #start} was given, or the ephemeral one for 0); -1 before start. */

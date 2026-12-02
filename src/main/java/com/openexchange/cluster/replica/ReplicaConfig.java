@@ -138,6 +138,14 @@ public final class ReplicaConfig {
     public static final long DEFAULT_REBOOTSTRAP_NOT_TAKEN_LOG_MS = 60_000;
     public static final long MIN_REBOOTSTRAP_NOT_TAKEN_LOG_MS = 1_000;
     public static final long MAX_REBOOTSTRAP_NOT_TAKEN_LOG_MS = 86_400_000;
+    /** {@code REPLICA_ACTIVITY_CAPACITY}: events the activity feed keeps in memory ({@link ReplicaActivity}). */
+    public static final int DEFAULT_ACTIVITY_CAPACITY = 1_024;
+    public static final int MIN_ACTIVITY_CAPACITY = 16;
+    public static final int MAX_ACTIVITY_CAPACITY = 65_536;
+    /** {@code REPLICA_ACTIVITY_APPLIED_SAMPLE_MS}: at most one "applied" event per this long while the log moves. */
+    public static final long DEFAULT_ACTIVITY_APPLIED_SAMPLE_MS = 10_000;
+    public static final long MIN_ACTIVITY_APPLIED_SAMPLE_MS = 1_000;
+    public static final long MAX_ACTIVITY_APPLIED_SAMPLE_MS = 3_600_000;
 
     final List<String> memberHosts;
     final int portBase;
@@ -207,6 +215,8 @@ public final class ReplicaConfig {
     final long rebootstrapWindowMs;
     final int rebootstrapKeep;
     final long rebootstrapNotTakenLogMs;
+    final int activityCapacity;
+    final long activityAppliedSampleMs;
     final ReplicaFaults faults;
     /** The profile's archive durability settings; the replica archive passes {@code ArchiveBoot.prepare}. */
     public final com.openexchange.cluster.ArchiveDurability archiveDurability;
@@ -283,6 +293,8 @@ public final class ReplicaConfig {
         this.rebootstrapWindowMs = b.rebootstrapWindowMs;
         this.rebootstrapKeep = b.rebootstrapKeep;
         this.rebootstrapNotTakenLogMs = b.rebootstrapNotTakenLogMs;
+        this.activityCapacity = b.activityCapacity;
+        this.activityAppliedSampleMs = b.activityAppliedSampleMs;
         this.faults = b.faults;
         this.archiveDurability = b.archiveDurability;
         this.clusterTime = b.clusterTime;
@@ -484,6 +496,16 @@ public final class ReplicaConfig {
         return rebootstrapNotTakenLogMs;
     }
 
+    /** {@code REPLICA_ACTIVITY_CAPACITY}. */
+    public int activityCapacity() {
+        return activityCapacity;
+    }
+
+    /** {@code REPLICA_ACTIVITY_APPLIED_SAMPLE_MS}. */
+    public long activityAppliedSampleMs() {
+        return activityAppliedSampleMs;
+    }
+
     /** This replica's archive control endpoint {@code host:port} (p1), the one a pull source list must not name. */
     public String archiveControlEndpoint() {
         return ReplicaContexts.replicaEndpoint(this, com.openexchange.cluster.ClusterPorts.ARCHIVE_CONTROL_OFFSET);
@@ -569,6 +591,19 @@ public final class ReplicaConfig {
         return v < MIN_REBOOTSTRAP_NOT_TAKEN_LOG_MS || v > MAX_REBOOTSTRAP_NOT_TAKEN_LOG_MS
                 ? "SHADOW_REBOOTSTRAP_NOT_TAKEN_LOG_MS must be " + MIN_REBOOTSTRAP_NOT_TAKEN_LOG_MS + ".."
                 + MAX_REBOOTSTRAP_NOT_TAKEN_LOG_MS + " ms: " + v : null;
+    }
+
+    /** Null when valid, else the refusal text (the host's settings layer uses the same text). */
+    public static String activityCapacityRefusal(final long v) {
+        return v < MIN_ACTIVITY_CAPACITY || v > MAX_ACTIVITY_CAPACITY ? "REPLICA_ACTIVITY_CAPACITY must be "
+                + MIN_ACTIVITY_CAPACITY + ".." + MAX_ACTIVITY_CAPACITY + " events: " + v : null;
+    }
+
+    /** Null when valid, else the refusal text (the host's settings layer uses the same text). */
+    public static String activityAppliedSampleRefusal(final long v) {
+        return v < MIN_ACTIVITY_APPLIED_SAMPLE_MS || v > MAX_ACTIVITY_APPLIED_SAMPLE_MS
+                ? "REPLICA_ACTIVITY_APPLIED_SAMPLE_MS must be " + MIN_ACTIVITY_APPLIED_SAMPLE_MS + ".."
+                + MAX_ACTIVITY_APPLIED_SAMPLE_MS + " ms: " + v : null;
     }
 
     /** Null when valid, else the refusal text. */
@@ -683,6 +718,8 @@ public final class ReplicaConfig {
         private long rebootstrapWindowMs = DEFAULT_REBOOTSTRAP_WINDOW_MS;
         private int rebootstrapKeep = DEFAULT_REBOOTSTRAP_KEEP;
         private long rebootstrapNotTakenLogMs = DEFAULT_REBOOTSTRAP_NOT_TAKEN_LOG_MS;
+        private int activityCapacity = DEFAULT_ACTIVITY_CAPACITY;
+        private long activityAppliedSampleMs = DEFAULT_ACTIVITY_APPLIED_SAMPLE_MS;
         private ReplicaFaults faults = ReplicaFaults.NONE;
         private com.openexchange.cluster.ArchiveDurability archiveDurability;
         private com.openexchange.cluster.time.ClusterTime clusterTime;
@@ -1066,6 +1103,16 @@ public final class ReplicaConfig {
             return this;
         }
 
+        public Builder activityCapacity(final int v) {
+            this.activityCapacity = v;
+            return this;
+        }
+
+        public Builder activityAppliedSampleMs(final long v) {
+            this.activityAppliedSampleMs = v;
+            return this;
+        }
+
         /**
          * Test seams. Refused by {@link #build} unless {@value ReplicaFaults#PROPERTY} is
          * {@code true}: a production replica with a fault seam or a negative control is a configuration error.
@@ -1158,7 +1205,8 @@ public final class ReplicaConfig {
             }
             for (final String r : new String[] {rebootstrapReplayFailuresRefusal(rebootstrapReplayFailures),
                 rebootstrapMaxConsecutiveRefusal(rebootstrapMaxConsecutive), rebootstrapWindowRefusal(rebootstrapWindowMs),
-                rebootstrapKeepRefusal(rebootstrapKeep), rebootstrapNotTakenLogRefusal(rebootstrapNotTakenLogMs)}) {
+                rebootstrapKeepRefusal(rebootstrapKeep), rebootstrapNotTakenLogRefusal(rebootstrapNotTakenLogMs),
+                activityCapacityRefusal(activityCapacity), activityAppliedSampleRefusal(activityAppliedSampleMs)}) {
                 if (r != null) {
                     throw new IllegalArgumentException(r);
                 }

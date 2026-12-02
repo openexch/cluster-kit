@@ -456,6 +456,38 @@ public class ReplicaProcessSmokeTest {
         return out;
     }
 
+    /**
+     * {@code GET /activity} names every step of the run so far, newest first, with the state; {@code /metrics} counts
+     * the events and quotes every label value.
+     */
+    static void assertActivity(final ReplicaProcess replica, final long aligned, final long standby) throws IOException {
+        final com.openexchange.cluster.NodeEndpointProbeTest.Response r =
+                com.openexchange.cluster.NodeEndpointProbeTest.get(replica.endpoint().port(), "/activity?limit=1024");
+        assertEquals(r.body(), 200, r.status());
+        final String b = r.body();
+        for (final String kind : new String[] {"PROCESS_STARTED", "LOG_RECORDING_FOUND", "GENESIS_START",
+            "FOLLOW_STARTED", "VERIFIED", "MEMBER_SNAPSHOT_NAMED", "MEMBER_SNAPSHOT_RETRIEVED", "SHADOW_TRIGGER",
+            "SHADOW_SERIALIZED", "ORACLE_MATCH", "SHADOW_WRITE_STARTED", "SHADOW_WRITE_DONE"}) {
+            assertTrue(kind + " missing: " + b, b.contains("\"kind\":\"" + kind + "\""));
+        }
+        final ReplicaActivity.Event done = replica.activity().page(0, 1_024).events().stream()
+                .filter(e -> e.kind() == ReplicaActivity.Kind.SHADOW_WRITE_DONE && e.shadow() == ShadowKind.ALIGNED)
+                .findFirst().orElseThrow();
+        assertEquals(aligned, done.position());
+        assertTrue("size and duration: " + done, done.bytes() > 0 && done.durationUs() >= 0);
+        assertTrue(b, b.contains("\"oracle\":{\"state\":\"VERIFIED\""));
+        assertTrue(b, b.contains("\"STANDBY\":{\"position\":" + standby + ","));
+        assertTrue(b, b.contains("\"lastVerdict\":\"EQUAL\""));
+        final String m = replica.metrics().body();
+        assertTrue(m, m.contains("replica_activity_events_total{kind=\"SHADOW_WRITE_DONE\"} "));
+        assertTrue(m, m.contains("shadow_replica_write_bytes_last{kind=\"ALIGNED\"} " + done.bytes() + "\n"));
+        final java.util.regex.Matcher unquoted = java.util.regex.Pattern.compile("\\{[a-z_]+=[^\"]").matcher(m);
+        assertTrue("an unquoted label value: " + (unquoted.find() ? m.substring(Math.max(0, unquoted.start() - 40),
+                unquoted.end() + 20) : ""), !unquoted.reset().find());
+        assertEquals(400, com.openexchange.cluster.NodeEndpointProbeTest.get(replica.endpoint().port(),
+                "/activity?limit=0").status());
+    }
+
     @Test(timeout = 180_000)
     public void followsWritesAlignedAndStandbyAndRestartsFromTheNewestShadow() throws IOException {
         startMember();
@@ -492,6 +524,7 @@ public class ReplicaProcessSmokeTest {
                     r.body().endsWith(" version=9.9.9-smoke build=abc1234\n"));
         }
         assertTrue(replica.metrics().body(), replica.metrics().body().contains("shadow_replica_live_recording_alive 1"));
+        assertActivity(replica, aligned, standby);
         assertEquals("no attach storm: " + replica.follower().attachAttemptsTotal(), 1,
                 replica.follower().attachAttemptsTotal());
         // A local tail after the newest shadow in EVERY run. send() goes through ingress and toggle()
@@ -516,6 +549,11 @@ public class ReplicaProcessSmokeTest {
         assertTrue("fatal: " + fatals, fatals.isEmpty());
         assertEquals(ReplicaReadiness.RestorePath.LOCAL_SHADOW, replica.readiness().restorePath());
         assertEquals("restored from the newest shadow", standby, replica.follower().restoredPosition());
+        final ReplicaActivity.Event restored = replica.activity().page(0, 1_024).events().stream()
+                .filter(e -> e.kind() == ReplicaActivity.Kind.RESTORED).findFirst().orElseThrow();
+        assertEquals(standby, restored.position());
+        assertEquals(ShadowKind.STANDBY, restored.shadow());
+        assertTrue("restore duration and size: " + restored, restored.durationUs() >= 0 && restored.bytes() > 0);
         final long restartedAt = System.nanoTime();
         try {
             await("the tail replayed", () -> replica.follower().appliedPosition() >= appliedBefore, 60_000);

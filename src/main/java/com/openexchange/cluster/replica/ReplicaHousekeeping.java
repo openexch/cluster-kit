@@ -92,6 +92,11 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
     private final AtomicReference<SuspectRequest> suspectRequest = new AtomicReference<>();
     private volatile long poisonedPurgedTotal;
     private long pinnedLogged = -1;
+    /** The activity feed, or null; and the counters last reported (this thread only). */
+    private volatile ReplicaActivity activity;
+    private long reportedRetentionPurged;
+    private long reportedFloor = -1;
+    private long reportedCrashedPurged;
 
     public ReplicaHousekeeping(final ReplicaConfig cfg, final Aeron aeron, final AeronArchive.Context archiveContext,
                                final ReplicaFollower follower, final ReplicaReadiness readiness,
@@ -109,6 +114,43 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         this.trim = new RetrievedSetTrim(cfg.retrievedSetsKeep);
         this.crashedWrites = new CrashedWriteSweep(new ShadowProducer(cfg.clusterId, ProducerKind.REPLICA, cfg.slot),
                 "[REPLICA-HK]", System.out::println, shadowCounters);
+    }
+
+    /** The replica's activity feed: every purge this thread makes and every move of the shadow floor. */
+    public void activity(final ReplicaActivity activity) {
+        this.activity = Objects.requireNonNull(activity, "activity");
+    }
+
+    private void report(final ReplicaActivity.Kind kind, final long position, final long bytes,
+                        final String message) {
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            a.emit(kind, null, position, ReplicaActivity.NONE, bytes, message);
+        }
+    }
+
+    /** Retention purges, floor moves and crashed-write purges, from the counters' movement since the last pass. */
+    private void reportCounters() {
+        final long purged = counters.get(ShadowHousekeeping.Counter.RETENTION_PURGED_TOTAL);
+        final long floorNow = counters.get(ShadowHousekeeping.Counter.FLOOR_POSITION);
+        if (purged > reportedRetentionPurged) {
+            report(ReplicaActivity.Kind.SHADOWS_PURGED, floorNow, ReplicaActivity.NONE, "retention purged "
+                    + (purged - reportedRetentionPurged) + " own shadow(s) (SHADOW_RETAIN_N=" + cfg.retainN
+                    + ", floor " + floorNow + ")");
+        }
+        reportedRetentionPurged = purged;
+        if (floorNow > 0 && floorNow != reportedFloor) {
+            report(ReplicaActivity.Kind.FLOOR_MOVED, floorNow, ReplicaActivity.NONE, "shadow floor at " + floorNow
+                    + (reportedFloor > 0 ? " (was " + reportedFloor + ")" : "") + ": the log below it may be purged");
+            reportedFloor = floorNow;
+        }
+        final long crashed = crashedWrites.purgedTotal();
+        if (crashed > reportedCrashedPurged) {
+            report(ReplicaActivity.Kind.CRASHED_WRITES_PURGED, ReplicaActivity.NONE, ReplicaActivity.NONE,
+                    "purged " + (crashed - reportedCrashedPurged) + " crashed write(s) of producer R" + cfg.slot
+                            + " left by an earlier process");
+        }
+        reportedCrashedPurged = crashed;
     }
 
     public void start() {
@@ -174,6 +216,13 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
                 !cfg.off.contains(ReplicaNegativeControl.SET_TRIM_OFF), pinned());
         retrievedSets = t.setsPresent();
         retrievedBytes = t.bytesPresent();
+        if (t.setsPurged() > 0) {
+            report(ReplicaActivity.Kind.RETRIEVED_SETS_TRIMMED, ReplicaActivity.NONE, ReplicaActivity.NONE,
+                    "purged " + t.setsPurged() + " retrieved member snapshot set(s) (recordings "
+                            + t.purgedRecordings() + "); kept " + t.setsPresent() + " at " + t.keptPositions()
+                            + " (REPLICA_RETRIEVED_SETS_KEEP=" + cfg.retrievedSetsKeep + ")");
+        }
+        reportCounters();
     }
 
     private boolean build() {
@@ -237,9 +286,14 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
                 follower.clusterChecked(), follower.fenced()) != null) {
             return;
         }
-        for (final long id : trim.purgeOrphans(cfg.clusterDir(), archive, follower.logRecordingId(), candidates,
-                cfg.clusterStreams())) {
+        final List<Long> gone = trim.purgeOrphans(cfg.clusterDir(), archive, follower.logRecordingId(), candidates,
+                cfg.clusterStreams());
+        for (final long id : gone) {
             follower.orphanGone(id);
+        }
+        if (!gone.isEmpty()) {
+            report(ReplicaActivity.Kind.ORPHANS_PURGED, ReplicaActivity.NONE, ReplicaActivity.NONE, "purged "
+                    + gone.size() + " orphan recording(s) " + gone);
         }
     }
 
@@ -362,6 +416,9 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
             System.err.println("[REPLICA-HK] CRITICAL: poisoned shadows purged: [" + line + "] (above " + r.above
                     + ", the last EQUAL position or the restore point; kept at or below " + r.above + "; "
                     + (results.size() - purged) + " refused)");
+            report(ReplicaActivity.Kind.SHADOWS_PURGED, r.above, ReplicaActivity.NONE, "history fence: purged "
+                    + purged + " suspect shadow(s) above " + r.above + " [" + line + "]; "
+                    + (results.size() - purged) + " refused");
             r.complete(purged);
         } catch (final RuntimeException failed) {
             System.err.println("[REPLICA-HK] CRITICAL: history fence: the suspect purge failed: " + failed);
@@ -461,6 +518,9 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
             logPurgesTotal++;
             System.out.println("[REPLICA-HK] purged L=" + l + " segments " + start + " -> " + newStart + " (floor "
                     + target + ", newest retrieved set " + newestSet + ")");
+            report(ReplicaActivity.Kind.LOG_PURGED, newStart, newStart - start, "purged the segments of L=" + l
+                    + " below " + newStart + " (was from " + start + "; floor " + target + ", newest retrieved set "
+                    + newestSet + ")");
         }
         logPurgePosition = Math.max(start, newStart);
     }

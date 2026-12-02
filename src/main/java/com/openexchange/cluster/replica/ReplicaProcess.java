@@ -132,6 +132,7 @@ public final class ReplicaProcess implements AutoCloseable {
     private ReplicaHousekeeping housekeeping;
     private ReplicaMetrics metrics;
     private NodeEndpoint endpoint;
+    private ReplicaActivity activity;
     private int backupStateCounterId = CountersReader.NULL_COUNTER_ID;
 
     private ReplicaProcess(final ReplicaConfig cfg, final Host host) {
@@ -180,6 +181,7 @@ public final class ReplicaProcess implements AutoCloseable {
 
     private void start(final ReplicaEngine engine, final ClusterBackupEventsListener testListener) {
         System.out.println("[REPLICA] starting " + cfg);
+        activity = ReplicaActivity.of(cfg);
         MismatchDump.requireWritable(cfg.mismatchDir()); // before any Aeron component
         for (final String line : ReplicaContexts.windowWarnings(cfg)) {
             System.err.println("[REPLICA] " + line);
@@ -190,9 +192,16 @@ public final class ReplicaProcess implements AutoCloseable {
             replayMapFailures.onError(t); // the follower's pending replay ends at its mapping failure
             final long n = aeronErrors.incrementAndGet();
             System.err.println("[REPLICA] Aeron error #" + n + ": " + t);
+            if (external && EngineLifecycle.isDriverLoss(t)) {
+                activity.emit(ReplicaActivity.Kind.DRIVER_LOST, ReplicaActivity.NONE, "the external media driver at "
+                        + cfg.aeronDir + " is lost (" + t + "); the process exits");
+            } else if (!closing) {
+                activity.emit(ReplicaActivity.Kind.AERON_ERROR, ReplicaActivity.NONE, "Aeron error #" + n + ": " + t);
+            }
             host.onError(t, external);
         };
         events = new BackupEvents(clock, testListener);
+        events.activity(activity);
         final ClusterBackup.Context backupCtx = ReplicaContexts.backup(cfg, events, errorHandler, () -> {
             if (!closing) {
                 host.fatal("FATAL replica: the cluster backup agent terminated (" + events.lastFailure() + ")");
@@ -235,6 +244,9 @@ public final class ReplicaProcess implements AutoCloseable {
 
             @Override
             public void hold(final String reason) {
+                activity.emit(ReplicaActivity.Kind.HELD, ReplicaActivity.NONE, "oracle mismatch hold: nothing is"
+                        + " applied or written; /ready reads fenced; the evidence stays served until the process is"
+                        + " stopped (" + reason + ")");
                 host.hold(reason);
             }
 
@@ -246,15 +258,21 @@ public final class ReplicaProcess implements AutoCloseable {
         follower = new ReplicaFollower(cfg, engine, aeron, followerArchive, ReplicaContexts.localArchiveClient(cfg),
                 events, readiness, shadowCounters, verdicts, clock, ReplicaContexts.idle(cfg), halt, replayMapFailures);
         followerRef[0] = follower;
+        follower.activity(activity);
         housekeeping = new ReplicaHousekeeping(cfg, aeron, ReplicaContexts.localArchiveClient(cfg), follower,
                 readiness, shadowCounters, verdicts, clock, host::fatal);
+        housekeeping.activity(activity);
         follower.suspectPurge(housekeeping);
         housekeeping.backupState(this::backupState);
         metrics = new ReplicaMetrics(follower, events, readiness, shadowCounters, this::backupState, clock, wall,
                 cfg.clusterTime);
         metrics.housekeeping(housekeeping);
         metrics.archive(archiveBoot);
-        endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build());
+        metrics.activity(activity);
+        final ReplicaActivity feed = activity;
+        final ReplicaMetrics state = metrics;
+        endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build())
+                .jsonRoute("/activity", query -> feed.reply(query, state::state));
         try {
             endpoint.start(cfg.nodePort);
         } catch (final IOException e) {
@@ -262,8 +280,13 @@ public final class ReplicaProcess implements AutoCloseable {
         }
         follower.start();
         housekeeping.start();
-        System.out.println("[REPLICA] running: producer R" + cfg.slot + ", /health /ready /metrics on "
+        System.out.println("[REPLICA] running: producer R" + cfg.slot + ", /health /ready /metrics /activity on "
                 + endpoint.port());
+        final com.openexchange.cluster.BuildInfo build = engine.build() == null
+                ? com.openexchange.cluster.BuildInfo.unknown() : engine.build();
+        activity.emit(ReplicaActivity.Kind.PROCESS_STARTED, ReplicaActivity.NONE, "replica R" + cfg.slot
+                + " started (" + build.tokens().trim() + ", driver " + cfg.driverMode + ", members "
+                + cfg.memberHosts + ", endpoint :" + endpoint.port() + ")");
     }
 
     /** {@code shadow_replica_backup_state}: the backup's state counter (CB:82-92), -1 when not found. */
@@ -318,6 +341,11 @@ public final class ReplicaProcess implements AutoCloseable {
         return endpoint;
     }
 
+    /** The activity feed ({@code GET /activity}), null before launch. */
+    public ReplicaActivity activity() {
+        return activity;
+    }
+
     public Aeron aeron() {
         return aeron;
     }
@@ -329,7 +357,13 @@ public final class ReplicaProcess implements AutoCloseable {
     /** Endpoint, follower (reader then writer), housekeeping, clients, backup, archive, driver. */
     @Override
     public void close() {
+        final boolean wasClosing = closing;
         closing = true;
+        if (activity != null && !wasClosing) {
+            activity.emit(ReplicaActivity.Kind.STOPPING, follower == null ? ReplicaActivity.NONE
+                    : follower.appliedPosition(), "closing" + (follower != null && follower.rebootstrapDir() != null
+                    ? " for the decided re-bootstrap (exit 3)" : ""));
+        }
         if (readiness != null) {
             readiness.stopping();
         }

@@ -245,6 +245,14 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private final AttachRefusalLog attachRefusals;
     private long replayCount;
     private Thread thread;
+    /** The activity feed, or null (a follower built without one reports nothing). */
+    private volatile ReplicaActivity activity;
+    /** The status pass's edges and the applied sample (this thread only). */
+    private boolean caughtUp;
+    private boolean liveSeen;
+    private boolean verifiedSeen;
+    private long sampledApplied = -1;
+    private long sampledAtNs;
 
     /**
      * @param archive              the follower's own client of the local archive (not thread-safe: this thread only)
@@ -275,11 +283,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             @Override
             public void fenced(final String reason) {
                 readiness.fenced(reason);
+                report(ReplicaActivity.Kind.FENCED, applied, familyText() + reason);
             }
 
             @Override
             public void refused(final String reason) {
                 readiness.refused(reason);
+                report(ReplicaActivity.Kind.FENCED, applied, familyText() + reason);
             }
 
             @Override
@@ -349,6 +359,35 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         }
     }
 
+    /**
+     * The replica's activity feed: bootstrap, restore, follow progress, trust, re-bootstrap and fence events; the
+     * trigger policy built at bootstrap reports into the same feed. Set before {@link #start}.
+     */
+    public void activity(final ReplicaActivity activity) {
+        this.activity = Objects.requireNonNull(activity, "activity");
+    }
+
+    private void report(final ReplicaActivity.Kind kind, final long position, final String message) {
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            a.emit(kind, position, message);
+        }
+    }
+
+    private void report(final ReplicaActivity.Kind kind, final com.openexchange.cluster.shadow.ShadowKind shadow,
+                        final long position, final long durationUs, final long bytes, final String message) {
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            a.emit(kind, shadow, position, durationUs, bytes, message);
+        }
+    }
+
+    /** {@code "<family> fence: "} once the latch holds one; the fence effects run after it is latched. */
+    private String familyText() {
+        final FenceFamily f = fence == null ? null : fence.family();
+        return f == null ? "" : f + " fence: ";
+    }
+
     /** Starts {@code shadow-reader-R<slot>}. */
     public void start() {
         if (thread != null) {
@@ -414,6 +453,9 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         logStartPosition = l.startPosition();
         System.out.println("[REPLICA] live log recording L=" + l.recordingId() + " start=" + l.startPosition()
                 + " stop=" + l.stopPosition());
+        report(ReplicaActivity.Kind.LOG_RECORDING_FOUND, l.startPosition(), "live log recording L=" + l.recordingId()
+                + " starts at " + l.startPosition() + (l.stopPosition() >= 0 ? ", recorded to " + l.stopPosition()
+                : "") + "; scanning local shadows");
 
         readiness.bootstrapping("bootstrap: scanning local shadows");
         final long loadTimeoutNs = TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
@@ -526,6 +568,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 restoreAttempts++;
                 container.genesis();
                 restoredPosition = 0;
+                report(ReplicaActivity.Kind.GENESIS_START, 0, "no local shadow and the log starts at 0: replaying"
+                        + " from genesis (verified from the start)");
                 return armAfterBootstrap(scan, ReplicaReadiness.RestorePath.GENESIS);
             }
             return refuse(runbook(l.startPosition(), "") + pullText);
@@ -554,6 +598,9 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 () -> knownGenesis, () -> false, cfg.replicaAddress, cfg.pullSettings, verdicts, shadowCounters,
                 clock, TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs), "shadow-puller-R" + cfg.slot);
         lastPuller = puller;
+        final long t0 = clock.nanoTime();
+        report(ReplicaActivity.Kind.SHADOW_PULLED, ReplicaActivity.NONE, "pulling a shadow from "
+                + cfg.pullSettings.sources());
         try {
             final ShadowPuller.Report r = puller.pullOnce(target, clock.nanoTime()
                     + TimeUnit.MILLISECONDS.toNanos(cfg.pullSettings.startupWaitMs()), readiness::followerTick,
@@ -561,6 +608,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             System.out.println("[REPLICA] pull: " + r.text() + (r.pulled() == null ? "" : " pulled rec="
                     + r.pulled().recordingId() + " P=" + r.pulled().header().logPosition() + " from "
                     + r.pulledFrom()));
+            final ShadowHeader ph = r.pulled() == null ? null : r.pulled().header();
+            report(ReplicaActivity.Kind.SHADOW_PULLED, ph == null ? null : ph.kindEnum(),
+                    ph == null ? ReplicaActivity.NONE : ph.logPosition(),
+                    TimeUnit.NANOSECONDS.toMicros(clock.nanoTime() - t0),
+                    ph == null ? ReplicaActivity.NONE : ph.payloadLength(),
+                    "pull " + r.kind() + ": " + r.text() + (ph == null ? "" : " (rec=" + r.pulled().recordingId()
+                            + " from " + r.pulledFrom() + ")"));
             return r;
         } finally {
             puller.close();
@@ -601,6 +655,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                         + h.payloadLength() + " out of range, skipped");
                 continue;
             }
+            final long loadStartNs = clock.nanoTime();
             final UnsafeBuffer into = new UnsafeBuffer(ByteBuffer.allocateDirect((int)h.payloadLength()));
             final ShadowImageLoader.LoadResult loaded = loader.load(e, into);
             if (!loaded.ok()) {
@@ -653,6 +708,11 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             System.out.println("[REPLICA] restore_path=" + path + " from rec=" + e.recordingId() + " P_s="
                     + h.logPosition() + " kind=" + h.kindEnum() + " producer=" + e.producer() + " genesisId="
                     + h.genesisId());
+            report(ReplicaActivity.Kind.RESTORED, h.kindEnum(), h.logPosition(),
+                    TimeUnit.NANOSECONDS.toMicros(clock.nanoTime() - loadStartNs), h.payloadLength(),
+                    "engine restored from the " + h.kindEnum() + " shadow at " + h.logPosition() + " (rec="
+                            + e.recordingId() + ", producer " + e.producer() + ", restore path " + path
+                            + "); UNVERIFIED until the next member snapshot compares equal");
             return Boolean.TRUE;
         }
         return Boolean.FALSE;
@@ -746,6 +806,10 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 }, cfg.faults, cfg.off);
         policy.startAt(container.cursor());
         policy.fencedProbe(() -> fence.reason() != null); // a fence on any thread stops every hand-off
+        final ReplicaActivity a = activity;
+        if (a != null) {
+            policy.activity(a);
+        }
         // only a full replay from genesis is trusted at once; a restore is UNVERIFIED until the first
         // byte-equal ALIGNED compare with a member snapshot
         final Set<Integer> snapshotStreams = cfg.snapshotStreamIds();
@@ -798,6 +862,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
     private boolean refuse(final String text) {
         System.err.println(text);
+        report(ReplicaActivity.Kind.REFUSED, applied, text);
         readiness.refused(text);
         halt.fatal(text);
         return false;
@@ -812,6 +877,10 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private void follow() {
         final long first = container.logPosition();
         System.out.println("[REPLICA] following L=" + logRecordingId + " from " + first);
+        report(ReplicaActivity.Kind.FOLLOW_STARTED, first, "following L=" + logRecordingId + " from " + first
+                + " (restore path " + readiness.restorePath() + ")");
+        sampledApplied = first;
+        sampledAtNs = clock.nanoTime();
         idle.reset();
         while (running && fence.reason() == null) {
             logView.beginPass();
@@ -963,6 +1032,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         final String reason = "replica re-bootstrap: members pruned past L.stop=" + lStop + " (" + inARow
                 + " replay refusals); " + shadow + "; backup state will move to " + dir + "; restarting";
         System.err.println("[REPLICA] CRITICAL: " + reason);
+        report(ReplicaActivity.Kind.REBOOTSTRAP_DECIDED, lStop, reason + " (exit 3)");
         readiness.rebootstrapping();
         running = false;
         halt.restart(reason);
@@ -1054,6 +1124,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         }
         notTakenLogged = true;
         nextNotTakenLogNs = nowNs + TimeUnit.MILLISECONDS.toNanos(cfg.rebootstrapNotTakenLogMs);
+        report(ReplicaActivity.Kind.REBOOTSTRAP_NOT_TAKEN, lStop, text + " (pull: " + r.text() + "; "
+                + notTakenSuppressed + " attempts not reported since the last); following continues");
         System.err.println("[REPLICA] " + text + " (pull: " + r.text() + "; not taken total "
                 + rebootstrapNotTakenTotal + ", lines suppressed since the last " + notTakenSuppressed
                 + "); following continues");
@@ -1315,6 +1387,54 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         if (t != null) {
             readiness.verified(t.ready(), t.detail()); // an ambiguity reads not ready
         }
+        reportEdges(now, alive, rec, t);
+    }
+
+    /**
+     * The status pass's activity: the live recording and trust edges, caught up or fallen behind, and one applied
+     * sample per {@code REPLICA_ACTIVITY_APPLIED_SAMPLE_MS} while the log moves.
+     */
+    private void reportEdges(final long nowNs, final boolean alive, final long rec, final AlignmentTrust t) {
+        if (activity == null) {
+            return;
+        }
+        final long app = applied;
+        if (alive != liveSeen) {
+            liveSeen = alive;
+            report(alive ? ReplicaActivity.Kind.LIVE_RECORDING_ALIVE : ReplicaActivity.Kind.LIVE_RECORDING_LOST, rec,
+                    alive ? "the backup records the live log L=" + logRecordingId + " (recorded " + rec + ")"
+                            : "the live log L=" + logRecordingId + " is not being recorded (" + notAliveDetail(rec, app)
+                            + ", stopped at " + rec + ")");
+        }
+        final boolean verified = t != null && t.trusted();
+        if (t != null && verified != verifiedSeen) {
+            verifiedSeen = verified;
+            report(verified ? ReplicaActivity.Kind.VERIFIED : ReplicaActivity.Kind.VERIFICATION_LOST,
+                    t.verifiedAt() >= 0 ? t.verifiedAt() : app, verified
+                            ? "VERIFIED" + (t.verifiedAt() >= 0 ? " at " + t.verifiedAt() : " (replayed from genesis)")
+                            + ": STANDBY and LOCAL shadows may be written"
+                            : "not VERIFIED: " + t.detail());
+        }
+        if (rec >= 0 && app >= 0) {
+            final long lag = Math.max(0, rec - app);
+            if (!caughtUp && app >= rec) {
+                caughtUp = true;
+                report(ReplicaActivity.Kind.CAUGHT_UP, app, "caught up: applied " + app + " = recorded " + rec);
+            } else if (caughtUp && lag > cfg.readyMaxLagBytes) {
+                caughtUp = false;
+                report(ReplicaActivity.Kind.FELL_BEHIND, app, "behind by " + lag + " B (recorded " + rec
+                        + ", REPLICA_READY_MAX_LAG_BYTES=" + cfg.readyMaxLagBytes + ")");
+            }
+        }
+        final long elapsedNs = nowNs - sampledAtNs;
+        if (app > sampledApplied && elapsedNs >= TimeUnit.MILLISECONDS.toNanos(cfg.activityAppliedSampleMs)) {
+            final long moved = sampledApplied < 0 ? app : app - sampledApplied;
+            sampledApplied = app;
+            sampledAtNs = nowNs;
+            report(ReplicaActivity.Kind.APPLIED, null, app, TimeUnit.NANOSECONDS.toMicros(elapsedNs), moved,
+                    "applied to " + app + " (+" + moved + " B in " + TimeUnit.NANOSECONDS.toMillis(elapsedNs)
+                            + " ms; recorded " + rec + ", lag " + (rec < 0 ? -1 : Math.max(0, rec - app)) + " B)");
+        }
     }
 
     private void armGenesisIfAdopted() {
@@ -1325,6 +1445,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 knownGenesis = g;
                 System.out.println("[REPLICA] genesis adopted at " + container.logPosition() + ": genesisId=" + g
                         + "; triggers now produce shadows");
+                report(ReplicaActivity.Kind.GENESIS_ADOPTED, container.logPosition(), "genesis adopted: genesisId="
+                        + g + "; triggers now produce shadows");
             }
         }
     }

@@ -75,6 +75,53 @@ public class NodeEndpointProbeTest {
     }
 
     @Test
+    public void aJsonRouteGetsTheRawQueryAndAnswersJson() throws IOException {
+        final AtomicReference<String> query = new AtomicReference<>();
+        endpoint = new NodeEndpoint(() -> new NodeReadiness.Probe(true, true, "role=REPLICA"), () -> "m 1\n")
+                .jsonRoute("/activity", q -> {
+                    query.set(q);
+                    return "boom".equals(q) ? new NodeEndpoint.JsonReply(400, "{\"error\":\"no\"}")
+                            : new NodeEndpoint.JsonReply(200, "{\"events\":[]}");
+                });
+        endpoint.start(0);
+        final int port = endpoint.port();
+        Response r = get(port, "/activity?after=3&limit=10");
+        assertEquals(200, r.status());
+        assertEquals("{\"events\":[]}", r.body());
+        assertEquals("after=3&limit=10", query.get());
+        r = get(port, "/activity");
+        assertEquals(200, r.status());
+        assertEquals(null, query.get());
+        assertEquals(400, get(port, "/activity?boom").status());
+        assertEquals("a sub-path is not the route", 404, get(port, "/activity/x").status());
+        assertEquals("the other paths are unchanged", 200, get(port, "/ready").status());
+        final HttpURLConnection c = (HttpURLConnection)URI.create("http://127.0.0.1:" + port + "/activity")
+                .toURL().openConnection();
+        assertEquals("application/json; charset=utf-8", c.getHeaderField("Content-Type"));
+        c.disconnect();
+    }
+
+    @Test
+    public void aJsonRouteOnAServedPathOrAfterStartIsRefused() throws IOException {
+        endpoint = new NodeEndpoint(() -> new NodeReadiness.Probe(true, true, "r"), null);
+        for (final String path : new String[] {"/ready", "/health", "/metrics", "activity"}) {
+            try {
+                endpoint.jsonRoute(path, q -> null);
+                org.junit.Assert.fail(path + " accepted");
+            } catch (final IllegalArgumentException expected) {
+                assertEquals("jsonRoute path refused: " + path, expected.getMessage());
+            }
+        }
+        endpoint.start(0);
+        try {
+            endpoint.jsonRoute("/late", q -> null);
+            org.junit.Assert.fail("a route after start accepted");
+        } catch (final IllegalStateException expected) {
+            assertEquals("jsonRoute /late after start", expected.getMessage());
+        }
+    }
+
+    @Test
     public void theMemberConstructorStillServesNodeReadiness() throws IOException {
         final NodeReadiness readiness = new NodeReadiness();
         endpoint = new NodeEndpoint(readiness, null);

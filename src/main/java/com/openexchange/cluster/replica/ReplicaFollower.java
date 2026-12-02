@@ -81,7 +81,11 @@ import java.util.concurrent.TimeUnit;
  * recycled counter id never reads alive) or L's stop position is beyond what the reader consumed; otherwise
  * the loop idles {@code REPLICA_ATTACH_BACKOFF_MS} with readiness detail {@code awaiting live recording}. After a
  * backup reset the old replay ends at L's stop; the next one starts at {@code reader.consumedPosition()} through
- * {@link ClusterLogReader#successor}, so a gap stops {@code START_MISMATCH} (loud). L holds committed bytes only.</p>
+ * {@link ClusterLogReader#successor}, so a gap stops {@code START_MISMATCH} (loud). L holds committed bytes only.
+ * The replay's image is looked at once per pass, never waited on ({@link ReplayImageWait}): the genesis guard keeps
+ * comparing while it is pending, and the replay is abandoned at the client's mapping failure for its channel or when
+ * L is no longer alive with {@code stop <= from} (a backup cycle's brief extension read alive at the attach);
+ * SHADOW_LOAD_TIMEOUT_MS bounds every other case.</p>
  *
  * <p>The first attach waits for this process's backup to update its RecordingLog, then the newest
  * retrieved member service snapshot must hold the local shadows' genesis and agree with the RecordingLog's term
@@ -229,6 +233,12 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private Subscription subscription;
     private Image image;
     private long replaySessionId = Aeron.NULL_VALUE;
+    /** The client's mapping failures of the replay the follower awaits (fed by the process's Aeron error handler). */
+    private final ReplayImageWait.MapFailures mapFailures;
+    /** The pending replay (subscription added, image not mapped yet): its recording, start and deadline. */
+    private long pendingRecordingId = -1;
+    private long pendingFrom = -1;
+    private long pendingDeadlineNs;
     private long nextAttemptNs;
     private long nextStatusNs;
     /** Refused attaches, one line per distinct reason plus a periodic count. */
@@ -239,12 +249,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     /**
      * @param archive              the follower's own client of the local archive (not thread-safe: this thread only)
      * @param writerArchiveContext a context the writer thread's own client connects with
+     * @param mapFailures          fed by the error handler of {@code aeron}'s context with every client error
      */
     public ReplicaFollower(final ReplicaConfig cfg, final ReplicaEngine binding, final Aeron aeron,
                            final AeronArchive archive, final AeronArchive.Context writerArchiveContext,
                            final BackupEvents events, final ReplicaReadiness readiness,
                            final ShadowCounters shadowCounters, final ShadowVerdicts verdicts, final NanoClock clock,
-                           final IdleStrategy idle, final Halt halt) {
+                           final IdleStrategy idle, final Halt halt, final ReplayImageWait.MapFailures mapFailures) {
         this.cfg = Objects.requireNonNull(cfg, "cfg");
         this.binding = Objects.requireNonNull(binding, "binding");
         this.aeron = Objects.requireNonNull(aeron, "aeron");
@@ -257,6 +268,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.idle = Objects.requireNonNull(idle, "idle");
         this.halt = Objects.requireNonNull(halt, "halt");
+        this.mapFailures = Objects.requireNonNull(mapFailures, "mapFailures");
         this.attachBackoffNs = TimeUnit.MILLISECONDS.toNanos(cfg.attachBackoffMs);
         this.attachRefusals = new AttachRefusalLog(System.err, clock);
         this.fence = new ReplicaFence(halt, new ReplicaFence.Effects() {
@@ -806,16 +818,20 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             readiness.followerTick();
             int work = 0;
             clearNotTakenWhenTheStreakEnded();
-            if (image == null) {
+            if (image == null && subscription == null) {
                 if (maybeRebootstrap()) {
                     return;
                 }
                 work += tryAttach();
             } else if (!checkCluster()) {
-                // every named snapshot is compared, paced; a refusal fences, an unreadable copy is retried
+                // every named snapshot is compared, paced, also while a replay's image is pending; a refusal fences,
+                // an unreadable copy is retried
                 if (fence.reason() != null) {
                     return;
                 }
+            }
+            if (image == null && subscription != null) {
+                work += awaitImage();
             }
             if (image != null) {
                 final int fragments;
@@ -1103,26 +1119,68 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             return 0;
         }
         replaySessionId = sessionId;
-        subscription = aeron.addSubscription(ChannelUri.addSessionId(REPLAY_CHANNEL, (int)sessionId),
-                cfg.replayStreamId);
-        final long deadlineNs = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
-        while ((image = subscription.imageBySessionId((int)sessionId)) == null) {
-            readiness.followerTick();
-            if (!running || clock.nanoTime() - deadlineNs >= 0) {
-                attachFailuresTotal++;
-                System.err.println("[REPLICA] replay image of L=" + l + " from " + from + " not available within"
-                        + " SHADOW_LOAD_TIMEOUT_MS=" + cfg.loadTimeoutMs);
-                closeReplay();
+        final String channel = ChannelUri.addSessionId(REPLAY_CHANNEL, (int)sessionId);
+        mapFailures.await(channel);
+        subscription = aeron.addSubscription(channel, cfg.replayStreamId);
+        pendingRecordingId = l;
+        pendingFrom = from;
+        pendingDeadlineNs = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
+        return 1; // the follow pass checks the image (awaitImage), this pass and every later one
+    }
+
+    /**
+     * One look at the pending replay's image, never a blocking wait: the follow loop keeps passing (and the genesis
+     * guard keeps comparing) while the image is pending. The replay is abandoned when the client reports the mapping
+     * failure for its channel, or when L is no longer alive with {@code stop <= from} (a backup cycle's extension made
+     * L read alive at the attach, the reset stopped it, the linger=0 publication closed before the client mapped it);
+     * SHADOW_LOAD_TIMEOUT_MS bounds every other case. An abandoned replay is opened again no earlier than
+     * REPLICA_ATTACH_BACKOFF_MS later, through the same checks as any attach.
+     */
+    private int awaitImage() {
+        final long l = pendingRecordingId;
+        final long from = pendingFrom;
+        final Image mapped = subscription.imageBySessionId((int)replaySessionId);
+        final boolean mapFailed = mapped == null && mapFailures.failed(subscription.channel());
+        final boolean alive = mapped != null || mapFailed || liveCounterId(l) != Aeron.NULL_VALUE;
+        final long stop = alive ? Aeron.NULL_VALUE : archive.getStopPosition(l);
+        final long now = clock.nanoTime();
+        final ReplayImageWait.Outcome o = ReplayImageWait.decide(mapped != null, mapFailed, alive, stop, from, now,
+                pendingDeadlineNs);
+        switch (o) {
+            case WAITING:
                 return 0;
-            }
-            sleepQuietly(1);
+            case MAPPED:
+                mapFailures.clear();
+                image = mapped;
+                replayCount++;
+                reader = reader == null ? new ClusterLogReader(frames, cfg.fragmentLimit, from)
+                        : ClusterLogReader.successor(reader, frames, cfg.fragmentLimit);
+                firstPollOfReader = true;
+                attachRefusals.attached();
+                return 1;
+            case MAP_FAILED:
+                abandonReplay("[REPLICA] replay image of L=" + l + " from " + from + " abandoned: the client could not"
+                        + " map its log buffer (the replay publication closed first)");
+                return 0;
+            case NOTHING_TO_REPLAY:
+                abandonReplay("[REPLICA] replay image of L=" + l + " from " + from + " abandoned: L stopped at " + stop
+                        + " <= " + from + " before the image mapped (backup reset)");
+                readiness.live(false, "awaiting live recording");
+                return 0;
+            case TIMED_OUT:
+                abandonReplay("[REPLICA] replay image of L=" + l + " from " + from + " not available within"
+                        + " SHADOW_LOAD_TIMEOUT_MS=" + cfg.loadTimeoutMs);
+                return 0;
+            default:
+                throw new IllegalStateException("unhandled replay image outcome " + o);
         }
-        replayCount++;
-        reader = reader == null ? new ClusterLogReader(frames, cfg.fragmentLimit, from)
-                : ClusterLogReader.successor(reader, frames, cfg.fragmentLimit);
-        firstPollOfReader = true;
-        attachRefusals.attached();
-        return 1;
+    }
+
+    private void abandonReplay(final String line) {
+        attachFailuresTotal++;
+        System.err.println(line + "; next attach after REPLICA_ATTACH_BACKOFF_MS=" + cfg.attachBackoffMs);
+        closeReplay();
+        nextAttemptNs = clock.nanoTime() + attachBackoffNs;
     }
 
     /**
@@ -1273,6 +1331,9 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
     private void closeReplay() {
         image = null;
+        mapFailures.clear();
+        pendingRecordingId = -1;
+        pendingFrom = -1;
         CloseHelper.quietClose(subscription);
         subscription = null;
         if (replaySessionId != Aeron.NULL_VALUE) {

@@ -181,7 +181,9 @@ public final class ReplicaProcess implements AutoCloseable {
 
     private void start(final ReplicaEngine engine, final ClusterBackupEventsListener testListener) {
         System.out.println("[REPLICA] starting " + cfg);
-        activity = ReplicaActivity.of(cfg);
+        // the wall clock for the event times only; the follower's closure never picks a clock of its own
+        activity = new ReplicaActivity(cfg.activityCapacity(), org.agrona.concurrent.HighResolutionClock::epochMicros,
+                System.out::println);
         MismatchDump.requireWritable(cfg.mismatchDir()); // before any Aeron component
         for (final String line : ReplicaContexts.windowWarnings(cfg)) {
             System.err.println("[REPLICA] " + line);
@@ -272,7 +274,10 @@ public final class ReplicaProcess implements AutoCloseable {
         final ReplicaActivity feed = activity;
         final ReplicaMetrics state = metrics;
         endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build())
-                .jsonRoute("/activity", query -> feed.reply(query, state::state));
+                .jsonRoute("/activity", query -> {
+                    final ReplicaActivity.Reply r = feed.reply(query, state::state);
+                    return new NodeEndpoint.JsonReply(r.status(), r.body());
+                });
         try {
             endpoint.start(cfg.nodePort);
         } catch (final IOException e) {

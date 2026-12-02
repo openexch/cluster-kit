@@ -108,6 +108,26 @@ public class ReplicaPackageScanTest {
         return callers;
     }
 
+    /**
+     * The apply side never reaches the node endpoint: the closures of the follower and the trigger policy (the reader
+     * and writer threads' code) hold neither {@code NodeEndpoint} (an HTTP server, and the member readiness it can be
+     * built from) nor {@code ReplicaProcess}. The activity feed both of them report into answers its own {@code Reply};
+     * the process adapts it to the route. Control: the process's closure does reach the endpoint.
+     */
+    @Test
+    public void theApplySideNeverReachesTheNodeEndpoint() {
+        final NeverSchedulesScan.Rules none = new NeverSchedulesScan.Rules(Set.of(), List.of(), Set.of(), Map.of(),
+                Map.of(), Map.of());
+        final String endpoint = "com/openexchange/cluster/NodeEndpoint";
+        for (final String root : List.of(PKG + "ReplicaFollower", PKG + "ShadowTriggerPolicy", PKG + "ReplicaActivity")) {
+            final List<String> reached = NeverSchedulesScan.scanClosure(main(), root, "com/openexchange/cluster/", none)
+                    .classes().stream().filter(c -> is(c, endpoint) || is(c, PROCESS)).toList();
+            assertTrue("closure from " + root + " reaches " + reached, reached.isEmpty());
+        }
+        assertTrue("control: the process reaches the endpoint", NeverSchedulesScan.scanClosure(main(), PROCESS,
+                "com/openexchange/cluster/", none).classes().contains(endpoint));
+    }
+
     @Test
     public void onlyTheSetTrimPurgesInTheReplicaPackage() {
         final NeverSchedulesScan.Report report = NeverSchedulesScan.scanDirectory(main(), n -> n.startsWith(PKG),

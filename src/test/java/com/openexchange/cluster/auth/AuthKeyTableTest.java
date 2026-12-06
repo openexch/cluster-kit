@@ -55,7 +55,7 @@ public class AuthKeyTableTest {
         assertEquals("blank identity is keyId", 5, p.identity());
         assertEquals(ClusterSessionClass.FORWARDER, p.sessionClass());
         // Java split drops trailing empties: a trailing ':' leaves three parts, i.e. no users field (A16)
-        assertTrue(refused("1:ADMIN:" + SA + ":", CORE).getMessage().contains("no users field"));
+        assertTrue(refused("1:ADMIN:" + SA + ":", CORE).getMessage().contains("field 5 (users) is missing"));
         assertTrue(refused("1:ADMIN:" + SA + "::users=*:x", CORE).getMessage().contains("malformed"));
         assertTrue(refused("1:ADMIN", CORE).getMessage().contains("entry 1"));
     }
@@ -70,7 +70,7 @@ public class AuthKeyTableTest {
         assertTrue(empty.getMessage(), empty.getMessage().contains("users=*"));
         final IllegalArgumentException third = refused("1:ADMIN:" + SA + "::users=*;2:TOOL:" + SA
                 + "::users=*;;7:TOOL:" + SB + ":7", CORE);
-        assertTrue(third.getMessage(), third.getMessage().contains("CORE_AUTH_KEYS entry 4 (keyId 7): no users field"));
+        assertTrue(third.getMessage(), third.getMessage().contains("CORE_AUTH_KEYS entry 4 (keyId 7): field 5 (users) is missing"));
         refused("1:ADMIN:" + SA + "::users=7||9", CORE);
         refused("1:ADMIN:" + SA + "::users=7|", CORE);
         refused("1:ADMIN:" + SA + "::users=*|7", CORE);

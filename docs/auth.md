@@ -42,7 +42,24 @@ Entries separated by `;`, each `keyId:CLASS:secretHex:identity:users=...`:
 - a missing users field, an empty `users=`, a blank id, `*` mixed with ids, a
   class outside the engine policy, an id list under a policy without user
   scope, a duplicate keyId or a secret that is not 32 bytes fails the whole
-  load at boot, naming the entry position and keyId, never the secret.
+  load at boot.
+
+A refusal of a key table entry or a credential names the setting, the entry
+position, the keyId (only once it parsed as an int and the entry's secret field
+is exactly 64 hex digits; otherwise a separator broken inside an all-digit
+stretch of the secret would make the keyId field a piece of it), the field's
+position and name and the expected form. Examples:
+
+- `ME_AUTH_KEYS entry 2 (keyId 7): field 2 (session class) BRIDGE is not
+  allowed by the match policy (allowed [...])`
+- `CORE_AUTH_KEYS entry 2: field 2 (session class) is not a known class;
+  expected a name or code of one of [GATEWAY(1), ...]`
+- `CORE_AUTH_KEYS entry 3: field 1 (keyId) is not an int32; expected a decimal
+  int`
+
+It never contains any text of the value, and it chains no cause: with the
+fields in the wrong order the secret sits where another field is expected, and
+the refusal is printed at boot.
 
 Minimal entry: `7:ADMIN:<64 hex digits>::users=*`. An absent or empty table
 rejects every session.

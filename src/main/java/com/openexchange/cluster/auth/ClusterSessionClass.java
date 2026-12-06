@@ -40,28 +40,38 @@ public enum ClusterSessionClass {
         return code >= 1 && code <= MAX_CODE ? BY_CODE[code] : UNSET;
     }
 
+    /** The classes {@link #parse} accepts, name and code, for refusal messages. */
+    public static final String KNOWN =
+            "[GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6), REPLICA(7)]";
+
     /**
      * Parse a class from its text form: a decimal code (first character a digit) or a name, uppercased with
-     * {@link Locale#ROOT}. The v1 rules: an unknown code or name, and UNSET, are refused with an
-     * {@link IllegalArgumentException} ({@link NumberFormatException} for a malformed number).
+     * {@link Locale#ROOT}. The v1 rules: an unknown code or name, a malformed number, and UNSET, are refused
+     * with an {@link IllegalArgumentException}. The message never contains the text: a credential with its
+     * fields in the wrong order puts the secret here, and the message is printed at boot.
      */
     public static ClusterSessionClass parse(final String text) {
         final String t = text.trim();
-        if (!t.isEmpty() && Character.isDigit(t.charAt(0))) {
-            final ClusterSessionClass c = of(Integer.parseInt(t));
-            if (c == UNSET) {
-                throw new IllegalArgumentException("unknown session class code " + t);
-            }
-            return c;
-        }
         final ClusterSessionClass c;
-        try {
-            c = valueOf(t.toUpperCase(Locale.ROOT));
-        } catch (final IllegalArgumentException e) {
-            throw new IllegalArgumentException("unknown session class " + text);
+        if (!t.isEmpty() && Character.isDigit(t.charAt(0))) {
+            int code;
+            try {
+                code = Integer.parseInt(t);
+            } catch (final NumberFormatException e) {
+                code = 0; // no cause chained below: the NumberFormatException message quotes the text
+            }
+            c = of(code);
+        } else {
+            ClusterSessionClass named;
+            try {
+                named = valueOf(t.toUpperCase(Locale.ROOT));
+            } catch (final IllegalArgumentException e) {
+                named = UNSET; // no cause chained below: valueOf's message quotes the text
+            }
+            c = named;
         }
         if (c == UNSET) {
-            throw new IllegalArgumentException("unknown session class " + text);
+            throw new IllegalArgumentException("not a known session class; expected a name or code of one of " + KNOWN);
         }
         return c;
     }

@@ -15,7 +15,9 @@ import java.util.HexFormat;
  * byte-equal to the C++ client and the fixture's {@code credentials.py}.
  *
  * <p>Text form {@code keyId:CLASS:secretHex}, CLASS by name (uppercased with {@code Locale.ROOT}) or decimal
- * code, secret 64 hex digits.</p>
+ * code, secret 64 hex digits. A refusal names the setting, the field's position and name and the expected form,
+ * never any text of the value (fields in the wrong order put the secret where another field is expected), and
+ * chains no cause (a printed stack trace shows the cause's message).</p>
  */
 public final class ClusterCredentials {
 
@@ -41,18 +43,56 @@ public final class ClusterCredentials {
 
     /** Parse {@code keyId:CLASS:secretHex} (exactly three {@code :}-separated parts, each trimmed). */
     public static ClusterCredentials fromSpec(final String spec) {
+        return fromSpec(spec, "credential");
+    }
+
+    private static final String FORM = "keyId:CLASS:secretHex";
+
+    private static IllegalArgumentException refuse(final String setting, final Integer keyId, final String why) {
+        return new IllegalArgumentException(setting + (keyId == null ? "" : " (keyId " + keyId + ")")
+                + " is malformed: " + why);
+    }
+
+    /** {@link #fromSpec(String)} with {@code setting} naming the value in a refusal. */
+    static ClusterCredentials fromSpec(final String spec, final String setting) {
         final String[] parts = spec.trim().split(":");
         if (parts.length != 3) {
-            throw new IllegalArgumentException("credential spec must be keyId:class:secretHex");
+            throw refuse(setting, null, parts.length + " part(s); expected " + FORM);
         }
-        return new ClusterCredentials(ClusterSessionClass.parse(parts[1]), Integer.parseInt(parts[0].trim()),
-                HexFormat.of().parseHex(parts[2].trim()));
+        final int keyId;
+        try {
+            keyId = Integer.parseInt(parts[0].trim());
+        } catch (final NumberFormatException e) {
+            // no cause: the NumberFormatException message quotes the field
+            throw refuse(setting, null, "field 1 (keyId) is not an int32; expected " + FORM);
+        }
+        final ClusterSessionClass sessionClass;
+        try {
+            sessionClass = ClusterSessionClass.parse(parts[1]);
+        } catch (final IllegalArgumentException e) {
+            // no cause and not its message: either could carry the field
+            throw refuse(setting, keyId, "field 2 (session class) is not a known class; expected a name or code"
+                    + " of one of " + ClusterSessionClass.KNOWN);
+        }
+        final byte[] secret;
+        try {
+            secret = HexFormat.of().parseHex(parts[2].trim());
+        } catch (final IllegalArgumentException e) {
+            // no cause: HexFormat's message quotes the offending character
+            throw refuse(setting, keyId, "field 3 (secret) is not hex; expected " + 2 * SECRET_LENGTH + " hex digits");
+        }
+        if (secret.length != SECRET_LENGTH) {
+            throw refuse(setting, keyId, "field 3 (secret) is " + secret.length + " bytes; expected " + SECRET_LENGTH
+                    + " bytes (" + 2 * SECRET_LENGTH + " hex digits)");
+        }
+        return new ClusterCredentials(sessionClass, keyId, secret);
     }
 
     /** From the policy's credential property, else its env variable; null when neither is set. */
     public static ClusterCredentials fromEnvironment(final AuthPolicy policy) {
         final String spec = AuthPolicy.read(policy.credentialProperty(), policy.credentialEnv());
-        return spec == null ? null : fromSpec(spec);
+        return spec == null ? null
+                : fromSpec(spec, policy.credentialEnv() + " (-D" + policy.credentialProperty() + ")");
     }
 
     /**
@@ -74,9 +114,10 @@ public final class ClusterCredentials {
         final ClusterCredentials c;
         try {
             final String spec = AuthPolicy.read(property, env);
-            c = spec == null ? null : fromSpec(spec);
+            c = spec == null ? null : fromSpec(spec, env + " (-D" + property + ")");
         } catch (final IllegalArgumentException e) {
-            throw new IllegalStateException(env + " (-D" + property + ") is malformed: " + e.getMessage());
+            // no cause; the message is fromSpec's own fixed text, which never carries the value
+            throw new IllegalStateException(e.getMessage());
         }
         if (c == null) {
             throw new IllegalStateException(env + " (-D" + property

@@ -53,8 +53,13 @@ public final class ClusterCredentials {
                 + " is malformed: " + why);
     }
 
-    /** {@link #fromSpec(String)} with {@code setting} naming the value in a refusal. */
-    static ClusterCredentials fromSpec(final String spec, final String setting) {
+    /**
+     * {@link #fromSpec(String)} with {@code setting} naming the value in a refusal (for example
+     * {@code "CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"}):
+     * {@code <setting> [(keyId K)] is malformed: field N (name) ...; expected ...}. The message is complete as it
+     * stands; a caller rethrows it without adding the value or chaining this exception.
+     */
+    public static ClusterCredentials fromSpec(final String spec, final String setting) {
         final String[] parts = spec.trim().split(":");
         if (parts.length != 3) {
             throw refuse(setting, null, parts.length + " part(s); expected " + FORM);

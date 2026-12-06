@@ -212,6 +212,13 @@ public class AuthParseNoEchoTest {
                 assertNoEcho(standalone, s);
                 assertTrue(standalone.getMessage(), standalone.getMessage().contains(expected));
             }
+            // a host that reads the value from its own settings names it the same way
+            final IllegalArgumentException named = assertThrows(IllegalArgumentException.class,
+                    () -> ClusterCredentials.fromSpec("1:" + s + ":ADMIN",
+                            "CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"));
+            assertNoEcho(named, s);
+            assertTrue(named.getMessage(), named.getMessage().startsWith("CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"
+                    + " (keyId 1) is malformed: field 2 (session class) is not a known class"));
             // a well-formed credential of the wrong class: the refusal names the class and keyId, never the secret
             System.setProperty(ME.credentialProperty(), "7:FORWARDER:" + s);
             final IllegalStateException wrong = assertThrows(IllegalStateException.class,

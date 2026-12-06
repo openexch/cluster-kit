@@ -19,10 +19,10 @@ import java.util.TreeMap;
  * {@code users=a|b|...} lists 1..510 unique decimal ids. A missing users field, an empty {@code users=}, a
  * blank id, {@code *} mixed with ids, a non-numeric id, a class outside the policy, an id list under a policy
  * without user scope, a duplicate keyId, a secret that is not 32 bytes or a malformed entry fails the whole
- * load. The refusal names the setting, the entry position, the keyId (only once it parsed as an int), the
- * field's position and name and the expected form; it never contains any text of the entry, because fields in
- * the wrong order put the secret where another field is expected, and no cause is chained (a printed stack
- * trace shows the cause's message). The minimal entry is {@code keyId:CLASS:secretHex::users=*}.</p>
+ * load. The refusal names the setting, the entry position, the keyId (only once it parsed as an int and the
+ * secret field is exactly 64 hex digits), the field's position and name and the expected form; it never contains
+ * any text of the entry, because fields in the wrong order put the secret where another field is expected, and no
+ * cause is chained (a printed stack trace shows the cause's message). The minimal entry is {@code keyId:CLASS:secretHex::users=*}.</p>
  *
  * <p>An absent or empty table authenticates nobody.</p>
  */
@@ -86,16 +86,19 @@ public final class AuthKeyTable {
             // no cause: the NumberFormatException message quotes the field
             throw refuse(position, null, "field 1 (keyId) is not an int32; expected a decimal int");
         }
+        // The keyId is named only when field 3 is exactly 64 hex digits: otherwise a separator broken inside an
+        // all-digit stretch of the secret makes the keyId field a piece of it.
+        final Integer shown = ClusterCredentials.isSecretHex(p[2]) ? keyId : null;
         final ClusterSessionClass cls;
         try {
             cls = ClusterSessionClass.parse(p[1]);
         } catch (final IllegalArgumentException e) {
             // no cause and not its message: either could carry the field
-            throw refuse(position, keyId, "field 2 (session class) is not a known class; expected a name or code of"
+            throw refuse(position, shown, "field 2 (session class) is not a known class; expected a name or code of"
                     + " one of " + ClusterSessionClass.KNOWN);
         }
         if (!policy.allows(cls)) {
-            throw refuse(position, keyId, "field 2 (session class) " + cls + " is not allowed by the " + policy.engine()
+            throw refuse(position, shown, "field 2 (session class) " + cls + " is not allowed by the " + policy.engine()
                     + " policy (allowed " + policy.allowedClasses() + ")");
         }
         final byte[] secret;
@@ -103,11 +106,11 @@ public final class AuthKeyTable {
             secret = HexFormat.of().parseHex(p[2].trim());
         } catch (final IllegalArgumentException e) {
             // no cause: HexFormat's message quotes the offending character
-            throw refuse(position, keyId, "field 3 (secret) is not hex; expected "
+            throw refuse(position, shown, "field 3 (secret) is not hex; expected "
                     + 2 * ClusterCredentials.SECRET_LENGTH + " hex digits");
         }
         if (secret.length != ClusterCredentials.SECRET_LENGTH) {
-            throw refuse(position, keyId, "field 3 (secret) is " + secret.length + " bytes; expected "
+            throw refuse(position, shown, "field 3 (secret) is " + secret.length + " bytes; expected "
                     + ClusterCredentials.SECRET_LENGTH + " bytes (" + 2 * ClusterCredentials.SECRET_LENGTH
                     + " hex digits)");
         }
@@ -117,22 +120,22 @@ public final class AuthKeyTable {
                 identity = Integer.parseInt(p[3].trim());
             } catch (final NumberFormatException e) {
                 // no cause: the NumberFormatException message quotes the field
-                throw refuse(position, keyId, "field 4 (identity) is not an int32; expected a decimal int or blank");
+                throw refuse(position, shown, "field 4 (identity) is not an int32; expected a decimal int or blank");
             }
         } else {
             identity = keyId;
         }
         if (p.length < 5) {
-            throw refuse(position, keyId, "field 5 (users) is missing; any-user scope needs an explicit users=*");
+            throw refuse(position, shown, "field 5 (users) is missing; any-user scope needs an explicit users=*");
         }
         final String u = p[4].trim();
         if (!u.startsWith("users=")) {
-            throw refuse(position, keyId,
+            throw refuse(position, shown,
                     "field 5 (users) does not start with users=; expected users=* or users=a|b|c");
         }
         final String list = u.substring("users=".length()).trim();
         if (list.isEmpty()) {
-            throw refuse(position, keyId,
+            throw refuse(position, shown,
                     "field 5 (users) is an empty users=; any-user scope needs an explicit users=*");
         }
         final ClusterPrincipal principal;
@@ -141,39 +144,39 @@ public final class AuthKeyTable {
         } else {
             final String[] ids = list.split("\\|", -1);
             if (ids.length > ClusterPrincipal.MAX_USERS) {
-                throw refuse(position, keyId, "field 5 (users) lists " + ids.length + " ids; at most "
+                throw refuse(position, shown, "field 5 (users) lists " + ids.length + " ids; at most "
                         + ClusterPrincipal.MAX_USERS);
             }
             final long[] users = new long[ids.length];
             for (int i = 0; i < ids.length; i++) {
                 final String id = ids[i].trim();
                 if (id.isEmpty()) {
-                    throw refuse(position, keyId, "field 5 (users) has a blank id at position " + (i + 1));
+                    throw refuse(position, shown, "field 5 (users) has a blank id at position " + (i + 1));
                 }
                 if (id.equals("*")) {
-                    throw refuse(position, keyId, "field 5 (users) mixes * with ids; expected users=* or users=a|b|c");
+                    throw refuse(position, shown, "field 5 (users) mixes * with ids; expected users=* or users=a|b|c");
                 }
                 try {
                     users[i] = Long.parseLong(id);
                 } catch (final NumberFormatException e) {
                     // no cause: the NumberFormatException message quotes the id
-                    throw refuse(position, keyId, "field 5 (users) id at position " + (i + 1)
+                    throw refuse(position, shown, "field 5 (users) id at position " + (i + 1)
                             + " is not an int64; expected a decimal long");
                 }
             }
             if (!policy.userScopeAllowed()) {
-                throw refuse(position, keyId, "field 5 (users): the " + policy.engine()
+                throw refuse(position, shown, "field 5 (users): the " + policy.engine()
                         + " policy has no user scope; use users=* (an id list is refused)");
             }
             try {
                 principal = ClusterPrincipal.forUsers(cls, identity, users);
             } catch (final IllegalArgumentException e) {
                 // no cause and not its message: it names the duplicate id
-                throw refuse(position, keyId, "field 5 (users) lists an id twice; expected unique ids");
+                throw refuse(position, shown, "field 5 (users) lists an id twice; expected unique ids");
             }
         }
         if (keys.containsKey(keyId)) {
-            throw refuse(position, keyId, "field 1 (keyId) repeats an earlier entry's keyId; expected unique keyIds");
+            throw refuse(position, shown, "field 1 (keyId) repeats an earlier entry's keyId; expected unique keyIds");
         }
         keys.put(keyId, new Key(keyId, cls, secret, principal));
     }

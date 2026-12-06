@@ -32,7 +32,10 @@ import static org.junit.Assert.fail;
  */
 public class AuthParseNoEchoTest {
 
-    private static final String[] SECRETS = {SA, SB};
+    /** 40 decimal digits of pi, then 24 hex digits: an all-digit stretch a broken separator can cut a keyId from. */
+    static final String SC = "3141592653589793238462643383279502884197" + "abcdef0123456789abcdef01";
+
+    private static final String[] SECRETS = {SA, SB, SC};
 
     @After
     public void clear() {
@@ -40,7 +43,10 @@ public class AuthParseNoEchoTest {
         System.clearProperty(CORE.credentialProperty());
     }
 
-    /** Message, toString and stack trace of the whole chain hold neither the secret nor any 16 chars of it. */
+    /**
+     * Message, toString and stack trace of the whole chain hold neither the secret nor any 16 chars of it, nor
+     * any 6-character all-digit window of it (a keyId cut out of a digit stretch is up to 10 digits).
+     */
     static void assertNoEcho(final Throwable thrown, final String secret) {
         assertNotNull(thrown);
         assertNull("no cause is chained: " + thrown.getCause(), thrown.getCause());
@@ -58,6 +64,12 @@ public class AuthParseNoEchoTest {
                 fail("refusal echoes the secret (" + i + ".." + (i + 16) + "): " + thrown);
             }
         }
+        for (int i = 0; i + 6 <= secret.length(); i++) {
+            final String window = secret.substring(i, i + 6);
+            if (window.chars().allMatch(Character::isDigit) && text.contains(window)) {
+                fail("refusal echoes a digit stretch of the secret (" + i + ".." + (i + 6) + "): " + thrown);
+            }
+        }
     }
 
     private static IllegalArgumentException tableRefusal(final String spec, final AuthPolicy policy,
@@ -66,7 +78,56 @@ public class AuthParseNoEchoTest {
                 () -> AuthKeyTable.fromSpec(spec, policy));
         assertNoEcho(e, secret);
         assertTrue(e.getMessage(), e.getMessage().contains(expected));
+        if (!spec.contains(";")) {
+            final String[] p = spec.trim().split(":");
+            if (p.length < 3 || !ClusterCredentials.isSecretHex(p[2])) {
+                assertFalse("a keyId only beside a 64-hex secret field: " + e.getMessage(),
+                        e.getMessage().contains("(keyId "));
+            }
+        }
         return e;
+    }
+
+    /** A separator broken inside the secret's digit stretch: the keyId field is 8 digits of the secret. */
+    @Test
+    public void aKeyIdCutFromTheSecretIsNeverNamed() {
+        final String keyId = SC.substring(0, 8);
+        final String rest = SC.substring(8);
+        final IllegalArgumentException table = tableRefusal(keyId + ":" + rest + ":0:ADMIN", CORE, SC,
+                "CORE_AUTH_KEYS entry 1: field 2 (session class) is not a known class");
+        assertFalse(table.getMessage(), table.getMessage().contains(keyId));
+        tableRefusal(keyId + ":ADMIN:" + rest + "::users=*", CORE, SC, "CORE_AUTH_KEYS entry 1: field 3 (secret)");
+        tableRefusal(SC.substring(0, 9) + ":ADMIN:" + SC.substring(9) + "00000000000:7:users=*", CORE, SC,
+                "CORE_AUTH_KEYS entry 1: field 3 (secret)");
+        final IllegalArgumentException cred = credRefusal(keyId + ":" + rest + ":ADMIN", SC,
+                "credential is malformed: field 2 (session class) is not a known class");
+        assertFalse(cred.getMessage(), cred.getMessage().contains(keyId));
+        credRefusal(keyId + ":ADMIN:" + rest, SC, "credential is malformed: field 3 (secret)");
+        System.setProperty(ME.credentialProperty(), keyId + ":" + rest + ":ADMIN");
+        final IllegalStateException required = assertThrows(IllegalStateException.class,
+                () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
+        assertNoEcho(required, SC);
+        assertEquals("ME_AUTH_CREDENTIAL (-Dmatch.auth.credential) is malformed: field 2 (session class) is not a"
+                + " known class; expected a name or code of one of " + ClusterSessionClass.KNOWN,
+                required.getMessage());
+        // beside a 64-hex secret field the keyId cannot be a piece of it, and is named
+        tableRefusal("31415926:NOBODY:" + SA + "::users=*", CORE, SA,
+                "CORE_AUTH_KEYS entry 1 (keyId 31415926): field 2");
+    }
+
+    @Test
+    public void knownListsEveryClassButUnsetInDeclarationOrder() {
+        final StringBuilder b = new StringBuilder("[");
+        for (ClusterSessionClass c : ClusterSessionClass.values()) {
+            if (c != ClusterSessionClass.UNSET) {
+                b.append(b.length() == 1 ? "" : ", ").append(c).append('(').append(c.code()).append(')');
+                assertEquals(c, ClusterSessionClass.parse(c.name()));
+                assertEquals(c, ClusterSessionClass.parse(Integer.toString(c.code())));
+            }
+        }
+        assertEquals(b.append(']').toString(), ClusterSessionClass.KNOWN);
+        assertEquals("[GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6), REPLICA(7)]",
+                ClusterSessionClass.KNOWN);
     }
 
     @Test
@@ -91,7 +152,7 @@ public class AuthParseNoEchoTest {
             }
             // field 2 (session class): a leading digit takes the code path, a letter the name path
             tableRefusal("1:" + s + ":ADMIN::users=*", CORE, s,
-                    "CORE_AUTH_KEYS entry 1 (keyId 1): field 2 (session class) is not a known class; expected a name"
+                    "CORE_AUTH_KEYS entry 1: field 2 (session class) is not a known class; expected a name"
                             + " or code of one of [GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5),"
                             + " TREASURY(6), REPLICA(7)]");
             tableRefusal("1:" + s + ":" + s + "::users=*", CORE, s, "field 2 (session class) is not a known class");
@@ -104,7 +165,7 @@ public class AuthParseNoEchoTest {
                             + " policy");
             // field 3 (secret)
             tableRefusal("1:ADMIN:users=*::" + s, CORE, s,
-                    "CORE_AUTH_KEYS entry 1 (keyId 1): field 3 (secret) is not hex; expected 64 hex digits");
+                    "CORE_AUTH_KEYS entry 1: field 3 (secret) is not hex; expected 64 hex digits");
             tableRefusal("1:ADMIN:zz" + s + "::users=*", CORE, s, "field 3 (secret) is not hex");
             tableRefusal("1:ADMIN:" + s + "g::users=*", CORE, s, "field 3 (secret) is not hex");
             tableRefusal("1:ADMIN:" + s + "0::users=*", CORE, s, "field 3 (secret) is not hex");
@@ -168,25 +229,27 @@ public class AuthParseNoEchoTest {
             {"S:1:ADMIN", "field 1 (keyId) is not an int32"},
             {"ADMIN:S:1", "field 1 (keyId) is not an int32"},
             {"ADMIN:1:S", "field 1 (keyId) is not an int32"},
-            {"1:S:ADMIN", "credential (keyId 1) is malformed: field 2 (session class) is not a known class; expected a"
+            {"1:S:ADMIN", "credential is malformed: field 2 (session class) is not a known class; expected a"
                     + " name or code of one of [GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6),"
                     + " REPLICA(7)]"},
-            {"1:S:S", "field 2 (session class) is not a known class"},
+            {"1:S:S", "credential (keyId 1) is malformed: field 2 (session class) is not a known class"},
             {"1:9S:ADMIN", "field 2 (session class) is not a known class"},
-            {"1:ADMIN:zzS", "credential (keyId 1) is malformed: field 3 (secret) is not hex; expected 64 hex digits"},
+            {"1:ADMIN:zzS", "credential is malformed: field 3 (secret) is not hex; expected 64 hex digits"},
             {"1:ADMIN:Sg", "field 3 (secret) is not hex"},
             {"1:ADMIN:S0", "field 3 (secret) is not hex"},
-            {"1:ADMIN:S00", "credential (keyId 1) is malformed: field 3 (secret) is 33 bytes; expected 32 bytes"},
+            {"1:ADMIN:S00", "credential is malformed: field 3 (secret) is 33 bytes; expected 32 bytes"},
     };
 
     @Test
     public void credentialFieldsPermutedNeverEchoTheSecret() {
         for (String s : SECRETS) {
             for (String[] row : CRED_PERMUTED) {
-                final IllegalArgumentException e = credRefusal(row[0].replace("S", s), s, row[1]);
-                if (row[1].contains("field 1") || row[1].contains("part(s)")) {
-                    assertFalse("no keyId before it parsed: " + e.getMessage(), e.getMessage().contains("(keyId "));
-                }
+                final String spec = row[0].replace("S", s);
+                final IllegalArgumentException e = credRefusal(spec, s, row[1]);
+                final String[] p = spec.split(":");
+                assertEquals("a keyId only once parsed and beside a 64-hex secret field: " + e.getMessage(),
+                        p.length == 3 && p[0].matches("-?\\d+") && ClusterCredentials.isSecretHex(p[2]),
+                        e.getMessage().contains("(keyId "));
             }
         }
     }
@@ -218,7 +281,7 @@ public class AuthParseNoEchoTest {
                             "CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"));
             assertNoEcho(named, s);
             assertTrue(named.getMessage(), named.getMessage().startsWith("CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"
-                    + " (keyId 1) is malformed: field 2 (session class) is not a known class"));
+                    + " is malformed: field 2 (session class) is not a known class"));
             // a well-formed credential of the wrong class: the refusal names the class and keyId, never the secret
             System.setProperty(ME.credentialProperty(), "7:FORWARDER:" + s);
             final IllegalStateException wrong = assertThrows(IllegalStateException.class,

@@ -40,9 +40,21 @@ public enum ClusterSessionClass {
         return code >= 1 && code <= MAX_CODE ? BY_CODE[code] : UNSET;
     }
 
-    /** The classes {@link #parse} accepts, name and code, for refusal messages. */
-    public static final String KNOWN =
-            "[GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6), REPLICA(7)]";
+    /**
+     * The classes {@link #parse} accepts, name and code in declaration order, for refusal messages:
+     * {@code [GATEWAY(1), FORWARDER(2), ...]}. Built from the enum, so it follows a class added later.
+     */
+    public static final String KNOWN = known();
+
+    private static String known() {
+        final StringBuilder b = new StringBuilder("[");
+        for (final ClusterSessionClass c : values()) {
+            if (c != UNSET) {
+                b.append(b.length() == 1 ? "" : ", ").append(c.name()).append('(').append(c.code).append(')');
+            }
+        }
+        return b.append(']').toString();
+    }
 
     /**
      * Parse a class from its text form: a decimal code (first character a digit) or a name, uppercased with

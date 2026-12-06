@@ -15,8 +15,8 @@ import java.util.HexFormat;
  * byte-equal to the C++ client and the fixture's {@code credentials.py}.
  *
  * <p>Text form {@code keyId:CLASS:secretHex}, CLASS by name (uppercased with {@code Locale.ROOT}) or decimal
- * code, secret 64 hex digits. A refusal names the setting, the field's position and name and the expected form,
- * never any text of the value (fields in the wrong order put the secret where another field is expected), and
+ * code, secret 64 hex digits. A refusal names the setting, the keyId (only when the secret field is exactly 64
+ * hex digits), the field's position and name and the expected form, never any text of the value (fields in the wrong order put the secret where another field is expected), and
  * chains no cause (a printed stack trace shows the cause's message).</p>
  */
 public final class ClusterCredentials {
@@ -48,6 +48,23 @@ public final class ClusterCredentials {
 
     private static final String FORM = "keyId:CLASS:secretHex";
 
+    /**
+     * True when {@code field} is exactly the 64 hex digits of a secret. A refusal names the keyId only then:
+     * with a separator broken inside an all-digit stretch of the secret, the keyId field is a piece of it.
+     */
+    static boolean isSecretHex(final String field) {
+        final String t = field.trim();
+        if (t.length() != 2 * SECRET_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < t.length(); i++) {
+            if (Character.digit(t.charAt(i), 16) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static IllegalArgumentException refuse(final String setting, final Integer keyId, final String why) {
         return new IllegalArgumentException(setting + (keyId == null ? "" : " (keyId " + keyId + ")")
                 + " is malformed: " + why);
@@ -65,6 +82,7 @@ public final class ClusterCredentials {
             throw refuse(setting, null, parts.length + " part(s); expected " + FORM);
         }
         final int keyId;
+        final boolean secretOk = isSecretHex(parts[2]);
         try {
             keyId = Integer.parseInt(parts[0].trim());
         } catch (final NumberFormatException e) {
@@ -76,7 +94,7 @@ public final class ClusterCredentials {
             sessionClass = ClusterSessionClass.parse(parts[1]);
         } catch (final IllegalArgumentException e) {
             // no cause and not its message: either could carry the field
-            throw refuse(setting, keyId, "field 2 (session class) is not a known class; expected a name or code"
+            throw refuse(setting, secretOk ? keyId : null, "field 2 (session class) is not a known class; expected a name or code"
                     + " of one of " + ClusterSessionClass.KNOWN);
         }
         final byte[] secret;
@@ -84,10 +102,10 @@ public final class ClusterCredentials {
             secret = HexFormat.of().parseHex(parts[2].trim());
         } catch (final IllegalArgumentException e) {
             // no cause: HexFormat's message quotes the offending character
-            throw refuse(setting, keyId, "field 3 (secret) is not hex; expected " + 2 * SECRET_LENGTH + " hex digits");
+            throw refuse(setting, null, "field 3 (secret) is not hex; expected " + 2 * SECRET_LENGTH + " hex digits");
         }
         if (secret.length != SECRET_LENGTH) {
-            throw refuse(setting, keyId, "field 3 (secret) is " + secret.length + " bytes; expected " + SECRET_LENGTH
+            throw refuse(setting, null, "field 3 (secret) is " + secret.length + " bytes; expected " + SECRET_LENGTH
                     + " bytes (" + 2 * SECRET_LENGTH + " hex digits)");
         }
         return new ClusterCredentials(sessionClass, keyId, secret);
@@ -134,6 +152,7 @@ public final class ClusterCredentials {
                     return c;
                 }
             }
+            // the keyId is safe to name here: fromSpec accepted the secret field as exactly 64 hex digits
             throw new IllegalStateException(env + " claims class " + c.sessionClass
                     + " (keyId " + c.keyId + "); this client must present " + java.util.Arrays.toString(expected));
         }

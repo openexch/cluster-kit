@@ -286,25 +286,41 @@ public class EngineLifecycleTest {
     }
 
     @Test
-    public void settingsAreEnvThenPropertyThenDefaultAndRefuseNonPositive() {
-        assertEquals(30_000, EngineLifecycle.parsePositive("E", null, "p", null, 30_000));
-        assertEquals(7, EngineLifecycle.parsePositive("E", "", "p", "7", 30_000));
-        assertEquals(5, EngineLifecycle.parsePositive("E", " 5 ", "p", "7", 30_000));
+    public void settingsAreEnvThenPropertyAndRefuseUnsetOrNonPositive() {
+        assertEquals(7, EngineLifecycle.parsePositive("E", "", "p", "7"));
+        assertEquals(5, EngineLifecycle.parsePositive("E", " 5 ", "p", "7"));
+        for (final String unset : new String[] {null, ""}) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> EngineLifecycle.parsePositive("ENGINE_SHUTDOWN_TIMEOUT_MS", unset, "engine.shutdown.timeout.ms",
+                            unset));
+            assertEquals("ENGINE_SHUTDOWN_TIMEOUT_MS (or -Dengine.shutdown.timeout.ms) is required: a positive number"
+                    + " of milliseconds", e.getMessage());
+        }
         for (final String bad : new String[] {"0", "-1", "abc", "1.5"}) {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                    () -> EngineLifecycle.parsePositive("ENGINE_SHUTDOWN_TIMEOUT_MS", bad, "p", null, 1));
+                    () -> EngineLifecycle.parsePositive("ENGINE_SHUTDOWN_TIMEOUT_MS", bad, "p", null));
             assertTrue(e.getMessage(), e.getMessage().startsWith("ENGINE_SHUTDOWN_TIMEOUT_MS must be a positive"));
         }
-        assertEquals(EngineLifecycle.DEFAULT_SHUTDOWN_TIMEOUT_MS, 4_000);
-        assertEquals(EngineLifecycle.DEFAULT_FATAL_EXIT_GRACE_MS, 5_000);
-        assertEquals(EngineLifecycle.DEFAULT_DRIVER_WAIT_MS, 30_000);
+        final IllegalArgumentException ranged = assertThrows(IllegalArgumentException.class,
+                () -> EngineLifecycle.parseRanged("ENGINE_REJOIN_PEER_WINDOW_MS", null, "p", null, 1, 9));
+        assertEquals("ENGINE_REJOIN_PEER_WINDOW_MS (or -Dp) is required: a number in 1..9", ranged.getMessage());
+    }
+
+    /** The watchdogs need a member's bounds: a lifecycle built by install (not a member) refuses to arm them. */
+    @Test
+    public void watchQuorumOnALifecycleThatIsNotAMemberRefuses() {
+        final EngineLifecycle notMember = lifecycle(1_000, 50);
+        final IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> notMember.watchQuorum(() -> 0, () -> 0));
+        assertTrue(e.getMessage(), e.getMessage().contains("a member calls installMember"));
+        assertTrue("nothing armed", notMember.rejoinWatchdog() == null);
     }
 
     /** A rejoin wait no longer than the peer window would restart the survivor of a quorum loss once. */
     @Test
     public void theRejoinWaitMustExceedThePeerWindow() {
-        assertEquals(null, EngineLifecycle.rejoinSettingsRefusal(EngineLifecycle.DEFAULT_REJOIN_WAIT_MS,
-                EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS));
+        assertEquals(null, EngineLifecycle.rejoinSettingsRefusal(TestSettings.REJOIN_WAIT_MS,
+                TestSettings.REJOIN_PEER_WINDOW_MS));
         assertEquals(null, EngineLifecycle.rejoinSettingsRefusal(10_001, 10_000));
         for (final long wait : new long[] {1, 5_000, 10_000}) {
             final String refusal = EngineLifecycle.rejoinSettingsRefusal(wait, 10_000);
@@ -319,7 +335,7 @@ public class EngineLifecycleTest {
                     && System.getenv(EngineLifecycle.REJOIN_PEER_WINDOW_ENV) == null
                     && System.getProperty(EngineLifecycle.REJOIN_PEER_WINDOW_PROP) == null) {
                 final EngineLifecycle.Refused e = assertThrows(EngineLifecycle.Refused.class,
-                        () -> EngineLifecycle.install("test-node", line -> { }));
+                        () -> TestSettings.installMember("test-node"));
                 assertEquals(EngineLifecycle.EXIT_CONFIG, e.exitCode());
                 assertTrue(e.getMessage(), e.getMessage().startsWith(
                         "[LIFECYCLE] REFUSED ENGINE_REJOIN_WAIT_MS (5000 ms) must exceed"));
@@ -344,7 +360,7 @@ public class EngineLifecycleTest {
             for (final String bad : new String[] {"0", "-5", "abc", "2147483648"}) {
                 System.setProperty(PeerReachability.PROBE_STREAM_ID_PROP, bad);
                 final EngineLifecycle.Refused e = assertThrows(bad, EngineLifecycle.Refused.class,
-                        () -> EngineLifecycle.install("test-node", line -> { }));
+                        () -> TestSettings.installMember("test-node"));
                 assertEquals(EngineLifecycle.EXIT_CONFIG, e.exitCode());
                 assertTrue(e.getMessage(), e.getMessage().startsWith(
                         "[LIFECYCLE] REFUSED " + PeerReachability.PROBE_STREAM_ID_PROP + " must"));
@@ -366,7 +382,8 @@ public class EngineLifecycleTest {
     @Test
     public void armingAWatchdogIsInformationAndAFaultIsNot() {
         final List<String> info = new CopyOnWriteArrayList<>();
-        final EngineLifecycle lf = lifecycle(1_000, 60_000).infoLog(info::add);
+        final EngineLifecycle lf = TestSettings.member("test-node", logs::add, halts::add, 1_000, 60_000)
+                .infoLog(info::add);
         final QuorumWatchdog quorum = lf.watchQuorum(() -> 0, () -> 0);
         try {
             assertEquals(info.toString(), 1, info.size());
@@ -380,7 +397,7 @@ public class EngineLifecycleTest {
             lf.rejoinWatchdog().stop(0);
         }
         final List<String> single = new CopyOnWriteArrayList<>();
-        final EngineLifecycle one = new EngineLifecycle("test-node", single::add, status -> { }, 1_000, 60_000);
+        final EngineLifecycle one = TestSettings.member("test-node", single::add, status -> { }, 1_000, 60_000);
         final QuorumWatchdog q = one.watchQuorum(() -> 0, () -> 0);
         try {
             assertTrue(single.toString(), single.stream().anyMatch(l -> l.contains("rejoin watchdog armed")));
@@ -394,7 +411,7 @@ public class EngineLifecycleTest {
     @Test
     public void aProbeStreamEqualToTheConsensusStreamRefusesToArm() {
         final List<String> lines = new CopyOnWriteArrayList<>();
-        final EngineLifecycle lf = new EngineLifecycle("test-node", lines::add, status -> { }, 1_000, 50);
+        final EngineLifecycle lf = TestSettings.member("test-node", lines::add, status -> { }, 1_000, 50);
         final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context()
                 .consensusStreamId(PeerReachability.probeStreamId());
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> lf.watchQuorum(context));

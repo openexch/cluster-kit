@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.TestSettings;
+
 import com.openexchange.cluster.OffBoxWatermark;
 import com.openexchange.cluster.PrunerSeams;
 import org.junit.Test;
@@ -21,7 +23,7 @@ public class ArchiveHousekeepingOffBoxTest {
 
     private static OffBoxWatermark required(final FloorRig rig, final long genesis) {
         return new OffBoxWatermark(rig.clusterDir, "core", 0, () -> genesis, OffBoxWatermark.Mode.REQUIRED,
-                OffBoxWatermark.DEFAULT_ALARM_BYTES, OffBoxWatermark.DEFAULT_STALE_MS);
+                TestSettings.RETENTION_OFFBOX_ALARM_BYTES, TestSettings.RETENTION_OFFBOX_STALE_MS);
     }
 
     private static void set(final FloorRig rig, final long position) {

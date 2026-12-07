@@ -71,19 +71,17 @@ import java.util.function.LongSupplier;
  */
 public final class OffBoxWatermark {
 
-    /** {@code off} (default), {@code report} or {@code required}. */
+    /** {@code off}, {@code report} or {@code required}: required on a member. */
     public static final String MODE_ENV = "RETENTION_OFFBOX";
     public static final String MODE_PROP = "retention.offbox";
     /** Held bytes above which a CRITICAL line is printed on every pass. An alarm threshold, not a limit. */
     public static final String ALARM_BYTES_ENV = "RETENTION_OFFBOX_ALARM_BYTES";
     public static final String ALARM_BYTES_PROP = "retention.offbox.alarm.bytes";
-    public static final long DEFAULT_ALARM_BYTES = 2L << 30;
     public static final long MIN_ALARM_BYTES = 1L << 20;
     public static final long MAX_ALARM_BYTES = 1L << 40;
     /** File age above which a CRITICAL line is printed on every pass. It does not change the floor. */
     public static final String STALE_MS_ENV = "RETENTION_OFFBOX_STALE_MS";
     public static final String STALE_MS_PROP = "retention.offbox.stale.ms";
-    public static final long DEFAULT_STALE_MS = 3_600_000;
     public static final long MIN_STALE_MS = 1_000;
     public static final long MAX_STALE_MS = 604_800_000;
 
@@ -385,7 +383,8 @@ public final class OffBoxWatermark {
         final String raw = envValue != null && !envValue.isEmpty() ? envValue
             : propValue != null && !propValue.isEmpty() ? propValue : null;
         if (raw == null) {
-            return Mode.OFF;
+            throw new IllegalArgumentException(MODE_ENV + " (or -D" + MODE_PROP + ") is required: off, report or"
+                    + " required");
         }
         for (final Mode m : Mode.values()) {
             if (m.text.equals(raw.trim())) {
@@ -396,12 +395,12 @@ public final class OffBoxWatermark {
     }
 
     static long alarmBytesSetting() {
-        return EngineLifecycle.rangedSetting(ALARM_BYTES_ENV, ALARM_BYTES_PROP, DEFAULT_ALARM_BYTES,
+        return EngineLifecycle.rangedSetting(ALARM_BYTES_ENV, ALARM_BYTES_PROP,
             MIN_ALARM_BYTES, MAX_ALARM_BYTES);
     }
 
     static long staleMsSetting() {
-        return EngineLifecycle.rangedSetting(STALE_MS_ENV, STALE_MS_PROP, DEFAULT_STALE_MS, MIN_STALE_MS,
+        return EngineLifecycle.rangedSetting(STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS,
             MAX_STALE_MS);
     }
 

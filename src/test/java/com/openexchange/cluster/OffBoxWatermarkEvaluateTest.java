@@ -279,8 +279,13 @@ public class OffBoxWatermarkEvaluateTest {
 
     @Test
     public void settingsAreParsedAndRefused() throws Exception {
-        assertEquals(Mode.OFF, OffBoxWatermark.parseMode(null, null));
-        assertEquals(Mode.OFF, OffBoxWatermark.parseMode("", ""));
+        for (final String unset : new String[] {null, ""}) {
+            final IllegalArgumentException e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                    () -> OffBoxWatermark.parseMode(unset, unset));
+            assertEquals("RETENTION_OFFBOX (or -Dretention.offbox) is required: off, report or required",
+                    e.getMessage());
+        }
+        assertEquals(Mode.OFF, OffBoxWatermark.parseMode("off", "report"));
         assertEquals(Mode.REQUIRED, OffBoxWatermark.parseMode("required", "report"));
         assertEquals(Mode.REPORT, OffBoxWatermark.parseMode(null, "report"));
         try {
@@ -298,12 +303,13 @@ public class OffBoxWatermarkEvaluateTest {
         assertNull(OffBoxWatermark.offWithFileRefusal(Mode.REQUIRED, clusterDir));
         assertNull(OffBoxWatermark.offWithFileRefusal(Mode.REPORT, clusterDir));
         try {
-            OffBoxWatermark.checkBoot(clusterDir); // this JVM has no RETENTION_OFFBOX: off
+            OffBoxWatermark.checkBoot(clusterDir); // the launcher sets RETENTION_OFFBOX=off
             fail("off with a file present must refuse the start");
         } catch (final IllegalArgumentException refused) {
             assertTrue(refused.getMessage(), refused.getMessage().startsWith("RETENTION_OFFBOX=off but "));
         }
         final String key = OffBoxWatermark.ALARM_BYTES_PROP;
+        final String before = System.getProperty(key);
         System.setProperty(key, "12");
         try {
             SnapshotLogPruner.checkSettings();
@@ -311,7 +317,11 @@ public class OffBoxWatermarkEvaluateTest {
         } catch (final IllegalArgumentException refused) {
             assertTrue(refused.getMessage(), refused.getMessage().contains(key));
         } finally {
-            System.clearProperty(key);
+            if (before == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, before);
+            }
         }
     }
 }

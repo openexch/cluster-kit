@@ -96,36 +96,33 @@ public final class SnapshotLogPruner {
     /** How often the snapshot counter is read, and the leader's member positions are noted. */
     private static final long POLL_INTERVAL_MS = 5_000;
 
-    /** {@code apply} (default): the purge is bounded by the retention floor. {@code report}: it is only logged. */
+    /** Required on a member. {@code apply}: the purge is bounded by the retention floor. {@code report}: it is only logged. */
     public static final String FLOOR_MODE_ENV = "RETENTION_FLOOR";
     public static final String FLOOR_MODE_PROP = "retention.floor";
     /**
      * How long the floor waits for a member that does not move, or for a floor that cannot be worked out, before
-     * the purge proceeds without it (1000..604800000 ms, default 30 minutes).
+     * the purge proceeds without it (1000..604800000 ms, required on a member).
      */
     public static final String MEMBER_WAIT_MS_ENV = "RETENTION_MEMBER_WAIT_MS";
     public static final String MEMBER_WAIT_MS_PROP = "retention.member.wait.ms";
-    public static final long DEFAULT_MEMBER_WAIT_MS = RetentionWatermark.DEFAULT_MAX_LAG_MS;
     public static final long MIN_MEMBER_WAIT_MS = 1_000;
     public static final long MAX_MEMBER_WAIT_MS = TimeUnit.DAYS.toMillis(7);
     /**
      * How far behind the newest snapshot a member may be before the floor stops waiting for it
-     * (1048576..1099511627776 bytes, default 2 GiB).
+     * (1048576..1099511627776 bytes, required on a member).
      */
     public static final String MEMBER_WAIT_BYTES_ENV = "RETENTION_MEMBER_WAIT_BYTES";
     public static final String MEMBER_WAIT_BYTES_PROP = "retention.member.wait.bytes";
-    public static final long DEFAULT_MEMBER_WAIT_BYTES = RetentionWatermark.DEFAULT_MAX_LAG_BYTES;
     public static final long MIN_MEMBER_WAIT_BYTES = 1L << 20;
     public static final long MAX_MEMBER_WAIT_BYTES = 1L << 40;
 
     /**
      * The longest wait between two re-checks of a retention floor that limited the last purge pass (1000..3600000 ms,
-     * default 60 s). After such a pass the floor is read again without a new snapshot: first one poll interval
+     * required on a member). After such a pass the floor is read again without a new snapshot: first one poll interval
      * later, then doubling up to this bound, and a floor that rose starts a purge pass at once.
      */
     public static final String RECHECK_MAX_MS_ENV = "RETENTION_RECHECK_MAX_MS";
     public static final String RECHECK_MAX_MS_PROP = "retention.recheck.max.ms";
-    public static final long DEFAULT_RECHECK_MAX_MS = 60_000;
     public static final long MIN_RECHECK_MAX_MS = 1_000;
     public static final long MAX_RECHECK_MAX_MS = 3_600_000;
 
@@ -151,7 +148,8 @@ public final class SnapshotLogPruner {
 
     // The retention floor. Null until reportWatermark() wires it.
     private java.util.function.LongFunction<ClusterMemberPositions.Snapshot> positions;
-    private long recheckMaxMs = DEFAULT_RECHECK_MAX_MS;
+    /** Set by reportWatermark or recheckMaxMs(); no floor is applied before reportWatermark wires it. */
+    private long recheckMaxMs;
     /** The last pass was limited by the retention floor: the floor is read again on a backoff (pruner thread). */
     private boolean recheckPending;
     private long recheckDelayMs;
@@ -163,9 +161,9 @@ public final class SnapshotLogPruner {
     private RetentionWatermark retention;
     private volatile String lastWatermarkReport;
     private FloorMode floorMode = FloorMode.APPLY;
-    private long memberWaitMs = DEFAULT_MEMBER_WAIT_MS;
-    private long memberWaitBytes = DEFAULT_MEMBER_WAIT_BYTES;
-    private long probeTimeoutMs = LogExtent.DEFAULT_PROBE_TIMEOUT_MS;
+    private long memberWaitMs;
+    private long memberWaitBytes;
+    private long probeTimeoutMs;
     private long pollIntervalMs = POLL_INTERVAL_MS;
     /** Since when this node could not work out its floor, or -1. */
     private long floorUnknownSinceMs = -1;
@@ -287,7 +285,7 @@ public final class SnapshotLogPruner {
      * <p>The settings are read here, once, and range checked: {@link #FLOOR_MODE_ENV},
      * {@link #MEMBER_WAIT_MS_ENV}, {@link #MEMBER_WAIT_BYTES_ENV} and {@link LogExtent#PROBE_TIMEOUT_ENV}
      * (environment first, then the system property, then the default). A malformed or out-of-range value throws
-     * {@link IllegalArgumentException}; {@link EngineLifecycle#install} has already checked the same settings at the
+     * {@link IllegalArgumentException}; {@link EngineLifecycle#installMember} has already checked the same settings at the
      * top of the bootstrap ({@link #checkSettings}), so a bad value refuses the boot before any thread starts.</p>
      *
      * <p>The name is historic: the floor used to be reported only. {@code RETENTION_FLOOR=report} keeps that.</p>
@@ -300,19 +298,19 @@ public final class SnapshotLogPruner {
                                              final java.util.function.BooleanSupplier isLeader) {
         final FloorMode mode = floorModeSetting();
         final long waitMs = EngineLifecycle.rangedSetting(MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
-            DEFAULT_MEMBER_WAIT_MS, MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
+                MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
         final long waitBytes = EngineLifecycle.rangedSetting(MEMBER_WAIT_BYTES_ENV, MEMBER_WAIT_BYTES_PROP,
-            DEFAULT_MEMBER_WAIT_BYTES, MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
+                MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
         this.probeTimeoutMs = LogExtent.probeTimeoutMs();
         this.recheckMaxMs = EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
-            DEFAULT_RECHECK_MAX_MS, MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
+                MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         this.positions = positions::query;
         this.isLeader = isLeader;
         return retentionFloor(mode, waitMs, waitBytes);
     }
 
     /**
-     * Parse and range check the retention floor's settings without wiring anything: {@link EngineLifecycle#install}
+     * Parse and range check the retention floor's settings without wiring anything: {@link EngineLifecycle#installMember}
      * calls this first in the bootstrap, so a malformed value refuses the start.
      *
      * @throws IllegalArgumentException naming the setting and its range
@@ -320,12 +318,12 @@ public final class SnapshotLogPruner {
     public static void checkSettings() {
         floorModeSetting();
         EngineLifecycle.rangedSetting(MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
-            DEFAULT_MEMBER_WAIT_MS, MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
+                MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
         EngineLifecycle.rangedSetting(MEMBER_WAIT_BYTES_ENV, MEMBER_WAIT_BYTES_PROP,
-            DEFAULT_MEMBER_WAIT_BYTES, MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
+                MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
         LogExtent.probeTimeoutMs();
         EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
-            DEFAULT_RECHECK_MAX_MS, MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
+                MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         OffBoxWatermark.checkSettings();
     }
 
@@ -377,7 +375,8 @@ public final class SnapshotLogPruner {
         final String raw = envValue != null && !envValue.isEmpty() ? envValue
             : propValue != null && !propValue.isEmpty() ? propValue : null;
         if (raw == null) {
-            return FloorMode.APPLY;
+            throw new IllegalArgumentException(FLOOR_MODE_ENV + " (or -D" + FLOOR_MODE_PROP + ") is required: apply"
+                + " or report");
         }
         switch (raw.trim()) {
             case "apply":

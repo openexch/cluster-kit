@@ -432,9 +432,11 @@ public class RetentionWatermarkTest {
     }
 
     @Test
-    public void theFloorSettingsHaveDefaultsAndRanges() {
+    public void theFloorSettingsAreRequiredAndRanged() {
         assertEquals("RETENTION_FLOOR", SnapshotLogPruner.FLOOR_MODE_ENV);
-        assertEquals(SnapshotLogPruner.FloorMode.APPLY, SnapshotLogPruner.parseFloorMode(null, null));
+        final IllegalArgumentException unset = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> SnapshotLogPruner.parseFloorMode(null, ""));
+        assertEquals("RETENTION_FLOOR (or -Dretention.floor) is required: apply or report", unset.getMessage());
         assertEquals(SnapshotLogPruner.FloorMode.APPLY, SnapshotLogPruner.parseFloorMode("apply", "report"));
         assertEquals(SnapshotLogPruner.FloorMode.REPORT, SnapshotLogPruner.parseFloorMode("", "report"));
         try {
@@ -444,11 +446,9 @@ public class RetentionWatermarkTest {
             assertEquals("RETENTION_FLOOR must be apply or report, got 'off'", expected.getMessage());
         }
         assertEquals("RETENTION_MEMBER_WAIT_MS", SnapshotLogPruner.MEMBER_WAIT_MS_ENV);
-        assertEquals(1_800_000L, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_MS);
         assertEquals(1_000L, SnapshotLogPruner.MIN_MEMBER_WAIT_MS);
         assertEquals(604_800_000L, SnapshotLogPruner.MAX_MEMBER_WAIT_MS);
         assertEquals("RETENTION_MEMBER_WAIT_BYTES", SnapshotLogPruner.MEMBER_WAIT_BYTES_ENV);
-        assertEquals(2L << 30, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_BYTES);
         assertEquals(1L << 20, SnapshotLogPruner.MIN_MEMBER_WAIT_BYTES);
         assertEquals(1L << 40, SnapshotLogPruner.MAX_MEMBER_WAIT_BYTES);
     }

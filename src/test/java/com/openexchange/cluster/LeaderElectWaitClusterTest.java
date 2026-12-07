@@ -125,10 +125,10 @@ public class LeaderElectWaitClusterTest {
              Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(dir));
              Subscription peer1 = aeron.addSubscription(
                      "aeron:udp?endpoint=localhost:" + cluster.consensusPort(peers[0]),
-                     PeerReachability.DEFAULT_PROBE_STREAM_ID);
+                     TestSettings.PROBE_STREAM_ID);
              Subscription peer2 = aeron.addSubscription(
                      "aeron:udp?endpoint=localhost:" + cluster.consensusPort(peers[1]),
-                     PeerReachability.DEFAULT_PROBE_STREAM_ID)) {
+                     TestSettings.PROBE_STREAM_ID)) {
             final long start = System.nanoTime();
             ThreeMemberCluster.await("the leader elect watchdog to trip with both peers reachable",
                     LEADER_ELECT_WAIT_MS + 30_000, () -> {

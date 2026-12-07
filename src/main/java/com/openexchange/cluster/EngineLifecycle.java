@@ -69,22 +69,21 @@ import java.util.function.IntConsumer;
  * 2.7.2 has the same bytecode), and a fault that let the main thread return ended the JVM with status 0 before the
  * halt backstop ran.
  *
- * <p>All bounds are process settings (environment first, then system property, then the default), never
- * replicated state; a malformed or non-positive value refuses the start.
+ * <p>All bounds are process settings (environment first, then system property), never replicated state, and none has a
+ * default: unset, malformed or out of range refuses the start ({@link Refused}, exit 78). {@link #install} reads what
+ * every process needs (the shutdown bound, the fatal exit grace, the external driver wait); {@link #installMember} also
+ * reads the member's watchdog bounds, the rejoin probe and the retention floor's settings.
  */
 public final class EngineLifecycle {
     /** Bound on the clean close after SIGTERM: below the console's 5 s cluster-node StopTimeout. */
     public static final String SHUTDOWN_TIMEOUT_ENV = "ENGINE_SHUTDOWN_TIMEOUT_MS";
     public static final String SHUTDOWN_TIMEOUT_PROP = "engine.shutdown.timeout.ms";
-    public static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 4_000;
     /** After a fatal fault: how long the close may take before the backstop halts with the fault's status. */
     public static final String FATAL_EXIT_GRACE_ENV = "ENGINE_FATAL_EXIT_GRACE_MS";
     public static final String FATAL_EXIT_GRACE_PROP = "engine.fatal.exit.grace.ms";
-    public static final long DEFAULT_FATAL_EXIT_GRACE_MS = 5_000;
     /** External driver mode: how long the start waits for the driver's cnc.dat before it exits 1. */
     public static final String DRIVER_WAIT_ENV = "TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS";
     public static final String DRIVER_WAIT_PROP = "transport.external.driver.timeout.ms";
-    public static final long DEFAULT_DRIVER_WAIT_MS = 30_000;
     /**
      * How long the consensus module may stay without any known leader, from its launch,
      * before the node exits 1 ({@link QuorumWatchdog}). Formation needs a quorum of members in canvass within this
@@ -92,7 +91,6 @@ public final class EngineLifecycle {
      */
     public static final String QUORUM_WAIT_ENV = "ENGINE_QUORUM_WAIT_MS";
     public static final String QUORUM_WAIT_PROP = "engine.quorum.wait.ms";
-    public static final long DEFAULT_QUORUM_WAIT_MS = 120_000;
     /**
      * How long one election may stay open, once this process has known a leader, before a member still without a
      * leader exits 1 ({@link RejoinWatchdog}). Size it above the cluster's election timeouts and below the time the
@@ -100,7 +98,6 @@ public final class EngineLifecycle {
      */
     public static final String REJOIN_WAIT_ENV = "ENGINE_REJOIN_WAIT_MS";
     public static final String REJOIN_WAIT_PROP = "engine.rejoin.wait.ms";
-    public static final long DEFAULT_REJOIN_WAIT_MS = 60_000;
     /**
      * How long one observation of a reachable quorum keeps counting as evidence for the {@link RejoinWatchdog}
      * (1000..600000). The watchdog trips only while such evidence holds; a genuine quorum loss never trips it.
@@ -109,7 +106,6 @@ public final class EngineLifecycle {
      */
     public static final String REJOIN_PEER_WINDOW_ENV = "ENGINE_REJOIN_PEER_WINDOW_MS";
     public static final String REJOIN_PEER_WINDOW_PROP = "engine.rejoin.peer.window.ms";
-    public static final long DEFAULT_REJOIN_PEER_WINDOW_MS = 10_000;
     public static final long MIN_REJOIN_PEER_WINDOW_MS = 1_000;
     public static final long MAX_REJOIN_PEER_WINDOW_MS = 600_000;
     /**
@@ -122,7 +118,6 @@ public final class EngineLifecycle {
      */
     public static final String LEADER_ELECT_WAIT_ENV = "ENGINE_LEADER_ELECT_WAIT_MS";
     public static final String LEADER_ELECT_WAIT_PROP = "engine.leader.elect.wait.ms";
-    public static final long DEFAULT_LEADER_ELECT_WAIT_MS = 300_000;
     public static final long MIN_LEADER_ELECT_WAIT_MS = 10_000;
     public static final long MAX_LEADER_ELECT_WAIT_MS = 3_600_000;
     /**
@@ -131,7 +126,6 @@ public final class EngineLifecycle {
      */
     public static final String CATCHUP_REFUSALS_ENV = "ENGINE_CATCHUP_REFUSALS";
     public static final String CATCHUP_REFUSALS_PROP = "engine.catchup.refusals";
-    public static final long DEFAULT_CATCHUP_REFUSALS = 3;
     public static final long MIN_CATCHUP_REFUSALS = 1;
     public static final long MAX_CATCHUP_REFUSALS = 1_000;
     /**
@@ -140,7 +134,6 @@ public final class EngineLifecycle {
      */
     public static final String CATCHUP_REFUSAL_WAIT_ENV = "ENGINE_CATCHUP_REFUSAL_WAIT_MS";
     public static final String CATCHUP_REFUSAL_WAIT_PROP = "engine.catchup.refusal.wait.ms";
-    public static final long DEFAULT_CATCHUP_REFUSAL_WAIT_MS = 30_000;
     public static final long MIN_CATCHUP_REFUSAL_WAIT_MS = 1_000;
     public static final long MAX_CATCHUP_REFUSAL_WAIT_MS = 3_600_000;
 
@@ -201,6 +194,8 @@ public final class EngineLifecycle {
     private final long leaderElectWaitMs;
     private final long catchupRefusals;
     private final long catchupRefusalWaitMs;
+    /** Built by {@link #installMember} (or a member's rig): only then may {@link #watchQuorum} arm the watchdogs. */
+    private final boolean member;
     private final AtomicReference<Stop> stop = new AtomicReference<>(RUNNING);
     private final CountDownLatch stopLatch = new CountDownLatch(1);
     private final CountDownLatch closedLatch = new CountDownLatch(1);
@@ -217,39 +212,31 @@ public final class EngineLifecycle {
     private volatile String closeFailure;
 
     EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
-                    final long shutdownTimeoutMs, final long fatalExitGraceMs) {
-        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, DEFAULT_QUORUM_WAIT_MS);
-    }
-
-    EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
-                    final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs) {
-        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, quorumWaitMs, DEFAULT_REJOIN_WAIT_MS);
-    }
-
-    EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
-                    final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs,
-                    final long rejoinWaitMs) {
-        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, quorumWaitMs, rejoinWaitMs,
-                DEFAULT_REJOIN_PEER_WINDOW_MS, DEFAULT_CATCHUP_REFUSALS, DEFAULT_CATCHUP_REFUSAL_WAIT_MS);
-    }
-
-    EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
-                    final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs,
-                    final long rejoinWaitMs, final long rejoinPeerWindowMs, final long catchupRefusals,
-                    final long catchupRefusalWaitMs) {
-        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, quorumWaitMs, rejoinWaitMs, rejoinPeerWindowMs,
-                DEFAULT_LEADER_ELECT_WAIT_MS, catchupRefusals, catchupRefusalWaitMs);
-    }
-
-    EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
                     final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs,
                     final long rejoinWaitMs, final long rejoinPeerWindowMs, final long leaderElectWaitMs,
                     final long catchupRefusals, final long catchupRefusalWaitMs) {
-        if (shutdownTimeoutMs <= 0 || fatalExitGraceMs <= 0 || quorumWaitMs <= 0 || rejoinWaitMs <= 0
-                || rejoinPeerWindowMs <= 0 || leaderElectWaitMs <= 0 || catchupRefusals <= 0
-                || catchupRefusalWaitMs <= 0) {
+        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, quorumWaitMs, rejoinWaitMs, rejoinPeerWindowMs,
+                leaderElectWaitMs, catchupRefusals, catchupRefusalWaitMs, true);
+        if (quorumWaitMs <= 0 || rejoinWaitMs <= 0 || rejoinPeerWindowMs <= 0 || leaderElectWaitMs <= 0
+                || catchupRefusals <= 0 || catchupRefusalWaitMs <= 0) {
             throw new IllegalArgumentException("lifecycle bounds must be positive");
         }
+    }
+
+    /** A process that is not a member: no watchdog bounds ({@link #watchQuorum} refuses). */
+    EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
+                    final long shutdownTimeoutMs, final long fatalExitGraceMs) {
+        this(name, log, halter, shutdownTimeoutMs, fatalExitGraceMs, 0, 0, 0, 0, 0, 0, false);
+    }
+
+    private EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
+                            final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs,
+                            final long rejoinWaitMs, final long rejoinPeerWindowMs, final long leaderElectWaitMs,
+                            final long catchupRefusals, final long catchupRefusalWaitMs, final boolean member) {
+        if (shutdownTimeoutMs <= 0 || fatalExitGraceMs <= 0) {
+            throw new IllegalArgumentException("lifecycle bounds must be positive");
+        }
+        this.member = member;
         this.rejoinPeerWindowMs = rejoinPeerWindowMs;
         this.leaderElectWaitMs = leaderElectWaitMs;
         this.catchupRefusals = catchupRefusals;
@@ -265,8 +252,10 @@ public final class EngineLifecycle {
     }
 
     /**
-     * The production lifecycle: bounds from the settings, {@link Runtime#halt(int)} as the exit, and a JVM shutdown
-     * hook registered for the signal stop. Call first in the node's bootstrap, before any thread starts.
+     * The lifecycle of a process that is not a cluster member (the replica, a projector, a tool): the shutdown bound,
+     * the fatal exit grace and the external driver wait from the settings (all required), {@link Runtime#halt(int)} as
+     * the exit, and a JVM shutdown hook registered for the signal stop. Call first in the bootstrap, before any thread
+     * starts. {@link #watchQuorum} refuses on it: a member uses {@link #installMember}.
      *
      * @throws Refused when a setting is refused; nothing is registered, and the caller exits {@link Refused#exitCode()}
      */
@@ -281,10 +270,34 @@ public final class EngineLifecycle {
      */
     public static EngineLifecycle install(final String name, final Consumer<String> log,
                                           final Consumer<String> info) {
+        return register(name, info, () -> {
+            final long shutdownMs = shutdownTimeoutMs();
+            final long graceMs = fatalExitGraceMs();
+            // read here so an unset or malformed wait refuses the start, not the first wait for a driver
+            driverWaitMs();
+            return new EngineLifecycle(name, log, status -> Runtime.getRuntime().halt(status), shutdownMs, graceMs);
+        });
+    }
+
+    /**
+     * The lifecycle of a cluster member: what {@link #install} reads, and the member's own settings, all required: the
+     * quorum, rejoin, peer window, leader elect and catch-up bounds, the rejoin probe's term length and stream id,
+     * {@code CLUSTER_PORT_STRIDE}, and the retention floor's settings (read again where the pruner is wired, too late
+     * to stop the boot).
+     *
+     * @throws Refused when a setting is refused; nothing is registered, and the caller exits {@link Refused#exitCode()}
+     */
+    public static EngineLifecycle installMember(final String name, final Consumer<String> log,
+                                                final Consumer<String> info) {
+        return register(name, info, () -> memberFromSettings(name, log));
+    }
+
+    private static EngineLifecycle register(final String name, final Consumer<String> info,
+                                            final java.util.function.Supplier<EngineLifecycle> fromSettings) {
         java.util.Objects.requireNonNull(info, "info");
         final EngineLifecycle lifecycle;
         try {
-            lifecycle = fromSettings(name, log);
+            lifecycle = fromSettings.get();
         } catch (final IllegalArgumentException refused) {
             throw new Refused(refused.getMessage(), refused);
         }
@@ -293,9 +306,8 @@ public final class EngineLifecycle {
         return lifecycle;
     }
 
-    /** Every setting, parsed and checked, before anything is registered: any refusal is an IllegalArgumentException. */
-    private static EngineLifecycle fromSettings(final String name, final Consumer<String> log) {
-        // Every setting is parsed here, in every driver mode: a malformed or out-of-range one refuses the start.
+    /** Every member setting, parsed and checked, before anything is registered: a refusal is an IAE. */
+    private static EngineLifecycle memberFromSettings(final String name, final Consumer<String> log) {
         final long shutdownMs = shutdownTimeoutMs();
         final long graceMs = fatalExitGraceMs();
         driverWaitMs();
@@ -318,6 +330,8 @@ public final class EngineLifecycle {
         // cluster starts
         PeerReachability.probeTermLength();
         PeerReachability.probeStreamId();
+        // the member's ports come from the stride; read it here so an unset stride refuses before the launch
+        ClusterPorts.stride();
         return new EngineLifecycle(name, log, status -> Runtime.getRuntime().halt(status),
                 shutdownMs, graceMs, quorumMs, rejoinMs, rejoinWindowMs, leaderElectMs, catchupRefusals(),
                 catchupRefusalWaitMs());
@@ -330,27 +344,27 @@ public final class EngineLifecycle {
     }
 
     public static long shutdownTimeoutMs() {
-        return positiveSetting(SHUTDOWN_TIMEOUT_ENV, SHUTDOWN_TIMEOUT_PROP, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        return positiveSetting(SHUTDOWN_TIMEOUT_ENV, SHUTDOWN_TIMEOUT_PROP);
     }
 
     public static long fatalExitGraceMs() {
-        return positiveSetting(FATAL_EXIT_GRACE_ENV, FATAL_EXIT_GRACE_PROP, DEFAULT_FATAL_EXIT_GRACE_MS);
+        return positiveSetting(FATAL_EXIT_GRACE_ENV, FATAL_EXIT_GRACE_PROP);
     }
 
     public static long driverWaitMs() {
-        return positiveSetting(DRIVER_WAIT_ENV, DRIVER_WAIT_PROP, DEFAULT_DRIVER_WAIT_MS);
+        return positiveSetting(DRIVER_WAIT_ENV, DRIVER_WAIT_PROP);
     }
 
     public static long quorumWaitMs() {
-        return positiveSetting(QUORUM_WAIT_ENV, QUORUM_WAIT_PROP, DEFAULT_QUORUM_WAIT_MS);
+        return positiveSetting(QUORUM_WAIT_ENV, QUORUM_WAIT_PROP);
     }
 
     public static long rejoinWaitMs() {
-        return positiveSetting(REJOIN_WAIT_ENV, REJOIN_WAIT_PROP, DEFAULT_REJOIN_WAIT_MS);
+        return positiveSetting(REJOIN_WAIT_ENV, REJOIN_WAIT_PROP);
     }
 
     public static long rejoinPeerWindowMs() {
-        return rangedSetting(REJOIN_PEER_WINDOW_ENV, REJOIN_PEER_WINDOW_PROP, DEFAULT_REJOIN_PEER_WINDOW_MS,
+        return rangedSetting(REJOIN_PEER_WINDOW_ENV, REJOIN_PEER_WINDOW_PROP,
                 MIN_REJOIN_PEER_WINDOW_MS, MAX_REJOIN_PEER_WINDOW_MS);
     }
 
@@ -370,7 +384,7 @@ public final class EngineLifecycle {
     }
 
     public static long leaderElectWaitMs() {
-        return rangedSetting(LEADER_ELECT_WAIT_ENV, LEADER_ELECT_WAIT_PROP, DEFAULT_LEADER_ELECT_WAIT_MS,
+        return rangedSetting(LEADER_ELECT_WAIT_ENV, LEADER_ELECT_WAIT_PROP,
                 MIN_LEADER_ELECT_WAIT_MS, MAX_LEADER_ELECT_WAIT_MS);
     }
 
@@ -389,12 +403,12 @@ public final class EngineLifecycle {
     }
 
     public static long catchupRefusals() {
-        return rangedSetting(CATCHUP_REFUSALS_ENV, CATCHUP_REFUSALS_PROP, DEFAULT_CATCHUP_REFUSALS,
+        return rangedSetting(CATCHUP_REFUSALS_ENV, CATCHUP_REFUSALS_PROP,
                 MIN_CATCHUP_REFUSALS, MAX_CATCHUP_REFUSALS);
     }
 
     public static long catchupRefusalWaitMs() {
-        return rangedSetting(CATCHUP_REFUSAL_WAIT_ENV, CATCHUP_REFUSAL_WAIT_PROP, DEFAULT_CATCHUP_REFUSAL_WAIT_MS,
+        return rangedSetting(CATCHUP_REFUSAL_WAIT_ENV, CATCHUP_REFUSAL_WAIT_PROP,
                 MIN_CATCHUP_REFUSAL_WAIT_MS, MAX_CATCHUP_REFUSAL_WAIT_MS);
     }
 
@@ -424,6 +438,7 @@ public final class EngineLifecycle {
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
                                       final java.io.File archiveDir) {
+        requireMember();
         // before anything is armed: on the consensus stream the probe would count a restoring peer as reachable
         final int probeStreamId = PeerReachability.probeStreamId();
         final String probeRefusal = PeerReachability.probeStreamRefusal(probeStreamId, context.consensusStreamId());
@@ -456,12 +471,21 @@ public final class EngineLifecycle {
     public QuorumWatchdog watchQuorum(final java.util.function.LongSupplier electionState,
                                       final java.util.function.LongSupplier elections,
                                       final java.util.function.BooleanSupplier quorumReachable) {
+        requireMember();
         final QuorumWatchdog quorum = new QuorumWatchdog(this, electionState, elections, quorumWaitMs);
         watchdogs.add(quorum::stop);
         quorum.startDaemon(name);
         watchRejoin(new RejoinWatchdog(this, electionState, elections, rejoinWaitMs, leaderElectWaitMs,
                 quorumReachable, rejoinPeerWindowMs, null), "reachability from the host's supplier");
         return quorum;
+    }
+
+    /** The watchdogs need a member's bounds: a lifecycle from {@link #install} has none. */
+    private void requireMember() {
+        if (!member) {
+            throw new IllegalStateException(name + ": watchQuorum on a lifecycle that is not a member's (built by"
+                    + " install, which reads no watchdog bound): a member calls installMember");
+        }
     }
 
     /** The rejoin watchdog armed by the last {@code watchQuorum} call, or null (tests). */
@@ -499,13 +523,13 @@ public final class EngineLifecycle {
         w.startDaemon(name);
     }
 
-    static long rangedSetting(final String env, final String prop, final long defaultValue, final long min,
-                              final long max) {
-        return parseRanged(env, System.getenv(env), prop, System.getProperty(prop), defaultValue, min, max);
+    /** A required setting in {@code min..max}: environment first, then the property; unset refuses. */
+    static long rangedSetting(final String env, final String prop, final long min, final long max) {
+        return parseRanged(env, System.getenv(env), prop, System.getProperty(prop), min, max);
     }
 
     static long parseRanged(final String env, final String envValue, final String prop, final String propValue,
-                            final long defaultValue, final long min, final long max) {
+                            final long min, final long max) {
         final String raw;
         final String source;
         if (envValue != null && !envValue.isEmpty()) {
@@ -515,7 +539,8 @@ public final class EngineLifecycle {
             raw = propValue;
             source = prop;
         } else {
-            return defaultValue;
+            throw new IllegalArgumentException(env + " (or -D" + prop + ") is required: a number in " + min + ".."
+                    + max);
         }
         final long value;
         try {
@@ -530,12 +555,12 @@ public final class EngineLifecycle {
         return value;
     }
 
-    static long positiveSetting(final String env, final String prop, final long defaultValue) {
-        return parsePositive(env, System.getenv(env), prop, System.getProperty(prop), defaultValue);
+    /** A required positive number of milliseconds: environment first, then the property; unset refuses. */
+    static long positiveSetting(final String env, final String prop) {
+        return parsePositive(env, System.getenv(env), prop, System.getProperty(prop));
     }
 
-    static long parsePositive(final String env, final String envValue, final String prop, final String propValue,
-                              final long defaultValue) {
+    static long parsePositive(final String env, final String envValue, final String prop, final String propValue) {
         final String raw;
         final String source;
         if (envValue != null && !envValue.isEmpty()) {
@@ -545,7 +570,8 @@ public final class EngineLifecycle {
             raw = propValue;
             source = prop;
         } else {
-            return defaultValue;
+            throw new IllegalArgumentException(env + " (or -D" + prop + ") is required: a positive number of"
+                    + " milliseconds");
         }
         final long value;
         try {

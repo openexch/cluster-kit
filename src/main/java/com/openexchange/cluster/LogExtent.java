@@ -28,13 +28,12 @@ public final class LogExtent {
      */
     public static final String PROBE_TIMEOUT_ENV = "RETENTION_PROBE_TIMEOUT_MS";
     public static final String PROBE_TIMEOUT_PROP = "retention.probe.timeout.ms";
-    public static final long DEFAULT_PROBE_TIMEOUT_MS = 5_000;
     public static final long MIN_PROBE_TIMEOUT_MS = 100;
     public static final long MAX_PROBE_TIMEOUT_MS = 60_000;
 
     /** The setting, range checked: a value outside the range refuses the start. */
     public static long probeTimeoutMs() {
-        return EngineLifecycle.rangedSetting(PROBE_TIMEOUT_ENV, PROBE_TIMEOUT_PROP, DEFAULT_PROBE_TIMEOUT_MS,
+        return EngineLifecycle.rangedSetting(PROBE_TIMEOUT_ENV, PROBE_TIMEOUT_PROP,
                 MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
     }
 

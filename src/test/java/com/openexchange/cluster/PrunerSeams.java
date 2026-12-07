@@ -23,8 +23,8 @@ public final class PrunerSeams {
             List.of(new ClusterMemberPositions.Member(selfId, 0, 0, selfArchiveEndpoint),
                 new ClusterMemberPositions.Member(leaderId, 0, 0, leaderArchiveEndpoint)));
         pruner.membersQuery(timeoutMs -> answer, () -> false)
-            .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_MS,
-                SnapshotLogPruner.DEFAULT_MEMBER_WAIT_BYTES)
+            .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, TestSettings.RETENTION_MEMBER_WAIT_MS,
+                TestSettings.RETENTION_MEMBER_WAIT_BYTES)
             .pollIntervalMs(pollIntervalMs)
             .recheckMaxMs(recheckMaxMs);
         pruner.recheckOff = recheckOff;

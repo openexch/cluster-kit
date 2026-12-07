@@ -26,7 +26,7 @@ public class PeerReachabilityTest {
     @Test
     public void theProbeRunsOnItsOwnSmallSparseTermNotTheConsensusTerm() {
         final ChannelUri uri = ChannelUri.parse(PeerReachability.probeChannel(CONSENSUS, "10.0.0.2:20111",
-                PeerReachability.DEFAULT_PROBE_TERM_LENGTH));
+                TestSettings.PROBE_TERM_LENGTH));
 
         assertEquals("10.0.0.2:20111", uri.get(CommonContext.ENDPOINT_PARAM_NAME));
         assertEquals("65536", uri.get(CommonContext.TERM_LENGTH_PARAM_NAME));
@@ -35,8 +35,9 @@ public class PeerReachabilityTest {
     }
 
     @Test
-    public void theProbeTermLengthIsASettingWithA64KibDefault() {
-        assertEquals(64 * 1024, PeerReachability.probeTermLength(null, null));
+    public void theProbeTermLengthIsARequiredSetting() {
+        assertThrows(IllegalArgumentException.class, () -> PeerReachability.probeTermLength(null, null));
+        assertEquals(64 * 1024, PeerReachability.probeTermLength("65536", null));
         assertEquals(1 << 20, PeerReachability.probeTermLength("1048576", null));
         assertEquals(128 * 1024, PeerReachability.probeTermLength(null, "131072"));
     }
@@ -51,10 +52,13 @@ public class PeerReachabilityTest {
     }
 
     @Test
-    public void theProbeStreamIdIsASettingWithItsOwnDefault() {
-        assertEquals(4306, PeerReachability.DEFAULT_PROBE_STREAM_ID);
-        assertEquals(4306, PeerReachability.probeStreamId(null, null));
-        assertEquals(4306, PeerReachability.probeStreamId("", null));
+    public void theProbeStreamIdIsARequiredSetting() {
+        for (final String unset : new String[] {null, ""}) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> PeerReachability.probeStreamId(unset, unset));
+            assertEquals("ENGINE_REJOIN_PROBE_STREAM_ID (or -Dengine.rejoin.probe.stream.id) is required: a number in"
+                    + " 1.." + Integer.MAX_VALUE, e.getMessage());
+        }
         assertEquals(9000, PeerReachability.probeStreamId("9000", "7"));
         assertEquals(7, PeerReachability.probeStreamId(null, "7"));
         assertEquals(1, PeerReachability.probeStreamId("1", null));
@@ -73,7 +77,7 @@ public class PeerReachabilityTest {
 
     @Test
     public void theProbeStreamMustDifferFromTheConsensusStream() {
-        assertNull(PeerReachability.probeStreamRefusal(PeerReachability.DEFAULT_PROBE_STREAM_ID,
+        assertNull(PeerReachability.probeStreamRefusal(TestSettings.PROBE_STREAM_ID,
                 ConsensusModule.Configuration.CONSENSUS_STREAM_ID_DEFAULT));
         final String refusal = PeerReachability.probeStreamRefusal(108, 108);
         assertTrue(String.valueOf(refusal), refusal != null
@@ -114,9 +118,9 @@ public class PeerReachabilityTest {
         try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(aeronDir)
                 .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
              PeerReachability member0 = new PeerReachability(aeronDir, "aeron:udp", 4306, members, 0, log::add,
-                     PeerReachability.DEFAULT_PROBE_TERM_LENGTH, state0::get);
+                     TestSettings.PROBE_TERM_LENGTH, state0::get);
              PeerReachability member1 = new PeerReachability(aeronDir, "aeron:udp", 4306, members, 1, log::add,
-                     PeerReachability.DEFAULT_PROBE_TERM_LENGTH, state1::get)) {
+                     TestSettings.PROBE_TERM_LENGTH, state1::get)) {
             assertEquals(2, member1.quorum());
             member0.tick();
             assertFalse("a module in INIT opens no participation subscription", member0.participating());
@@ -153,7 +157,7 @@ public class PeerReachabilityTest {
         final AtomicLong state = new AtomicLong(ConsensusModule.State.ACTIVE.code());
         final PeerReachability probe = new PeerReachability("/nonexistent-aeron-dir", "aeron:udp", 4306,
                 "0,a:1,a:2,a:3,a:4,a:5|1,b:1,b:2,b:3,b:4,b:5", 0, line -> { },
-                PeerReachability.DEFAULT_PROBE_TERM_LENGTH, state::get);
+                TestSettings.PROBE_TERM_LENGTH, state::get);
         probe.close();
         probe.tick();
         assertFalse(probe.participating());
@@ -186,7 +190,7 @@ public class PeerReachabilityTest {
             final List<String> log = new CopyOnWriteArrayList<>();
             try (PeerReachability probe = new PeerReachability("/nonexistent-aeron-dir", "aeron:udp", 4306,
                     "0,a:1,a:2,a:3,a:4,a:5|1,b:1,b:2,b:3,b:4,b:5", 0, log::add,
-                    PeerReachability.DEFAULT_PROBE_TERM_LENGTH, () -> code)) {
+                    TestSettings.PROBE_TERM_LENGTH, () -> code)) {
                 probe.tick();
                 probe.tick();
                 assertFalse("state " + code, probe.participating());
@@ -213,7 +217,7 @@ public class PeerReachabilityTest {
         try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(aeronDir)
                 .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
              PeerReachability probe = new PeerReachability(aeronDir, "aeron:udp", 4306, members, 0, log::add,
-                     PeerReachability.DEFAULT_PROBE_TERM_LENGTH, () -> ConsensusModule.State.ACTIVE.code())) {
+                     TestSettings.PROBE_TERM_LENGTH, () -> ConsensusModule.State.ACTIVE.code())) {
             probe.tick();
             assertTrue(probe.participating());
             assertTrue(probe.clientOpen());

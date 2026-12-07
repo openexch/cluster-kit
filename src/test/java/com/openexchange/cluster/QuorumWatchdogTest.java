@@ -31,7 +31,7 @@ public class QuorumWatchdogTest {
     private final AtomicLong elections = new AtomicLong(1);
 
     private EngineLifecycle lifecycle() {
-        return new EngineLifecycle("test-node", logs::add, halts::add, 1_000, 50);
+        return TestSettings.member("test-node", logs::add, halts::add, 1_000, 50);
     }
 
     private QuorumWatchdog watchdog(final EngineLifecycle lf) {
@@ -185,7 +185,7 @@ public class QuorumWatchdogTest {
     /** Review V2: awaitStop stops and joins the poller before the components close; no counter read afterwards. */
     @Test
     public void awaitStopStopsThePollerBeforeTheComponentsClose() throws Exception {
-        final EngineLifecycle lf = new EngineLifecycle("test-node", logs::add, halts::add, 1_000, 50, 60_000);
+        final EngineLifecycle lf = TestSettings.member("test-node", logs::add, halts::add, 1_000, 50, 60_000);
         final AtomicLong reads = new AtomicLong();
         final QuorumWatchdog w = lf.watchQuorum(() -> {
             reads.incrementAndGet();
@@ -209,7 +209,6 @@ public class QuorumWatchdogTest {
 
     @Test
     public void quorumWaitIsAPositiveSettingWithTheProductionDefault() {
-        assertEquals(120_000L, EngineLifecycle.DEFAULT_QUORUM_WAIT_MS);
         assertEquals("ENGINE_QUORUM_WAIT_MS", EngineLifecycle.QUORUM_WAIT_ENV);
         assertEquals("engine.quorum.wait.ms", EngineLifecycle.QUORUM_WAIT_PROP);
     }

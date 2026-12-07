@@ -169,24 +169,20 @@ public final class JournalRetention {
         public static final String REQUIRED_PROP_PREFIX = "journal.retention.required.readers.";
         public static final String POLL_MS_ENV = "JOURNAL_RETENTION_POLL_MS";
         public static final String POLL_MS_PROP = "journal.retention.poll.ms";
-        public static final long DEFAULT_POLL_MS = 60_000;
         public static final long MIN_POLL_MS = 1_000;
         public static final long MAX_POLL_MS = 3_600_000;
         public static final String PASS_TIMEOUT_MS_ENV = "JOURNAL_RETENTION_PASS_TIMEOUT_MS";
         public static final String PASS_TIMEOUT_MS_PROP = "journal.retention.pass.timeout.ms";
-        public static final long DEFAULT_PASS_TIMEOUT_MS = 10_000;
         public static final long MIN_PASS_TIMEOUT_MS = 1_000;
         public static final long MAX_PASS_TIMEOUT_MS = 600_000;
         /** Retained bytes of one journal above which a CRITICAL line is printed each pass. An alarm, not a limit. */
         public static final String ALARM_BYTES_ENV = "JOURNAL_RETENTION_ALARM_BYTES";
         public static final String ALARM_BYTES_PROP = "journal.retention.alarm.bytes";
-        public static final long DEFAULT_ALARM_BYTES = 2L << 30;
         public static final long MIN_ALARM_BYTES = 1L << 20;
         public static final long MAX_ALARM_BYTES = 1L << 40;
         /** Age of the oldest reader file above which a CRITICAL line is printed. It does not change the bound. */
         public static final String STALE_MS_ENV = "JOURNAL_RETENTION_STALE_MS";
         public static final String STALE_MS_PROP = "journal.retention.stale.ms";
-        public static final long DEFAULT_STALE_MS = 3_600_000;
         public static final long MIN_STALE_MS = 1_000;
         public static final long MAX_STALE_MS = 604_800_000;
 
@@ -220,17 +216,17 @@ public final class JournalRetention {
             }
             this.modes = Collections.unmodifiableMap(m);
             this.requiredReaders = Collections.unmodifiableMap(r);
-            this.pollMs = ranged(source, POLL_MS_ENV, POLL_MS_PROP, DEFAULT_POLL_MS, MIN_POLL_MS, MAX_POLL_MS);
-            this.passTimeoutMs = ranged(source, PASS_TIMEOUT_MS_ENV, PASS_TIMEOUT_MS_PROP, DEFAULT_PASS_TIMEOUT_MS,
+            this.pollMs = ranged(source, POLL_MS_ENV, POLL_MS_PROP, MIN_POLL_MS, MAX_POLL_MS);
+            this.passTimeoutMs = ranged(source, PASS_TIMEOUT_MS_ENV, PASS_TIMEOUT_MS_PROP,
                 MIN_PASS_TIMEOUT_MS, MAX_PASS_TIMEOUT_MS);
-            this.alarmBytes = ranged(source, ALARM_BYTES_ENV, ALARM_BYTES_PROP, DEFAULT_ALARM_BYTES, MIN_ALARM_BYTES,
+            this.alarmBytes = ranged(source, ALARM_BYTES_ENV, ALARM_BYTES_PROP, MIN_ALARM_BYTES,
                 MAX_ALARM_BYTES);
-            this.staleMs = ranged(source, STALE_MS_ENV, STALE_MS_PROP, DEFAULT_STALE_MS, MIN_STALE_MS, MAX_STALE_MS);
+            this.staleMs = ranged(source, STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS, MAX_STALE_MS);
         }
 
         /**
-         * The settings of this process for the named journals (environment first, then the system property, then the
-         * default).
+         * The settings of this process for the named journals (environment first, then the system property; none
+         * has a default).
          *
          * @throws IllegalArgumentException naming a malformed or out-of-range setting
          */
@@ -274,7 +270,7 @@ public final class JournalRetention {
 
         private static Mode mode(final String name, final String raw) {
             if (raw == null || raw.isBlank()) {
-                return Mode.OFF;
+                throw new IllegalArgumentException(name + " is required: off, report or readers");
             }
             for (final Mode m : Mode.values()) {
                 if (m.text.equals(raw.trim())) {
@@ -284,13 +280,23 @@ public final class JournalRetention {
             throw new IllegalArgumentException(name + " must be off, report or readers, got '" + raw + "'");
         }
 
+        /** The literal that names no required reader: an empty value is refused as ambiguous (unset or none?). */
+        public static final String NO_READERS = "none";
+
         private static Set<String> names(final String name, final String raw) {
             if (raw == null || raw.isBlank()) {
+                throw new IllegalArgumentException(name + " is required: reader names separated by commas, or "
+                    + NO_READERS + " for no required reader");
+            }
+            if (raw.trim().equals(NO_READERS)) {
                 return Set.of();
             }
             final Set<String> out = new TreeSet<>();
             for (final String part : raw.split(",", -1)) {
                 final String n = part.trim();
+                if (n.equals(NO_READERS)) {
+                    throw new IllegalArgumentException(name + ": " + NO_READERS + " stands alone, got '" + raw + "'");
+                }
                 if (!JournalReaders.validName(n)) {
                     throw new IllegalArgumentException(name + " must be reader names separated by commas, got '" + raw
                         + "'");
@@ -300,11 +306,12 @@ public final class JournalRetention {
             return Collections.unmodifiableSet(out);
         }
 
-        private static long ranged(final Source source, final String env, final String prop, final long dflt,
-                                   final long min, final long max) {
+        private static long ranged(final Source source, final String env, final String prop, final long min,
+                                   final long max) {
             final String raw = source.get(env, prop);
             if (raw == null || raw.isBlank()) {
-                return dflt;
+                throw new IllegalArgumentException(env + " (or -D" + prop + ") is required: a number in " + min + ".."
+                    + max);
             }
             final long value;
             try {

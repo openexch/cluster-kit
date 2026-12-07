@@ -226,7 +226,7 @@ public class ReplicaReadinessTest {
 
     /**
      * The idle branch is gone. A caught-up replica whose last applied frame is older than the
-     * setting is NOT ready: with the leader's drain belt the log ticks every ~10 ms, so a still log is a frozen or
+     * setting is NOT ready: with the leader liveness timer (500 ms) the log ticks every 500 ms, so a still log is a frozen or
      * partitioned supplier (a quiet cluster and a frozen one look the same from here). 0 disables the input.
      */
     @Test

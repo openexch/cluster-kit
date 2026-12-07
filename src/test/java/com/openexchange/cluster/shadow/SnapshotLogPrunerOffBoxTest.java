@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.TestSettings;
+
 import com.openexchange.cluster.OffBoxWatermark;
 import com.openexchange.cluster.PrunerSeams;
 import com.openexchange.cluster.SnapshotLogPruner;
@@ -53,7 +55,7 @@ public class SnapshotLogPrunerOffBoxTest {
                 PrunerSeams.retentionFloorGivenUp(p);
             }
             pruner = PrunerSeams.offBox(p, new OffBoxWatermark(rig.clusterDir, "core", 0, () -> GENESIS, mode,
-                    OffBoxWatermark.DEFAULT_ALARM_BYTES, OffBoxWatermark.DEFAULT_STALE_MS), () -> LOG_BYTES, POLL_MS,
+                    TestSettings.RETENTION_OFFBOX_ALARM_BYTES, TestSettings.RETENTION_OFFBOX_STALE_MS), () -> LOG_BYTES, POLL_MS,
                     RECHECK_MAX_MS, offBoxOff);
             pruner.start();
         }

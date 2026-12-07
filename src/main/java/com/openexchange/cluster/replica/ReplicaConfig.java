@@ -54,7 +54,6 @@ public final class ReplicaConfig {
      * aeronmd's properties instead.
      */
     public static final String DRIVER_CLIENT_LIVENESS_SETTING = "TRANSPORT_DRIVER_CLIENT_LIVENESS_MS";
-    public static final long DEFAULT_DRIVER_CLIENT_LIVENESS_MS = 5_000;
     public static final long MIN_DRIVER_CLIENT_LIVENESS_MS = 1_000;
     public static final long MAX_DRIVER_CLIENT_LIVENESS_MS = 600_000;
     /**
@@ -62,7 +61,6 @@ public final class ReplicaConfig {
      * refuses a driver whose unblock timeout does not exceed the client liveness, so the two are checked together.
      */
     public static final String DRIVER_PUBLICATION_UNBLOCK_SETTING = "TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS";
-    public static final long DEFAULT_DRIVER_PUBLICATION_UNBLOCK_MS = 10_000;
     public static final long MIN_DRIVER_PUBLICATION_UNBLOCK_MS = 2_000;
     public static final long MAX_DRIVER_PUBLICATION_UNBLOCK_MS = 1_200_000;
     public static final int DEFAULT_SHADOW_BUFFER_MB = 512;
@@ -75,7 +73,7 @@ public final class ReplicaConfig {
     public static final long DEFAULT_READY_SHADOW_AGE_MS = 30L * 60_000;
     public static final long DEFAULT_READY_STALE_MS = 5_000;
     public static final long DEFAULT_LIVENESS_STALE_MS = 30_000;
-    /** The leader's drain belt ticks the log every ~10 ms, so 3 s of cluster time is stale. */
+    /** The leader liveness timer (500 ms) ticks the log at least every 1 s, so 3 s of cluster time is stale. */
     public static final long DEFAULT_READY_TIME_LAG_MS = 3_000;
     public static final long DEFAULT_ATTACH_BACKOFF_MS = 250;
     public static final long MAX_ATTACH_BACKOFF_MS = 5_000;
@@ -677,8 +675,9 @@ public final class ReplicaConfig {
         private int driverMtu = DEFAULT_DRIVER_MTU;
         private int driverTermLength = DEFAULT_DRIVER_TERM_LENGTH;
         private long driverDirActiveMs = DEFAULT_DRIVER_DIR_ACTIVE_MS;
-        private long driverClientLivenessMs = DEFAULT_DRIVER_CLIENT_LIVENESS_MS;
-        private long driverPublicationUnblockMs = DEFAULT_DRIVER_PUBLICATION_UNBLOCK_MS;
+        /** Required with the embedded driver: 0 is unset. */
+        private long driverClientLivenessMs;
+        private long driverPublicationUnblockMs;
         private int socketBufferLength = DEFAULT_SOCKET_BUFFER;
         private int archiveSegmentLength = DEFAULT_ARCHIVE_SEGMENT_LENGTH;
         private int shadowBufferMb = DEFAULT_SHADOW_BUFFER_MB;
@@ -873,15 +872,15 @@ public final class ReplicaConfig {
             return this;
         }
 
-        /** {@code TRANSPORT_DRIVER_CLIENT_LIVENESS_MS} (embedded driver only; 1000..600000, default 5000). */
+        /** {@code TRANSPORT_DRIVER_CLIENT_LIVENESS_MS} (embedded driver only, required there; 1000..600000). */
         public Builder driverClientLivenessMs(final long v) {
             this.driverClientLivenessMs = v;
             return this;
         }
 
         /**
-         * {@code TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS} (embedded driver only; 2000..1200000, default 10000, above
-         * the client liveness).
+         * {@code TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS} (embedded driver only, required there; 2000..1200000,
+         * above the client liveness).
          */
         public Builder driverPublicationUnblockMs(final long v) {
             this.driverPublicationUnblockMs = v;
@@ -1248,10 +1247,22 @@ public final class ReplicaConfig {
             if (dirActive != null) {
                 throw new IllegalArgumentException(dirActive);
             }
-            final String clientTimeouts = driverClientTimeoutsRefusal(driverClientLivenessMs,
-                    driverPublicationUnblockMs);
-            if (clientTimeouts != null) {
-                throw new IllegalArgumentException(clientTimeouts);
+            if (driverMode == DriverMode.EMBEDDED) {
+                if (driverClientLivenessMs == 0) {
+                    throw new IllegalArgumentException(DRIVER_CLIENT_LIVENESS_SETTING + " is required with the embedded"
+                            + " driver (" + MIN_DRIVER_CLIENT_LIVENESS_MS + ".." + MAX_DRIVER_CLIENT_LIVENESS_MS
+                            + " ms)");
+                }
+                if (driverPublicationUnblockMs == 0) {
+                    throw new IllegalArgumentException(DRIVER_PUBLICATION_UNBLOCK_SETTING + " is required with the"
+                            + " embedded driver (" + MIN_DRIVER_PUBLICATION_UNBLOCK_MS + ".."
+                            + MAX_DRIVER_PUBLICATION_UNBLOCK_MS + " ms, above the client liveness)");
+                }
+                final String clientTimeouts = driverClientTimeoutsRefusal(driverClientLivenessMs,
+                        driverPublicationUnblockMs);
+                if (clientTimeouts != null) {
+                    throw new IllegalArgumentException(clientTimeouts);
+                }
             }
             Objects.requireNonNull(catchupSndbuf, "REPLICA_CATCHUP_SNDBUF");
             Objects.requireNonNull(consensusChannel, com.openexchange.cluster.ConsensusChannel.SETTING);

@@ -32,6 +32,8 @@ public class ReplicaContextsTest {
         return ReplicaConfig.builder()
                 .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
                 .clusterTime(com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS))
+                .driverClientLivenessMs(com.openexchange.cluster.TestSettings.DRIVER_CLIENT_LIVENESS_MS)
+                .driverPublicationUnblockMs(com.openexchange.cluster.TestSettings.DRIVER_PUBLICATION_UNBLOCK_MS)
                 .memberHosts(List.of("10.0.0.1", "10.0.0.2", "10.0.0.3"))
                 .replicaAddress("10.0.0.9")
                 .portBase(9300)
@@ -50,6 +52,19 @@ public class ReplicaContextsTest {
      * own {@code ActiveDriverException}, and the live driver keeps its CnC: never a silent take-over of a shared
      * driver directory (the {@code dirDeleteOnStart(true)} context deleted it without a check, MD:488).
      */
+    /** With the embedded driver the client liveness and the publication unblock have no default. */
+    @Test
+    public void theEmbeddedDriverTimeoutsAreRequired() {
+        final IllegalArgumentException liveness = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> base().driverClientLivenessMs(0).build());
+        assertEquals("TRANSPORT_DRIVER_CLIENT_LIVENESS_MS is required with the embedded driver (1000..600000 ms)",
+                liveness.getMessage());
+        final IllegalArgumentException unblock = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> base().driverPublicationUnblockMs(0).build());
+        assertEquals("TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS is required with the embedded driver (2000..1200000 ms,"
+                + " above the client liveness)", unblock.getMessage());
+    }
+
     @Test(timeout = 60_000)
     public void theEmbeddedDriverRefusesADirectoryALiveDriverOwns() throws Exception {
         final File dir = java.nio.file.Files.createTempDirectory("replica-embedded-on-live-dir-").toFile();

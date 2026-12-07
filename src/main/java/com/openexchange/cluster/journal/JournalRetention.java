@@ -280,8 +280,8 @@ public final class JournalRetention {
             throw new IllegalArgumentException(name + " must be off, report or readers, got '" + raw + "'");
         }
 
-        /** The literal that names no required reader: an empty value is refused as ambiguous (unset or none?). */
-        public static final String NO_READERS = "none";
+        /** The keyword that names no required reader: an empty value is refused as ambiguous (unset or none?). */
+        public static final String NO_READERS = JournalReaders.NO_READERS;
 
         private static Set<String> names(final String name, final String raw) {
             if (raw == null || raw.isBlank()) {

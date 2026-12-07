@@ -3,9 +3,12 @@ package com.openexchange.cluster;
 
 import org.junit.Test;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * The watermark argument, which nearly shipped as the outage that caused it.
@@ -46,12 +49,30 @@ public class HousekeepingWatermarkTest {
         assertEquals(42L, parse("/dir", "/aeron", "2", "--watermark=42"));
     }
 
-    // A negative watermark is a caller bug. Ignoring it purges to the snapshot,
-    // which is the safe direction: it keeps LESS than the caller asked to keep
-    // only if they asked for something impossible.
+    // A negative watermark is a caller bug: no log position is negative. It is
+    // refused, never read as "no external constraint", so a broken caller cannot
+    // purge further than the consumers it was meant to protect.
     @Test
-    public void negativeWatermarkIsIgnored() throws Exception {
-        assertEquals(Long.MAX_VALUE, parse("/dir", "/aeron", "--watermark=-1"));
+    public void negativeWatermarkIsRefused() throws Exception {
+        assertRefused("negative --watermark=value: -1", "/dir", "/aeron", "--watermark=-1");
+        assertRefused("negative --watermark=value: " + Long.MIN_VALUE,
+                "/dir", "/aeron", "--watermark=" + Long.MIN_VALUE);
+    }
+
+    @Test
+    public void unparseableWatermarkIsRefused() throws Exception {
+        assertRefused("unparseable --watermark=value: abc", "/dir", "/aeron", "--watermark=abc");
+        assertRefused("unparseable --watermark=value: ", "/dir", "/aeron", "--watermark=");
+    }
+
+    private static void assertRefused(final String message, final String... args) throws Exception {
+        try {
+            final long parsed = parse(args);
+            fail("expected a refusal, got " + parsed);
+        } catch (final InvocationTargetException e) {
+            assertTrue(e.getCause() instanceof IllegalArgumentException);
+            assertTrue(e.getCause().getMessage(), e.getCause().getMessage().startsWith(message));
+        }
     }
 
     @Test

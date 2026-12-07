@@ -56,6 +56,10 @@ public final class ArchiveHousekeeping {
      * <p>Positional arguments are ignored outright, never guessed at: see the
      * class docs on why reading the legacy {@code "2"} as a position would
      * rebuild the outage.
+     *
+     * @throws IllegalArgumentException a value that is not a number, or a negative
+     *         one: no log position is negative, so the caller's watermark is wrong
+     *         and nothing it bounds can be trusted
      */
     static long watermarkFrom(final String[] args) {
         for (int i = 2; i < args.length; i++) {
@@ -63,19 +67,17 @@ public final class ArchiveHousekeeping {
                 continue;
             }
             final String value = args[i].substring(WATERMARK_FLAG.length());
+            final long parsed;
             try {
-                final long parsed = Long.parseLong(value);
-                if (parsed < 0) {
-                    System.err.println("[HOUSEKEEPING] negative watermark " + parsed
-                            + " ignored; purging to the latest snapshot instead");
-                    return Long.MAX_VALUE;
-                }
-                return parsed;
+                parsed = Long.parseLong(value);
             } catch (final NumberFormatException e) {
-                System.err.println("[HOUSEKEEPING] FAILED: unparseable "
-                        + WATERMARK_FLAG + "value: " + value);
-                System.exit(2);
+                throw new IllegalArgumentException("unparseable " + WATERMARK_FLAG + "value: " + value);
             }
+            if (parsed < 0) {
+                throw new IllegalArgumentException("negative " + WATERMARK_FLAG + "value: " + parsed
+                        + " (a log position is never negative; omit the flag for no external constraint)");
+            }
+            return parsed;
         }
         return Long.MAX_VALUE;
     }
@@ -261,7 +263,9 @@ public final class ArchiveHousekeeping {
      * <p>Absent, the purge falls back to the latest snapshot alone, which is the
      * pre-watermark behaviour. Falling back rather than refusing is deliberate:
      * an operator running this by hand against a filling disk must not be
-     * blocked by an argument they do not have.
+     * blocked by an argument they do not have. A value that is present but not a
+     * non-negative number is refused (exit 2) before anything is opened: a wrong
+     * watermark is never read as a missing one.
      *
      * <p>The member's off-box watermark file ({@link OffBoxWatermark}) bounds this
      * purge exactly as it bounds the engine's own pruner, under the same
@@ -284,7 +288,14 @@ public final class ArchiveHousekeeping {
         final File clusterDir = new File(args[0]);
         final String aeronDir = args[1];
 
-        final long watermark = watermarkFrom(args);
+        final long watermark;
+        try {
+            watermark = watermarkFrom(args);
+        } catch (final IllegalArgumentException refused) {
+            System.err.println("[HOUSEKEEPING] FAILED: " + refused.getMessage());
+            System.exit(2);
+            return;
+        }
         final OffBoxWatermark offBox;
         try {
             // off with a file present refuses, as it refuses a member's start

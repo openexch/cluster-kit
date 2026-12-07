@@ -677,12 +677,12 @@ public class RejoinWatchdogTest {
         try {
             // equal to the default peer window (10000 ms): in range, refused by the rule
             System.setProperty(EngineLifecycle.LEADER_ELECT_WAIT_PROP, "10000");
-            IllegalArgumentException e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+            EngineLifecycle.Refused e = org.junit.Assert.assertThrows(EngineLifecycle.Refused.class,
                     () -> EngineLifecycle.install("test-node", line -> { }));
-            assertTrue(e.getMessage(), e.getMessage().startsWith(
-                    "ENGINE_LEADER_ELECT_WAIT_MS (10000 ms) must exceed ENGINE_REJOIN_PEER_WINDOW_MS (10000 ms)"));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("[LIFECYCLE] REFUSED "
+                    + "ENGINE_LEADER_ELECT_WAIT_MS (10000 ms) must exceed ENGINE_REJOIN_PEER_WINDOW_MS (10000 ms)"));
             System.setProperty(EngineLifecycle.LEADER_ELECT_WAIT_PROP, "3600001");
-            e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+            e = org.junit.Assert.assertThrows(EngineLifecycle.Refused.class,
                     () -> EngineLifecycle.install("test-node", line -> { }));
             assertTrue(e.getMessage(), e.getMessage().contains(EngineLifecycle.LEADER_ELECT_WAIT_PROP)
                     && e.getMessage().contains("10000..3600000"));

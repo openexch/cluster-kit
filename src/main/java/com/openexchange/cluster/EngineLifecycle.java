@@ -166,6 +166,24 @@ public final class EngineLifecycle {
     /** Why the node is stopping. */
     public enum Cause { NONE, SIGNAL, CLUSTER_TERMINATED, FATAL, RESTART }
 
+    /**
+     * A setting {@link #install} refuses (malformed, out of range, or inconsistent with another): the process prints
+     * {@link #getMessage()} as its one line and exits {@link #exitCode()} ({@link #EXIT_CONFIG}), which the units never
+     * restart. An {@link IllegalArgumentException}, so a caller that catches that still sees it.
+     */
+    public static final class Refused extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+
+        Refused(final String reason, final Throwable cause) {
+            super("[LIFECYCLE] REFUSED " + reason, cause);
+        }
+
+        /** {@link #EXIT_CONFIG}: a refused setting, which a restart does not fix. */
+        public int exitCode() {
+            return EXIT_CONFIG;
+        }
+    }
+
     private record Stop(Cause cause, int status, String reason) { }
 
     private static final Stop RUNNING = new Stop(Cause.NONE, -1, "");
@@ -249,6 +267,8 @@ public final class EngineLifecycle {
     /**
      * The production lifecycle: bounds from the settings, {@link Runtime#halt(int)} as the exit, and a JVM shutdown
      * hook registered for the signal stop. Call first in the node's bootstrap, before any thread starts.
+     *
+     * @throws Refused when a setting is refused; nothing is registered, and the caller exits {@link Refused#exitCode()}
      */
     public static EngineLifecycle install(final String name, final Consumer<String> log) {
         return install(name, log, log);
@@ -262,6 +282,19 @@ public final class EngineLifecycle {
     public static EngineLifecycle install(final String name, final Consumer<String> log,
                                           final Consumer<String> info) {
         java.util.Objects.requireNonNull(info, "info");
+        final EngineLifecycle lifecycle;
+        try {
+            lifecycle = fromSettings(name, log);
+        } catch (final IllegalArgumentException refused) {
+            throw new Refused(refused.getMessage(), refused);
+        }
+        lifecycle.infoLog(info);
+        Runtime.getRuntime().addShutdownHook(new Thread(lifecycle::onJvmShutdown, name + "-shutdown"));
+        return lifecycle;
+    }
+
+    /** Every setting, parsed and checked, before anything is registered: any refusal is an IllegalArgumentException. */
+    private static EngineLifecycle fromSettings(final String name, final Consumer<String> log) {
         // Every setting is parsed here, in every driver mode: a malformed or out-of-range one refuses the start.
         final long shutdownMs = shutdownTimeoutMs();
         final long graceMs = fatalExitGraceMs();
@@ -285,12 +318,9 @@ public final class EngineLifecycle {
         // cluster starts
         PeerReachability.probeTermLength();
         PeerReachability.probeStreamId();
-        final EngineLifecycle lifecycle = new EngineLifecycle(name, log, status -> Runtime.getRuntime().halt(status),
+        return new EngineLifecycle(name, log, status -> Runtime.getRuntime().halt(status),
                 shutdownMs, graceMs, quorumMs, rejoinMs, rejoinWindowMs, leaderElectMs, catchupRefusals(),
                 catchupRefusalWaitMs());
-        lifecycle.infoLog(info);
-        Runtime.getRuntime().addShutdownHook(new Thread(lifecycle::onJvmShutdown, name + "-shutdown"));
-        return lifecycle;
     }
 
     /** Where the informational lines go from now on (see {@link #install(String, Consumer, Consumer)}). */

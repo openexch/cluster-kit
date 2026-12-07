@@ -124,7 +124,10 @@ system property:
 | `CLUSTER_TIME_UNIT` / `-Dcluster.time.unit` | `time.ClusterTimeUnitSetting` | none, required: exactly `us` (lowercase, no whitespace). The unit of the consensus module's clock (`MicrosecondClusterClock`), cross-checked against the unit the log reports. `ms` is refused by this build. `-Daeron.cluster.clock` must not be set: this setting is the one source of the clock. A refusal exits 78. |
 
 A value outside its range refuses the start: `EngineLifecycle.install` parses
-every row above before any thread starts. The `JOURNAL_RETENTION_*` rows are the
+every row above before any thread starts and throws `EngineLifecycle.Refused`
+(an `IllegalArgumentException`, message `[LIFECYCLE] REFUSED <reason>`); the
+host prints that line and exits `Refused.exitCode()`, 78, which the units never
+restart. The `JOURNAL_RETENTION_*` rows are the
 exception: the engine parses them at boot with the names of its journals
 (`JournalRetention.Settings.fromEnv`), and a bad value refuses the start there.
 

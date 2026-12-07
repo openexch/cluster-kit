@@ -118,14 +118,14 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedSettingRefusesTheStartWithOne() throws Exception {
+    public void malformedSettingExits78() throws Exception {
         final Path log = Files.createTempFile("lifecycle-badsetting-", ".log");
         final Process p = child(log, "close-fast", EngineLifecycle.SHUTDOWN_TIMEOUT_ENV, "soon");
         try {
             final long[] r = exitAfter(p, System.nanoTime(), 10_000);
             final String out = Files.readString(log);
-            assertEquals(out, 1, r[0]);
-            assertTrue(out, out.contains("ENGINE_SHUTDOWN_TIMEOUT_MS must be a positive number"));
+            assertEquals(out, 78, r[0]);
+            assertTrue(out, out.contains("[LIFECYCLE] REFUSED ENGINE_SHUTDOWN_TIMEOUT_MS must be a positive number"));
         } finally {
             p.destroyForcibly();
             Files.deleteIfExists(log);
@@ -133,15 +133,16 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedDriverWaitRefusesTheStartInEveryDriverMode() throws Exception {
+    public void malformedDriverWaitExits78InEveryDriverMode() throws Exception {
         // the child never waits for a driver (embedded shape): install() alone must refuse the value
         final Path log = Files.createTempFile("lifecycle-baddriverwait-", ".log");
         final Process p = child(log, "close-fast", EngineLifecycle.DRIVER_WAIT_ENV, "0");
         try {
             final long[] r = exitAfter(p, System.nanoTime(), 10_000);
             final String out = Files.readString(log);
-            assertEquals(out, 1, r[0]);
-            assertTrue(out, out.contains("TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS must be a positive number"));
+            assertEquals(out, 78, r[0]);
+            assertTrue(out, out.contains("[LIFECYCLE] REFUSED TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS must be a positive"
+                    + " number"));
         } finally {
             p.destroyForcibly();
             Files.deleteIfExists(log);
@@ -160,15 +161,16 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedQuorumWaitRefusesTheStart() throws Exception {
+    public void malformedQuorumWaitExits78() throws Exception {
         for (final String bad : List.of("0", "x")) {
             final Path log = Files.createTempFile("lifecycle-badquorum-", ".log");
             final Process p = child(log, "close-fast", EngineLifecycle.QUORUM_WAIT_ENV, bad);
             try {
                 final long[] r = exitAfter(p, System.nanoTime(), 10_000);
                 final String out = Files.readString(log);
-                assertEquals(out, 1, r[0]);
-                assertTrue(out, out.contains("ENGINE_QUORUM_WAIT_MS must be a positive number of milliseconds, got '"
+                assertEquals(out, 78, r[0]);
+                assertTrue(out, out.contains("[LIFECYCLE] REFUSED ENGINE_QUORUM_WAIT_MS must be a positive number of"
+                        + " milliseconds, got '"
                         + bad + "'"));
             } finally {
                 p.destroyForcibly();
@@ -183,10 +185,10 @@ public class EngineLifecycleProcessTest {
         final EngineLifecycle lifecycle;
         try {
             lifecycle = EngineLifecycle.install("child", System.out::println);
-        } catch (final IllegalArgumentException e) {
-            // The engines construct the lifecycle first; a refused setting is a refused start.
-            System.out.println(e.getMessage());
-            Runtime.getRuntime().halt(1);
+        } catch (final EngineLifecycle.Refused refused) {
+            // The engines construct the lifecycle first; a refused setting is a refused start, exit 78.
+            System.out.println(refused.getMessage());
+            Runtime.getRuntime().halt(refused.exitCode());
             return;
         }
         final Thread app = new Thread(() -> {

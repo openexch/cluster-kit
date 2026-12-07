@@ -318,9 +318,11 @@ public class EngineLifecycleTest {
             if (System.getenv(EngineLifecycle.REJOIN_WAIT_ENV) == null
                     && System.getenv(EngineLifecycle.REJOIN_PEER_WINDOW_ENV) == null
                     && System.getProperty(EngineLifecycle.REJOIN_PEER_WINDOW_PROP) == null) {
-                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                final EngineLifecycle.Refused e = assertThrows(EngineLifecycle.Refused.class,
                         () -> EngineLifecycle.install("test-node", line -> { }));
-                assertTrue(e.getMessage(), e.getMessage().startsWith("ENGINE_REJOIN_WAIT_MS (5000 ms) must exceed"));
+                assertEquals(EngineLifecycle.EXIT_CONFIG, e.exitCode());
+                assertTrue(e.getMessage(), e.getMessage().startsWith(
+                        "[LIFECYCLE] REFUSED ENGINE_REJOIN_WAIT_MS (5000 ms) must exceed"));
             }
         } finally {
             if (wait == null) {
@@ -341,9 +343,11 @@ public class EngineLifecycleTest {
         try {
             for (final String bad : new String[] {"0", "-5", "abc", "2147483648"}) {
                 System.setProperty(PeerReachability.PROBE_STREAM_ID_PROP, bad);
-                final IllegalArgumentException e = assertThrows(bad, IllegalArgumentException.class,
+                final EngineLifecycle.Refused e = assertThrows(bad, EngineLifecycle.Refused.class,
                         () -> EngineLifecycle.install("test-node", line -> { }));
-                assertTrue(e.getMessage(), e.getMessage().startsWith(PeerReachability.PROBE_STREAM_ID_PROP + " must"));
+                assertEquals(EngineLifecycle.EXIT_CONFIG, e.exitCode());
+                assertTrue(e.getMessage(), e.getMessage().startsWith(
+                        "[LIFECYCLE] REFUSED " + PeerReachability.PROBE_STREAM_ID_PROP + " must"));
             }
         } finally {
             if (before == null) {

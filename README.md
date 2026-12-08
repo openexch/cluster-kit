@@ -279,7 +279,11 @@ passes in; none has a form without one. The catch-up watchdog takes it as
 `EngineLifecycle.watchQuorum(context, archiveDir, peerArchiveCredentials)`, the
 follower floor as `SnapshotLogPruner.reportWatermark(positions, isLeader,
 peerArchiveCredentials)`, both through `LogExtent.remoteContext(...,
-credentials, ...)`. `BundleCapture.run(args, schema, policy)` reads the
+credentials, ...)`. In shadow mode `RemoteFloor` (the leader's listing of the
+other members' attestations) and `ShadowPuller` (its listing clients and every
+replication, through `ReplicationParams.encodedCredentials`) take the same
+required credential in their constructors; the replica passes its `REPLICA`
+credential to its puller. `BundleCapture.run(args, schema, policy)` reads the
 engine's credential setting (`policy`, for example `ME_AUTH_CREDENTIAL`), which
 must claim class `REPLICA`, and exits 78 without it; its staging archive
 presents it to the source archive when it replicates

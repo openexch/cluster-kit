@@ -9,6 +9,7 @@ import io.aeron.Aeron;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.client.ArchiveException;
 import io.aeron.archive.client.ReplicationParams;
+import io.aeron.security.CredentialsSupplier;
 import io.aeron.archive.codecs.RecordingSignal;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.NanoClock;
@@ -261,6 +262,8 @@ public final class ShadowPuller implements AutoCloseable {
     private final LongSupplier knownGenesis;
     private final BooleanSupplier leaderNow;
     private final String responseHost;
+    /** What the listing clients and every replication present to a source archive. */
+    private final CredentialsSupplier sourceCredentials;
     private final ShadowPullSettings settings;
     private final ShadowVerdicts verdicts;
     private final ShadowCounters shadowCounters;
@@ -312,20 +315,25 @@ public final class ShadowPuller implements AutoCloseable {
      * @param leaderNow       the service's role: true while LEADER (a replica passes {@code () -> false})
      * @param responseHost    this node's host, for the listing clients' response channel when
      *                        {@code SHADOW_PULL_RESPONSE_ENDPOINT} is empty ({@code <host>:0})
+     * @param sourceCredentials what this node presents to every source archive, on the listing clients and on each
+     *                        replication (the member's or replica's peer credential); required: a member archive
+     *                        admits no remote session without one
      * @param replayTimeoutNs the bound of one local structural or deep read
      */
     public ShadowPuller(final Aeron aeron, final AeronArchive.Context localContext, final int engineId,
                         final int clusterId, final LongSupplier knownGenesis, final BooleanSupplier leaderNow,
-                        final String responseHost, final ShadowPullSettings settings, final ShadowVerdicts verdicts,
+                        final String responseHost, final CredentialsSupplier sourceCredentials,
+                        final ShadowPullSettings settings, final ShadowVerdicts verdicts,
                         final ShadowCounters shadowCounters, final NanoClock clock, final long replayTimeoutNs,
                         final String threadName) {
-        this(aeron, localContext, engineId, clusterId, knownGenesis, leaderNow, responseHost, settings, verdicts,
-                shadowCounters, clock, replayTimeoutNs, threadName, EnumSet.noneOf(NegativeControl.class));
+        this(aeron, localContext, engineId, clusterId, knownGenesis, leaderNow, responseHost, sourceCredentials,
+                settings, verdicts, shadowCounters, clock, replayTimeoutNs, threadName,
+                EnumSet.noneOf(NegativeControl.class));
     }
 
     ShadowPuller(final Aeron aeron, final AeronArchive.Context localContext, final int engineId, final int clusterId,
                  final LongSupplier knownGenesis, final BooleanSupplier leaderNow, final String responseHost,
-                 final ShadowPullSettings settings, final ShadowVerdicts verdicts, final ShadowCounters shadowCounters,
+                 final CredentialsSupplier sourceCredentials, final ShadowPullSettings settings, final ShadowVerdicts verdicts, final ShadowCounters shadowCounters,
                  final NanoClock clock, final long replayTimeoutNs, final String threadName,
                  final Set<NegativeControl> off) {
         this.aeron = Objects.requireNonNull(aeron, "aeron");
@@ -338,6 +346,8 @@ public final class ShadowPuller implements AutoCloseable {
         this.knownGenesis = Objects.requireNonNull(knownGenesis, "knownGenesis");
         this.leaderNow = Objects.requireNonNull(leaderNow, "leaderNow");
         this.responseHost = Objects.requireNonNull(responseHost, "responseHost");
+        this.sourceCredentials = Objects.requireNonNull(sourceCredentials,
+                "sourceCredentials: a member archive admits no listing or replication session without one");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.verdicts = Objects.requireNonNull(verdicts, "verdicts");
         this.shadowCounters = Objects.requireNonNull(shadowCounters, "shadowCounters");
@@ -953,13 +963,16 @@ public final class ShadowPuller implements AutoCloseable {
                 .controlRequestStreamId(AeronArchive.Configuration.CONTROL_STREAM_ID_DEFAULT)
                 .controlResponseChannel(response)
                 .controlResponseStreamId(LISTING_RESPONSE_STREAM_ID)
+                .credentialsSupplier(sourceCredentials)
                 .messageTimeoutNs(messageTimeoutNs);
     }
 
     // ------------------------------------------------------------------------------------------------ start
 
     private void start(final Candidate c, final Long startupDeadlineNs) {
-        final ReplicationParams params = new ReplicationParams();
+        // the local archive's replication session presents this to the source, whatever its own client context says
+        final ReplicationParams params = new ReplicationParams()
+                .encodedCredentials(sourceCredentials.encodedCredentials());
         if (settings.replicationEndpoint() != null) {
             params.replicationChannel(settings.replicationEndpoint().udpChannel());
         }

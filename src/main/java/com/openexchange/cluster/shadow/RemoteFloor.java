@@ -4,6 +4,7 @@ package com.openexchange.cluster.shadow;
 import com.openexchange.cluster.shadow.ShadowPullSettings.Endpoint;
 import io.aeron.Aeron;
 import io.aeron.archive.client.AeronArchive;
+import io.aeron.security.CredentialsSupplier;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.NanoClock;
 
@@ -108,6 +109,8 @@ public final class RemoteFloor implements AutoCloseable {
     private final int memberId;
     private final List<Source> sources = new ArrayList<>();
     private final String responseChannel;
+    /** What every listing client presents to its source archive. */
+    private final CredentialsSupplier credentials;
     private final long periodNs;
     private final long maxAgeNs;
     private final int holders;
@@ -135,6 +138,8 @@ public final class RemoteFloor implements AutoCloseable {
      *                        marker that came with a copied archive directory is refused); a source that is no
      *                        member's archive contributes nothing
      * @param responseChannel the listing clients' response channel ({@code aeron:udp?endpoint=<host>:0})
+     * @param credentials     what the listing clients present to every source archive (the member's peer
+     *                        credential); required: a member archive admits no remote session without one
      * @param periodMs        each source is listed at most this often, counted from the start of its last listing;
      *                        also the bound of one connect and of one listing answer
      * @param maxAgeMs        {@code SHADOW_LEADER_REMOTE_MAX_AGE_MS}: a listing older than this feeds nothing
@@ -142,15 +147,17 @@ public final class RemoteFloor implements AutoCloseable {
      */
     public RemoteFloor(final Aeron aeron, final int engineId, final int clusterId, final LongSupplier genesisId,
                        final int memberId, final List<Endpoint> sources, final Map<String, Integer> memberOfSource,
-                       final String responseChannel, final long periodMs, final long maxAgeMs, final int holders,
+                       final String responseChannel, final CredentialsSupplier credentials, final long periodMs,
+                       final long maxAgeMs, final int holders,
                        final NanoClock clock, final ShadowHousekeeping.Counters counters) {
-        this(aeron, engineId, clusterId, genesisId, memberId, sources, memberOfSource, responseChannel, periodMs,
-                maxAgeMs, holders, clock, counters, EnumSet.noneOf(NegativeControl.class));
+        this(aeron, engineId, clusterId, genesisId, memberId, sources, memberOfSource, responseChannel, credentials,
+                periodMs, maxAgeMs, holders, clock, counters, EnumSet.noneOf(NegativeControl.class));
     }
 
     RemoteFloor(final Aeron aeron, final int engineId, final int clusterId, final LongSupplier genesisId,
                 final int memberId, final List<Endpoint> sources, final Map<String, Integer> memberOfSource,
-                final String responseChannel, final long periodMs, final long maxAgeMs, final int holders,
+                final String responseChannel, final CredentialsSupplier credentials, final long periodMs,
+                final long maxAgeMs, final int holders,
                 final NanoClock clock, final ShadowHousekeeping.Counters counters, final Set<NegativeControl> off) {
         this.aeron = aeron;
         this.engineId = engineId;
@@ -162,6 +169,8 @@ public final class RemoteFloor implements AutoCloseable {
             this.sources.add(new Source(e, memberOfSource.getOrDefault(e.text(), -1)));
         }
         this.responseChannel = Objects.requireNonNull(responseChannel, "responseChannel");
+        this.credentials = Objects.requireNonNull(credentials,
+                "credentials: a member archive admits no listing session without one");
         if (periodMs <= 0 || maxAgeMs <= 0 || holders < 1) {
             throw new IllegalArgumentException("remote floor: periodMs " + periodMs + ", maxAgeMs " + maxAgeMs
                     + ", holders " + holders);
@@ -355,6 +364,7 @@ public final class RemoteFloor implements AutoCloseable {
                         .controlRequestChannel(s.endpoint.udpChannel())
                         .controlRequestStreamId(AeronArchive.Configuration.CONTROL_STREAM_ID_DEFAULT)
                         .controlResponseChannel(responseChannel)
+                        .credentialsSupplier(credentials)
                         .controlResponseStreamId(FloorAttestation.LISTING_RESPONSE_STREAM_ID)
                         .messageTimeoutNs(periodNs));
                 // the connect throws once its own deadline (the period) has passed

@@ -176,9 +176,14 @@ public class LeaderRemoteFloorTest {
         }
 
         Follower(final int memberId) {
+            this(memberId, false);
+        }
+
+        /** @param protectedArchive the archive admits only the credentials of {@code ArchiveCredentialsRig} */
+        Follower(final int memberId, final boolean protectedArchive) {
             this.memberId = memberId;
             port = PullRig.freeUdpPort();
-            rig = new FloorRig(FloorRig.Service.STUB, port);
+            rig = new FloorRig(FloorRig.Service.STUB, port, protectedArchive);
             catalog = rig.rig.catalog();
         }
 
@@ -214,6 +219,9 @@ public class LeaderRemoteFloorTest {
         final AtomicLong nowOffsetNs = new AtomicLong();
         RemoteFloor remote;
         ShadowFloor floor;
+        /** What the listing clients present to the sources. */
+        io.aeron.security.CredentialsSupplier credentials =
+                com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
 
         Leader wire(final Follower follower, final ShadowFloor.AnchorRule rule, final Set<NegativeControl> off) {
             return wire(java.util.Map.of(follower.port, follower.memberId), 1, rule, off);
@@ -235,7 +243,7 @@ public class LeaderRemoteFloorTest {
                 memberOf.put("localhost:" + port, member);
             });
             remote = new RemoteFloor(rig.rig.fixture.aeron(), ENGINE, 0, () -> GENESIS, LEADER_ID, sources, memberOf,
-                    "aeron:udp?endpoint=localhost:0", PERIOD_MS, MAX_AGE_MS, holders,
+                    "aeron:udp?endpoint=localhost:0", credentials, PERIOD_MS, MAX_AGE_MS, holders,
                     () -> ShadowRig.CLOCK.nanoTime() + nowOffsetNs.get(), rig.hk, o);
             floor = rig.floor(ShadowFloor.Margin.PREVIOUS_VERIFIED, rule, o).leaderRemote(leads::get, remote);
             final ShadowCatalog own = rig.rig.catalog();
@@ -344,6 +352,47 @@ public class LeaderRemoteFloorTest {
             }
             assertTrue(f.rig.hk.get(ShadowHousekeeping.Counter.ATTESTATIONS_RETRACTED_TOTAL) >= 2);
         }
+    }
+
+    /**
+     * The leader lists a PROTECTED follower archive with the peer credential it was given; the same key id with a
+     * wrong secret is refused at connect, the source counts as unreachable and gives no view.
+     */
+    @Test
+    public void theLeaderListsAProtectedFollowerWithItsPeerCredential() throws Exception {
+        try (Follower f = new Follower(FOLLOWER_ID, true); Leader l = new Leader()) {
+            twoProducers(f);
+            f.attestor(2, Set.of()).observe(f.verifiedScan());
+            assertEquals(1, f.markers().size());
+            l.wire(f, ShadowFloor.AnchorRule.TWO_PRODUCERS, Set.of());
+            l.awaitView();
+            assertEquals(List.of(new FloorAttestation(ENGINE, 0, GENESIS, FOLLOWER_ID, P_CM, 2, P_2, 1)),
+                    l.remote.view());
+        }
+        try (Follower f = new Follower(FOLLOWER_ID, true); Leader l = new Leader()) {
+            twoProducers(f);
+            f.attestor(2, Set.of()).observe(f.verifiedScan());
+            l.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+            l.wire(f, ShadowFloor.AnchorRule.TWO_PRODUCERS, Set.of());
+            final long deadline = System.nanoTime() + ShadowRig.TIMEOUT_NS;
+            while (l.rig.hk.get(ShadowHousekeeping.Counter.LEADER_REMOTE_SOURCE_UNREACHABLE_TOTAL) < 1) {
+                assertTrue("the refused listing is never counted", System.nanoTime() - deadline < 0);
+                l.floor.pollRemote();
+                Thread.sleep(PERIOD_MS / 4);
+            }
+            assertNull("a refused listing gives no view", l.remote.view());
+            assertEquals("the leader's log stays whole", 0, l.pass());
+        }
+        ShadowRig.green("leader remote floor: listed a protected follower with the REPLICA credential only");
+    }
+
+    @Test
+    public void theRemoteFloorHasNoUncredentialedForm() {
+        final NullPointerException e = org.junit.Assert.assertThrows(NullPointerException.class,
+                () -> new RemoteFloor(null, ENGINE, 0, () -> GENESIS, LEADER_ID, List.of(), java.util.Map.of(),
+                        "aeron:udp?endpoint=localhost:0", null, PERIOD_MS, MAX_AGE_MS, 1, ShadowRig.CLOCK,
+                        new ShadowHousekeeping.Counters()));
+        assertTrue(e.getMessage(), e.getMessage().startsWith("credentials"));
     }
 
     /** The oracle of the role and view guards: a node that must not use remote shadows keeps its whole log. */

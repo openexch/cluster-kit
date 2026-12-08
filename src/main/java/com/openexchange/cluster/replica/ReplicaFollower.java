@@ -595,7 +595,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             System.err.println("[REPLICA] NC STOP_WAITS_FOR_PULL: the pull runs to its deadline whatever a stop says");
         }
         final ShadowPuller puller = new ShadowPuller(aeron, writerArchiveContext, cfg.engineId, cfg.clusterId,
-                () -> knownGenesis, () -> false, cfg.replicaAddress, cfg.pullSettings, verdicts, shadowCounters,
+                () -> knownGenesis, () -> false, cfg.replicaAddress, cfg.credentials, cfg.pullSettings, verdicts,
+                shadowCounters,
                 clock, TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs), "shadow-puller-R" + cfg.slot);
         lastPuller = puller;
         final long t0 = clock.nanoTime();

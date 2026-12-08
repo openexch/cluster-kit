@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.52-runtime.20261208.foreignremove.g7c68360</version>
+    <version>0.1.53-runtime.20261208.replicasmoke.g9798f23</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

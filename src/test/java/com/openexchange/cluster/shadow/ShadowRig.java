@@ -58,7 +58,13 @@ final class ShadowRig implements AutoCloseable {
     }
 
     ShadowRig(final int controlPort) {
-        fixture = new RecordedLogFixture(null, controlPort);
+        this(controlPort, false);
+    }
+
+    /** @param protectedArchive the archive admits only the credentials of {@code ArchiveCredentialsRig} */
+    ShadowRig(final int controlPort, final boolean protectedArchive) {
+        fixture = protectedArchive ? com.openexchange.cluster.ArchiveCredentialsRig.protectedArchive(controlPort)
+                : new RecordedLogFixture(null, controlPort);
     }
 
     AeronArchive archive() {

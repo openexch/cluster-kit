@@ -32,55 +32,19 @@ import java.util.List;
  * tiny (serialized state); the reclaimable disk is the log segments. A post-run check
  * verifies every referenced snapshot recording still resolves in the archive.
  *
- * Must run against each node's own archive. Operational caveats (document,
- * don't discover): a member that was offline during the snapshot cannot
- * log-catch-up across purged segments and must be reseeded from a snapshot.
- * This is match#35 and it applies here identically — NEVER housekeep while a
- * member is down, lagging, or recovering.
- *
- * Ported from the matching engine's tool (match-cluster) rather than shared:
- * the logic is pure Aeron (RecordingLog + AeronArchive) with nothing
- * engine-specific, and the core must not take a compile dependency on
- * match-cluster. Keep the two in step when either changes.
+ * Runs only inside the engine, on the member's own archive client: the
+ * {@link SnapshotLogPruner} calls {@link #purgeBelow} with the lowest of the
+ * member's floors (retention floor, off-box watermark, shadow floor). There is
+ * no command line entry point. A member archive admits a purge only from the
+ * engine's own owner session, so a tool outside the engine could not purge it,
+ * and it must not: a purge from outside bypasses every floor the pruner applies.
+ * A member that was offline during the snapshot cannot log-catch-up across
+ * purged segments and must be reseeded from a snapshot; the retention floor is
+ * what keeps a live member from being stranded that way.
  *
  * Loud-limits principle: every action and every skipped action is reported.
  */
 public final class ArchiveHousekeeping {
-
-    /** Named so a leftover positional argument can never be read as a position. */
-    private static final String WATERMARK_FLAG = "--watermark=";
-
-    /**
-     * Extract {@code --watermark=N}, or {@link Long#MAX_VALUE} when absent.
-     *
-     * <p>Positional arguments are ignored outright, never guessed at: see the
-     * class docs on why reading the legacy {@code "2"} as a position would
-     * rebuild the outage.
-     *
-     * @throws IllegalArgumentException a value that is not a number, or a negative
-     *         one: no log position is negative, so the caller's watermark is wrong
-     *         and nothing it bounds can be trusted
-     */
-    static long watermarkFrom(final String[] args) {
-        for (int i = 2; i < args.length; i++) {
-            if (!args[i].startsWith(WATERMARK_FLAG)) {
-                continue;
-            }
-            final String value = args[i].substring(WATERMARK_FLAG.length());
-            final long parsed;
-            try {
-                parsed = Long.parseLong(value);
-            } catch (final NumberFormatException e) {
-                throw new IllegalArgumentException("unparseable " + WATERMARK_FLAG + "value: " + value);
-            }
-            if (parsed < 0) {
-                throw new IllegalArgumentException("negative " + WATERMARK_FLAG + "value: " + parsed
-                        + " (a log position is never negative; omit the flag for no external constraint)");
-            }
-            return parsed;
-        }
-        return Long.MAX_VALUE;
-    }
 
     /** Outcome of a housekeeping run, for reporting and assertions. */
     public static final class Result {
@@ -116,19 +80,6 @@ public final class ArchiveHousekeeping {
     }
 
     /**
-     * Purge whole log segments below the latest valid snapshot. Snapshot recordings are
-     * never purged (doing so breaks recover-from-snapshot — see class javadoc); this run
-     * also verifies that every snapshot recording referenced by recording.log still resolves.
-     *
-     * @param clusterDir the node's cluster directory (contains recording.log)
-     * @param archive    connected client to this node's archive
-     * @return what was reclaimed
-     */
-    public static Result purgeBelowLatestSnapshot(final File clusterDir, final AeronArchive archive) {
-        return purgeBelow(clusterDir, archive, Long.MAX_VALUE);
-    }
-
-    /**
      * Purge whole log segments below {@code watermark}, never above the latest
      * valid snapshot.
      *
@@ -137,9 +88,8 @@ public final class ArchiveHousekeeping {
      * stored in S3. The snapshot bound stays because recovery on THIS node needs
      * everything above it; the watermark bounds it further for everyone else.
      *
-     * <p>Passing {@link Long#MAX_VALUE} means "no external constraint", which is
-     * the pre-watermark behaviour and what the deprecated entry point above
-     * still asks for.
+     * <p>Passing {@link Long#MAX_VALUE} means "no external constraint": the
+     * purge stops at the latest valid snapshot alone.
      *
      * @param watermark lowest position any consumer still needs
      */
@@ -242,161 +192,5 @@ public final class ArchiveHousekeeping {
         }
 
         return new Result(logRecordingId, startPosition, newStartPosition, segmentsPurged, errors);
-    }
-
-    /**
-     * CLI entry point, invoked per node by the admin gateway after a successful
-     * snapshot.
-     *
-     * <p>The retention WATERMARK - the lowest position any consumer still needs,
-     * computed by the gateway from the slowest live member, the backup, and what
-     * is durably in S3 - arrives as a NAMED argument, {@code --watermark=N}.
-     *
-     * <p>Named rather than positional for a reason that nearly shipped as a bug:
-     * the historical call site passes a bare {@code "2"} in this slot (a long
-     * dead {@code snapshotsToKeep}), and {@code "2"} parses perfectly well as a
-     * position. Read positionally it would mean "purge nothing", the log would
-     * grow unbounded, and the disk would fill - the exact 2026-07-25 outage,
-     * reintroduced by an argument nobody changed. A named flag cannot be
-     * confused with a leftover.
-     *
-     * <p>Absent, the purge falls back to the latest snapshot alone, which is the
-     * pre-watermark behaviour. Falling back rather than refusing is deliberate:
-     * an operator running this by hand against a filling disk must not be
-     * blocked by an argument they do not have. A value that is present but not a
-     * non-negative number is refused (exit 2) before anything is opened: a wrong
-     * watermark is never read as a missing one.
-     *
-     * <p>The member's off-box watermark file ({@link OffBoxWatermark}) bounds this
-     * purge exactly as it bounds the engine's own pruner, under the same
-     * {@code RETENTION_OFFBOX} setting: there is no purge path around it. The
-     * tool is not the member, so the member's identity arrives as named
-     * arguments ({@code --offbox-engine=core|match}, {@code --offbox-cluster-id=N},
-     * {@code --offbox-genesis-id=G}); without them the watermark cannot be
-     * matched to this member and, under {@code required}, nothing is purged.
-     * {@code off} with a watermark file present refuses the run.
-     *
-     * Usage: ArchiveHousekeeping &lt;clusterDir&gt; &lt;aeronDir&gt; [--watermark=N]
-     *        [--offbox-engine=core|match --offbox-cluster-id=N --offbox-genesis-id=G] [ignored]
-     */
-    public static void main(final String[] args) {
-        if (args.length < 2) {
-            System.err.println("Usage: ArchiveHousekeeping <clusterDir> <aeronDir> [--watermark=N]"
-                    + " [--offbox-engine=core|match --offbox-cluster-id=N --offbox-genesis-id=G] [ignored]");
-            System.exit(2);
-        }
-        final File clusterDir = new File(args[0]);
-        final String aeronDir = args[1];
-
-        final long watermark;
-        try {
-            watermark = watermarkFrom(args);
-        } catch (final IllegalArgumentException refused) {
-            System.err.println("[HOUSEKEEPING] FAILED: " + refused.getMessage());
-            System.exit(2);
-            return;
-        }
-        final OffBoxWatermark offBox;
-        try {
-            // off with a file present refuses, as it refuses a member's start
-            OffBoxWatermark.checkBoot(clusterDir);
-            offBox = offBoxFrom(clusterDir, args);
-        } catch (final IllegalArgumentException refused) {
-            System.err.println("[HOUSEKEEPING] FAILED: " + refused.getMessage());
-            System.exit(1);
-            return;
-        }
-
-        try (AeronArchive archive = AeronArchive.connect(
-                new AeronArchive.Context()
-                        .controlRequestChannel("aeron:ipc?term-length=16m")
-                        .controlResponseChannel("aeron:ipc?term-length=16m")
-                        .aeronDirectoryName(aeronDir))) {
-
-            final int clusterId = (int) flagValue(args, OFFBOX_CLUSTER_ID_FLAG, 0);
-            final org.agrona.concurrent.status.CountersReader counters = archive.context().aeron().countersReader();
-            final int counterId = io.aeron.cluster.service.ClusterCounters.find(
-                    counters, io.aeron.AeronCounters.CLUSTER_COMMIT_POSITION_TYPE_ID, clusterId);
-            final long commitPosition = counterId == org.agrona.concurrent.status.CountersReader.NULL_COUNTER_ID
-                    ? -1 : counters.getCounterValue(counterId);
-
-            final Result result = purgeBelow(clusterDir, archive, watermark, offBox, commitPosition);
-            System.out.println("[HOUSEKEEPING] Done: " + result);
-            if (result.errors > 0) {
-                System.exit(1);
-            }
-        } catch (final Exception e) {
-            System.err.println("[HOUSEKEEPING] FAILED: " + e.getMessage());
-            e.printStackTrace();
-            System.exit(1);
-        }
-    }
-
-    private static final String OFFBOX_ENGINE_FLAG = "--offbox-engine=";
-    private static final String OFFBOX_CLUSTER_ID_FLAG = "--offbox-cluster-id=";
-    private static final String OFFBOX_GENESIS_ID_FLAG = "--offbox-genesis-id=";
-
-    /** Test seam (the negative control of the off-box bound on this path): the file is not evaluated. */
-    static volatile boolean offBoxOffForTest;
-
-    /**
-     * The purge of the command line: {@link #purgeBelow(File, AeronArchive, long)} bounded by the member's off-box
-     * watermark as well, evaluated from its file now.
-     *
-     * @param offBox         the member's watermark with its mode
-     * @param commitPosition the member's commit position, below 0 when it could not be read
-     */
-    static Result purgeBelow(final File clusterDir, final AeronArchive archive, final long watermark,
-                             final OffBoxWatermark offBox, final long commitPosition) {
-        if (offBoxOffForTest) {
-            return purgeBelow(clusterDir, archive, watermark);
-        }
-        final long nowMs = System.currentTimeMillis();
-        final OffBoxWatermark.Evaluation evaluation = offBox.evaluate(commitPosition, nowMs);
-        final Result result = purgeBelow(clusterDir, archive, Math.min(watermark, evaluation.appliedFloor()));
-        offBox.reportPass(evaluation, watermark, nowMs, System.out::println, System.err::println);
-        return result;
-    }
-
-    /**
-     * The member's off-box watermark as this tool can know it. Without the three identity arguments the genesis id
-     * is 0, which evaluates as "no recorded genesis": under {@code required} that holds the whole log.
-     *
-     * @throws IllegalArgumentException for a malformed identity argument or setting
-     */
-    static OffBoxWatermark offBoxFrom(final File clusterDir, final String[] args) {
-        String engine = null;
-        for (int i = 2; i < args.length; i++) {
-            if (args[i].startsWith(OFFBOX_ENGINE_FLAG)) {
-                engine = args[i].substring(OFFBOX_ENGINE_FLAG.length());
-            }
-        }
-        final long clusterId = flagValue(args, OFFBOX_CLUSTER_ID_FLAG, 0);
-        if (clusterId < 0 || clusterId > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException(OFFBOX_CLUSTER_ID_FLAG + clusterId + " is not a cluster id");
-        }
-        final long genesisId = engine == null ? 0 : flagValue(args, OFFBOX_GENESIS_ID_FLAG, 0);
-        if (engine == null && OffBoxWatermark.modeSetting() != OffBoxWatermark.Mode.OFF) {
-            System.err.println("[HOUSEKEEPING] " + OffBoxWatermark.MODE_ENV + "="
-                    + OffBoxWatermark.modeSetting().text() + " and no " + OFFBOX_ENGINE_FLAG + ", "
-                    + OFFBOX_CLUSTER_ID_FLAG + ", " + OFFBOX_GENESIS_ID_FLAG + ": the watermark cannot be matched"
-                    + " to this member");
-        }
-        return new OffBoxWatermark(clusterDir, engine == null ? OffBoxWatermark.ENGINE_CORE : engine,
-                (int) clusterId, () -> genesisId);
-    }
-
-    private static long flagValue(final String[] args, final String flag, final long absent) {
-        for (int i = 2; i < args.length; i++) {
-            if (args[i].startsWith(flag)) {
-                final String value = args[i].substring(flag.length());
-                try {
-                    return Long.parseLong(value);
-                } catch (final NumberFormatException e) {
-                    throw new IllegalArgumentException("unparseable " + flag + "value: " + value);
-                }
-            }
-        }
-        return absent;
     }
 }

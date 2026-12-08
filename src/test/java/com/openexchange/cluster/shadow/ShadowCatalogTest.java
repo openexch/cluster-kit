@@ -67,7 +67,8 @@ public class ShadowCatalogTest {
 
         Staging() throws java.io.IOException {
             dir = Files.createTempDirectory("kit-shadow-staging-").toFile();
-            archive = StagingArchive.launch(dir, new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30));
+            archive = StagingArchive.launch(dir, new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30),
+                    com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier());
         }
 
         Aeron aeron() {

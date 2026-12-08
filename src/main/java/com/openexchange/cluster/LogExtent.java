@@ -4,6 +4,7 @@ package com.openexchange.cluster;
 import io.aeron.Aeron;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.cluster.RecordingLog;
+import io.aeron.security.CredentialsSupplier;
 import org.agrona.ErrorHandler;
 
 import java.io.File;
@@ -150,21 +151,29 @@ public final class LogExtent {
 
     /**
      * A client context for a peer's archive: requests to {@code archiveEndpoint}, responses to a free port on
-     * {@code responseHost} (this member's own address as the peers know it).
+     * {@code responseHost} (this member's own address as the peers know it), presenting {@code credentials} on
+     * connect. A member archive admits a remote session only with a credential its authenticator accepts, so there
+     * is no uncredentialed form of this context.
      *
      * @param aeron        the client to run on, or null to let the archive client open (and own) one on
      *                     {@code aeronDirectoryName}; both work with an embedded driver and an external one
+     * @param credentials  what this member presents to the peer's archive (the host's peer credential, for example
+     *                     {@code ClusterCredentials.supplier()} of the member's {@code REPLICA} key); required
      * @param errorHandler for a client this context opens; never Aeron's default, which exits the JVM on a driver
      *                     timeout
+     * @throws NullPointerException when {@code credentials} is null
      */
     public static AeronArchive.Context remoteContext(final Aeron aeron, final String aeronDirectoryName,
                                                      final String archiveEndpoint, final String responseHost,
-                                                     final long timeoutMs, final ErrorHandler errorHandler) {
+                                                     final long timeoutMs, final CredentialsSupplier credentials,
+                                                     final ErrorHandler errorHandler) {
         final AeronArchive.Context context = new AeronArchive.Context()
                 .controlRequestChannel("aeron:udp?endpoint=" + archiveEndpoint)
                 .controlRequestStreamId(REMOTE_CONTROL_STREAM_ID)
                 .controlResponseChannel("aeron:udp?endpoint=" + responseHost + ":0")
                 .messageTimeoutNs(TimeUnit.MILLISECONDS.toNanos(timeoutMs))
+                .credentialsSupplier(java.util.Objects.requireNonNull(credentials,
+                        "credentials: a peer's archive admits no session without one"))
                 .errorHandler(errorHandler);
         if (aeron != null) {
             context.aeron(aeron).ownsAeronClient(false);

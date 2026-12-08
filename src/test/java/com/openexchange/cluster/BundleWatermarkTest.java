@@ -8,17 +8,11 @@ import java.lang.reflect.Method;
 import static org.junit.Assert.assertEquals;
 
 /**
- * The staging watermark, whose safe default runs the OTHER way to housekeeping's.
+ * The staging watermark: absent or unusable means "reclaim nothing".
  *
- * <p>{@link ArchiveHousekeeping} defaults an absent watermark to {@link
- * Long#MAX_VALUE} because it has a floor underneath it: it will never purge above
- * the latest valid snapshot, so the worst an absent flag can do is reclaim more
- * than some remote consumer wanted. The staged log has no such floor. It is a
- * private copy of the chain whose only protection is this number, so the same
- * default there would truncate the anchor the next bundle extends from.
- *
- * <p>Two defaults that look inconsistent side by side, both safe in their own
- * place. These tests exist so a later tidy-up does not "fix" the inconsistency.
+ * <p>The member's own purge has a floor underneath it (it never purges above the latest valid snapshot). The staged
+ * log has none: it is a private copy of the chain whose only protection is this number, so an absent watermark that
+ * meant "no constraint" would truncate the anchor the next bundle extends from.
  */
 public class BundleWatermarkTest {
 

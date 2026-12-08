@@ -431,21 +431,29 @@ public final class EngineLifecycle {
      * {@link PeerReachability} probe) and the {@link CatchupWatchdog} on the same counters. Both driver modes: the
      * watchdogs read counters, and their probes open clients of their own on the context's driver directory.
      *
+     * @param peerArchiveCredentials what the catch-up watchdog presents to the leader's archive when it reads the
+     *                               leader's log start (the member's peer credential, the one its archive presents
+     *                               for replication); required: a member archive admits no remote session without one
      * @throws IllegalArgumentException before anything is armed, when the probe's participation stream
      *                                  ({@code ENGINE_REJOIN_PROBE_STREAM_ID}) equals the context's consensus stream
+     * @throws NullPointerException     before anything is armed, when {@code peerArchiveCredentials} is null
      */
-    public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context) {
-        return watchQuorum(context, null);
+    public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
+                                      final io.aeron.security.CredentialsSupplier peerArchiveCredentials) {
+        return watchQuorum(context, null, peerArchiveCredentials);
     }
 
     /**
-     * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context)}, with the member's archive directory: when its
-     * host-restart loss flag is pending, the catch-up watchdog exits {@link #EXIT_CONFIG} naming the cut instead of
-     * {@link #EXIT_FATAL}.
+     * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context, io.aeron.security.CredentialsSupplier)}, with
+     * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog exits
+     * {@link #EXIT_CONFIG} naming the cut instead of {@link #EXIT_FATAL}.
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
-                                      final java.io.File archiveDir) {
+                                      final java.io.File archiveDir,
+                                      final io.aeron.security.CredentialsSupplier peerArchiveCredentials) {
         requireMember();
+        java.util.Objects.requireNonNull(peerArchiveCredentials,
+                "peerArchiveCredentials: the leader's archive admits no session without one");
         // before anything is armed: on the consensus stream the probe would count a restoring peer as reachable
         final int probeStreamId = PeerReachability.probeStreamId();
         final String probeRefusal = PeerReachability.probeStreamRefusal(probeStreamId, context.consensusStreamId());
@@ -460,7 +468,8 @@ public final class EngineLifecycle {
         watchRejoin(RejoinWatchdog.of(this, context, rejoinWaitMs, leaderElectWaitMs, rejoinPeerWindowMs,
                 probeStreamId), "peer probe on participation stream " + probeStreamId + " ("
                 + PeerReachability.PROBE_STREAM_ID_ENV + ")");
-        watchCatchup(CatchupWatchdog.of(this, context, catchupRefusals, catchupRefusalWaitMs, archiveDir));
+        watchCatchup(CatchupWatchdog.of(this, context, catchupRefusals, catchupRefusalWaitMs, archiveDir,
+                peerArchiveCredentials));
         return quorum;
     }
 
@@ -513,7 +522,7 @@ public final class EngineLifecycle {
         w.startDaemon(name);
     }
 
-    /** The catch-up watchdog armed by the last {@code watchQuorum(context)} call, or null. */
+    /** The catch-up watchdog armed by the last {@code watchQuorum(context, ...)} call, or null. */
     private volatile CatchupWatchdog catchup;
 
     CatchupWatchdog catchupWatchdog() {

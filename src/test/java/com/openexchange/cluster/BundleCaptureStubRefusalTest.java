@@ -132,7 +132,7 @@ public class BundleCaptureStubRefusalTest {
     static BundleCapture.Result capture(final Source src, final File clusterDir, final File work,
                                         final boolean peek) throws IOException {
         return BundleCapture.capture(clusterDir, src.fixture.controlChannel(), new File(work, "staging"),
-                new File(work, "bundles"), "test", 0, SCHEMA, -1, peek);
+                new File(work, "bundles"), "test", 0, SCHEMA, -1, ArchiveCredentialsRig.PEER.supplier(), peek);
     }
 
     static void assertNoStubBundle(final BundleCapture.Result r, final long p) {

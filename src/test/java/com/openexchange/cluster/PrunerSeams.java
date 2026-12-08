@@ -13,16 +13,20 @@ public final class PrunerSeams {
      * Makes {@code pruner} a FOLLOWER (member {@code selfId}) of a leader whose archive answers on
      * {@code leaderArchiveEndpoint}: the members query answers from memory, the retention floor is applied.
      *
-     * @param recheckOff the negative control: a pass the retention floor limited leaves no re-check pending
+     * @param leaderArchiveCredentials what the follower presents to the leader's archive
+     * @param recheckOff               the negative control: a pass the retention floor limited leaves no re-check
+     *                                 pending
      */
     public static SnapshotLogPruner follower(final SnapshotLogPruner pruner, final int selfId,
                                              final String selfArchiveEndpoint, final int leaderId,
-                                             final String leaderArchiveEndpoint, final long pollIntervalMs,
-                                             final long recheckMaxMs, final boolean recheckOff) {
+                                             final String leaderArchiveEndpoint,
+                                             final io.aeron.security.CredentialsSupplier leaderArchiveCredentials,
+                                             final long pollIntervalMs, final long recheckMaxMs,
+                                             final boolean recheckOff) {
         final ClusterMemberPositions.Snapshot answer = new ClusterMemberPositions.Snapshot(0, leaderId, selfId,
             List.of(new ClusterMemberPositions.Member(selfId, 0, 0, selfArchiveEndpoint),
                 new ClusterMemberPositions.Member(leaderId, 0, 0, leaderArchiveEndpoint)));
-        pruner.membersQuery(timeoutMs -> answer, () -> false)
+        pruner.membersQuery(timeoutMs -> answer, () -> false, leaderArchiveCredentials)
             .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, TestSettings.RETENTION_MEMBER_WAIT_MS,
                 TestSettings.RETENTION_MEMBER_WAIT_BYTES)
             .probeTimeoutMs(TestSettings.RETENTION_PROBE_TIMEOUT_MS)
@@ -52,26 +56,8 @@ public final class PrunerSeams {
      * the retention floor answers "no constraint" from the first pass on.
      */
     public static SnapshotLogPruner retentionFloorGivenUp(final SnapshotLogPruner pruner) {
-        return pruner.membersQuery(timeoutMs -> null, () -> true)
+        return pruner.membersQuery(timeoutMs -> null, () -> true, ArchiveCredentialsRig.PEER.supplier())
             .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, 1);
-    }
-
-    /** The command line's purge. {@code offBoxOff} is its negative control: the file is not evaluated. */
-    public static ArchiveHousekeeping.Result housekeep(final java.io.File clusterDir,
-                                                       final io.aeron.archive.client.AeronArchive archive,
-                                                       final long watermark, final OffBoxWatermark offBox,
-                                                       final long commitPosition, final boolean offBoxOff) {
-        ArchiveHousekeeping.offBoxOffForTest = offBoxOff;
-        try {
-            return ArchiveHousekeeping.purgeBelow(clusterDir, archive, watermark, offBox, commitPosition);
-        } finally {
-            ArchiveHousekeeping.offBoxOffForTest = false;
-        }
-    }
-
-    /** The command line's reading of the member's identity arguments. */
-    public static OffBoxWatermark housekeepingOffBox(final java.io.File clusterDir, final String... args) {
-        return ArchiveHousekeeping.offBoxFrom(clusterDir, args);
     }
 
     /** Runs the watermark tool; fails the test on any exit but 0. */

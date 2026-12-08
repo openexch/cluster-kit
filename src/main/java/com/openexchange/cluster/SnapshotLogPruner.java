@@ -157,6 +157,8 @@ public final class SnapshotLogPruner {
     /** Test seam (the re-check's negative control): a limited pass leaves nothing pending. */
     boolean recheckOff;
     private java.util.function.BooleanSupplier isLeader;
+    /** What a follower presents to the leader's archive when it reads the leader's log start; set with the query. */
+    private io.aeron.security.CredentialsSupplier peerArchiveCredentials;
     private RetentionWatermark retention;
     private volatile String lastWatermarkReport;
     private FloorMode floorMode = FloorMode.APPLY;
@@ -295,12 +297,19 @@ public final class SnapshotLogPruner {
      *
      * <p>The name is historic: the floor used to be reported only. {@code RETENTION_FLOOR=report} keeps that.</p>
      *
-     * @param positions how to ask this node's consensus module for the members (who leads, each member's position
-     *                  and archive endpoint)
-     * @param isLeader  whether this node is the leader right now
+     * @param positions              how to ask this node's consensus module for the members (who leads, each
+     *                               member's position and archive endpoint)
+     * @param isLeader               whether this node is the leader right now
+     * @param peerArchiveCredentials what a follower presents to the leader's archive when it reads the leader's log
+     *                               start (the member's peer credential); required: a member archive admits no
+     *                               remote session without one
+     * @throws NullPointerException when {@code peerArchiveCredentials} is null, before any setting is read
      */
     public SnapshotLogPruner reportWatermark(final ClusterMemberPositions positions,
-                                             final java.util.function.BooleanSupplier isLeader) {
+                                             final java.util.function.BooleanSupplier isLeader,
+                                             final io.aeron.security.CredentialsSupplier peerArchiveCredentials) {
+        java.util.Objects.requireNonNull(peerArchiveCredentials,
+            "peerArchiveCredentials: the leader's archive admits no session without one");
         final FloorMode mode = floorModeSetting();
         final long waitMs = EngineLifecycle.rangedSetting(MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
                 MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
@@ -311,6 +320,7 @@ public final class SnapshotLogPruner {
                 MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         this.positions = positions::query;
         this.isLeader = isLeader;
+        this.peerArchiveCredentials = peerArchiveCredentials;
         return retentionFloor(mode, waitMs, waitBytes);
     }
 
@@ -346,11 +356,14 @@ public final class SnapshotLogPruner {
         return this;
     }
 
-    /** The members query and the role, set directly (tests: no consensus module behind the pruner). */
+    /** The members query, the role and the peer credential, set directly (tests: no consensus module behind it). */
     SnapshotLogPruner membersQuery(final java.util.function.LongFunction<ClusterMemberPositions.Snapshot> query,
-                                   final java.util.function.BooleanSupplier isLeader) {
+                                   final java.util.function.BooleanSupplier isLeader,
+                                   final io.aeron.security.CredentialsSupplier peerArchiveCredentials) {
         this.positions = java.util.Objects.requireNonNull(query, "query");
         this.isLeader = java.util.Objects.requireNonNull(isLeader, "isLeader");
+        this.peerArchiveCredentials = java.util.Objects.requireNonNull(peerArchiveCredentials,
+            "peerArchiveCredentials");
         return this;
     }
 
@@ -751,7 +764,7 @@ public final class SnapshotLogPruner {
             final int logStreamId = LogExtent.local(archive, clusterDir).streamId;
             try (AeronArchive remote = AeronArchive.connect(LogExtent.remoteContext(null,
                 driverDirectoryName(), leader.archiveEndpoint,
-                LogExtent.hostOf(self.archiveEndpoint), probeTimeoutMs,
+                LogExtent.hostOf(self.archiveEndpoint), probeTimeoutMs, peerArchiveCredentials,
                 t -> System.err.println("[RETENTION] reading the leader's archive: " + t)))) {
                 extent = LogExtent.byStream(remote, logStreamId);
             }

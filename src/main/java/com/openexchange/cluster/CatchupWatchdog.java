@@ -14,6 +14,7 @@ import io.aeron.cluster.codecs.MessageHeaderDecoder;
 import io.aeron.cluster.codecs.NewLeadershipTermDecoder;
 import io.aeron.logbuffer.FragmentHandler;
 import io.aeron.logbuffer.Header;
+import io.aeron.security.CredentialsSupplier;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
 
@@ -38,7 +39,8 @@ import java.util.function.Supplier;
  * {@link EngineLifecycle#CATCHUP_REFUSALS_ENV} failed attempts in a row, or once attempts have been failing for
  * {@link EngineLifecycle#CATCHUP_REFUSAL_WAIT_ENV}, the watchdog reads both positions: this member's log position
  * from its own archive (a member with no log recording, such as one whose directories were wiped, counts at its
- * newest snapshot's position, or 0), and the leader's log start position from the leader's archive (the leader and its log
+ * newest snapshot's position, or 0), and the leader's log start position from the leader's archive, presenting the
+ * member's peer credential the host passed to {@link EngineLifecycle#watchQuorum} (the leader and its log
  * recording are named by the leader's own NewLeadershipTerm message on the consensus stream). When the member's
  * position is below the leader's log start it logs one {@code CRITICAL} line naming both positions and records
  * {@link EngineLifecycle#fatal} with exit 1. A supervisor that restarts the member gets the same exit again after
@@ -127,11 +129,13 @@ public final class CatchupWatchdog {
     }
 
     static CatchupWatchdog of(final EngineLifecycle lifecycle, final ConsensusModule.Context context,
-                              final long refusalLimit, final long waitMs, final File archiveDir) {
+                              final long refusalLimit, final long waitMs, final File archiveDir,
+                              final CredentialsSupplier peerArchiveCredentials) {
         return new CatchupWatchdog(lifecycle,
                 QuorumWatchdog.counterValue(context.electionStateCounter(), ElectionState.CLOSED.code()),
                 QuorumWatchdog.counterValue(context.electionCounter(), QuorumWatchdog.STATE_UNAVAILABLE),
-                refusalLimit, waitMs, new ArchiveProbe(context, lifecycle::log, LogExtent.probeTimeoutMs()),
+                refusalLimit, waitMs,
+                new ArchiveProbe(context, lifecycle::log, LogExtent.probeTimeoutMs(), peerArchiveCredentials),
                 archiveDir == null ? null : () -> ArchiveLossAck.status(archiveDir));
     }
 
@@ -306,6 +310,8 @@ public final class CatchupWatchdog {
         private final ConsensusModule.Context context;
         private final Consumer<String> log;
         private final long timeoutMs;
+        /** What this member presents to the leader's archive (the host's peer credential). */
+        private final CredentialsSupplier peerArchiveCredentials;
         private final ClusterMember[] members;
         private final MessageHeaderDecoder headerDecoder = new MessageHeaderDecoder();
         private final NewLeadershipTermDecoder termDecoder = new NewLeadershipTermDecoder();
@@ -318,10 +324,13 @@ public final class CatchupWatchdog {
         private int leaderMemberId = -1;
         private long leaderRecordingId = -1;
 
-        ArchiveProbe(final ConsensusModule.Context context, final Consumer<String> log, final long timeoutMs) {
+        ArchiveProbe(final ConsensusModule.Context context, final Consumer<String> log, final long timeoutMs,
+                     final CredentialsSupplier peerArchiveCredentials) {
             this.context = context;
             this.log = log;
             this.timeoutMs = timeoutMs;
+            this.peerArchiveCredentials = java.util.Objects.requireNonNull(peerArchiveCredentials,
+                    "peerArchiveCredentials");
             this.members = ClusterMember.parse(context.clusterMembers());
         }
 
@@ -448,6 +457,7 @@ public final class CatchupWatchdog {
             }
             try (AeronArchive archive = AeronArchive.connect(LogExtent.remoteContext(client, null,
                     leader.archiveEndpoint(), LogExtent.hostOf(local.archiveEndpoint()), timeoutMs,
+                    peerArchiveCredentials,
                     t -> log.accept("catch-up watchdog: reading the leader's archive: " + t)))) {
                 LogExtent extent = recordingId >= 0 ? LogExtent.byId(archive, recordingId) : null;
                 if (extent == null) {

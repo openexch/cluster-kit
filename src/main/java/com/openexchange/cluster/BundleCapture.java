@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import com.openexchange.cluster.auth.AuthPolicy;
+import com.openexchange.cluster.auth.ClusterCredentials;
+import com.openexchange.cluster.auth.ClusterSessionClass;
 import com.openexchange.cluster.shadow.StubPeek;
 import com.openexchange.cluster.shadow.ShadowStub;
 import io.aeron.Aeron;
@@ -8,6 +11,7 @@ import io.aeron.archive.client.AeronArchive;
 import io.aeron.cluster.ConsensusModule;
 import io.aeron.cluster.RecordingLog;
 import io.aeron.AeronVersion;
+import io.aeron.security.CredentialsSupplier;
 import io.aeron.version.Version;
 import org.agrona.concurrent.SystemNanoClock;
 
@@ -241,14 +245,20 @@ public final class BundleCapture {
      *                          durable in S3, below which staged log segments are
      *                          reclaimable. -1 means "no external constraint known",
      *                          which reclaims nothing rather than everything.
+     * @param sourceCredentials what the staging archive presents to the node's archive
+     *                          when it replicates from it; required (a member archive
+     *                          admits no replication session without one)
+     * @throws NullPointerException when {@code sourceCredentials} is null, before
+     *                              anything is read or launched
      */
     public static Result capture(final File clusterDir, final String srcControlChannel,
                                  final File stagingRoot, final File bundleRoot,
                                  final String cluster, final int nodeId,
                                  final EngineSchema schema,
-                                 final long durablePosition) throws IOException {
+                                 final long durablePosition,
+                                 final CredentialsSupplier sourceCredentials) throws IOException {
         return capture(clusterDir, srcControlChannel, stagingRoot, bundleRoot, cluster, nodeId, schema,
-                durablePosition, true);
+                durablePosition, sourceCredentials, true);
     }
 
     /** {@code stubPeek=false} only for the stub-peek negative control (the capture before the stub refusal). */
@@ -256,7 +266,10 @@ public final class BundleCapture {
                           final File stagingRoot, final File bundleRoot,
                           final String cluster, final int nodeId,
                           final EngineSchema schema,
-                          final long durablePosition, final boolean stubPeek) throws IOException {
+                          final long durablePosition, final CredentialsSupplier sourceCredentials,
+                          final boolean stubPeek) throws IOException {
+        java.util.Objects.requireNonNull(sourceCredentials,
+                "sourceCredentials: a member archive admits no replication session without one");
 
         final SnapshotSelection selection = readLatestSnapshot(clusterDir);
         if (selection == null) {
@@ -296,7 +309,7 @@ public final class BundleCapture {
         final List<Long> stagedSnapshotRecordings = new ArrayList<>();
         final List<BundledRecording> recordings = new ArrayList<>();
 
-        try (StagingArchive staging = StagingArchive.launch(stagingRoot)) {
+        try (StagingArchive staging = StagingArchive.launch(stagingRoot, sourceCredentials)) {
             // Snapshot recordings are COMPLETE, so they replicate whole. There is one
             // per service plus one for the consensus module; a restore needs all of them.
             for (final RecordingLog.Entry entry : selection.snapshotEntries) {
@@ -818,13 +831,10 @@ public final class BundleCapture {
     /**
      * Extract {@code --watermark=N}, or -1 when absent or unusable.
      *
-     * <p>The default is the OPPOSITE of {@link ArchiveHousekeeping#watermarkFrom},
-     * deliberately. Housekeeping defaults to {@link Long#MAX_VALUE} because it has
-     * a second bound underneath it, the latest valid snapshot, so an absent
-     * watermark still cannot delete anything recovery needs. The staged log has no
-     * such floor: it is a private copy whose only protection is this number. An
-     * absent watermark there has to mean "reclaim nothing" or the first caller that
-     * forgets the flag truncates the chain anchor.
+     * <p>The staged log has no floor underneath it (the member's own purge has the
+     * latest valid snapshot): it is a private copy whose only protection is this
+     * number. An absent watermark has to mean "reclaim nothing" or the first caller
+     * that forgets the flag truncates the chain anchor.
      *
      * <p>Scans past the six positional arguments only, so a future positional can
      * never be read as a watermark.
@@ -858,21 +868,39 @@ public final class BundleCapture {
      * constants and calls this. That is the whole seam between shared machinery
      * and engine identity.
      *
-     * <p>Usage from that entry point: {@code run(args, schema)} with argv
+     * <p>Usage from that entry point: {@code run(args, schema, policy)} with argv
      * {@code <clusterDir> <srcControlChannel> <stagingRoot> <bundleRoot>
      * <cluster> <nodeId> [--watermark=N]}
+     *
+     * <p>The credential the staging archive presents to the node's archive is the
+     * engine's credential setting ({@code policy}: its env variable, else its
+     * property, for example {@code ME_AUTH_CREDENTIAL}), and it must claim class
+     * {@code REPLICA}, the reader class a member archive admits. It is required:
+     * unset, malformed or of another class, the run is refused with exit 78
+     * ({@link EngineLifecycle#EXIT_CONFIG}) before anything is opened, and the
+     * message never carries the secret.
+     *
+     * @param policy the engine's auth policy, naming its credential setting
      */
-    public static void run(final String[] args, final EngineSchema schema) {
+    public static void run(final String[] args, final EngineSchema schema, final AuthPolicy policy) {
         if (args.length < 6) {
             System.err.println("Usage: <clusterDir> <srcControlChannel> "
                     + "<stagingRoot> <bundleRoot> <cluster> <nodeId> [--watermark=N]");
             System.exit(2);
         }
+        final CredentialsSupplier sourceCredentials;
+        try {
+            sourceCredentials = sourceCredentials(policy).supplier();
+        } catch (final IllegalStateException refused) {
+            System.err.println("[BUNDLE] REFUSED " + refused.getMessage());
+            System.exit(EngineLifecycle.EXIT_CONFIG);
+            return;
+        }
 
         try {
             final Result result = capture(new File(args[0]), args[1], new File(args[2]),
                     new File(args[3]), args[4], Integer.parseInt(args[5]), schema,
-                    watermarkFrom(args));
+                    watermarkFrom(args), sourceCredentials);
             System.out.println("[BUNDLE] " + result);
             if (!result.captured) {
                 System.exit(0);
@@ -886,5 +914,17 @@ public final class BundleCapture {
             e.printStackTrace();
             System.exit(1);
         }
+    }
+
+    /**
+     * The capture's credential for the node's archive: {@code policy}'s credential setting, required, class
+     * {@code REPLICA}.
+     *
+     * @throws IllegalStateException naming the setting (never its value) when it is unset, malformed or claims
+     *                               another class
+     */
+    static ClusterCredentials sourceCredentials(final AuthPolicy policy) {
+        return ClusterCredentials.requireFromEnvironment(
+                java.util.Objects.requireNonNull(policy, "policy"), ClusterSessionClass.REPLICA);
     }
 }

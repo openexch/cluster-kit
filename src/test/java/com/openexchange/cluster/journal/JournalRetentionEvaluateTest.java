@@ -324,7 +324,7 @@ public class JournalRetentionEvaluateTest {
                     assertTrue(r.problem, r.problem.contains("RELEASE_FORBIDDEN"));
                 }
                 // the pass declared the reader: the tool now refuses, and the file keeps its release
-                assertEquals(new JournalReaders.Declaration(Set.of("bridge"), null),
+                assertEquals(new JournalReaders.Declaration(GENESIS, Set.of("bridge"), null),
                     JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
                 assertEquals(what, JournalReaderTool.EXIT_REFUSED, release(p, "bridge", 130));
                 assertEquals(120, JournalReaders.read(clusterDir, p.journal(), "bridge").record.releasedUpToJournalSeq);
@@ -373,6 +373,38 @@ public class JournalRetentionEvaluateTest {
             r = pass(p, Mode.READERS, GENESIS);
             assertHolds(p.journal() + " deleted by hand", r, State.MISSING);
             assertEquals("bridge", r.evaluation.subject);
+        }
+    }
+
+    /**
+     * A release-forbidden reader's file left from another genesis holds the journal (FOREIGN); once the member's pass
+     * declared its genesis, the tool removes that file, the reader is set for this genesis and the pass is VALID.
+     */
+    @Test
+    public void aForbiddenReaderFileOfAnotherGenesisIsRemovedThenSet() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final JournalProfile p : PROFILES) {
+            final String what = p.journal();
+            fresh();
+            write(p, "bridge", new JournalReaders.Record("core", 0, GENESIS + 1, p.journal(), "bridge", 900, -1, "", 4,
+                now, "t"));
+            set(p, "other", 150);
+            assertHolds(what + " foreign", pass(p, Mode.READERS, GENESIS), State.FOREIGN);
+            assertEquals(new JournalReaders.Declaration(GENESIS, Set.of("bridge"), null),
+                JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
+            assertEquals(what, 0, toolExit("remove", "--cluster-dir", clusterDir.getAbsolutePath(), "--genesis-id",
+                String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason", "new genesis"));
+            assertTrue(what, JournalReaders.read(clusterDir, p.journal(), "bridge").absent());
+            assertHolds(what + " removed", pass(p, Mode.READERS, GENESIS), State.MISSING);
+            set(p, "bridge", 10);
+            final Report r = pass(p, Mode.READERS, GENESIS);
+            assertEquals(what, State.VALID, r.evaluation.state);
+            assertEquals(what, 10, r.evaluation.safeSeq);
+            // the file is of this genesis now: its removal is refused again
+            assertEquals(what, JournalReaderTool.EXIT_REFUSED, toolExit("remove", "--cluster-dir",
+                clusterDir.getAbsolutePath(), "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(),
+                "--reader", "bridge", "--reason", "gone"));
+            assertTrue(what, JournalReaders.read(clusterDir, p.journal(), "bridge").valid());
         }
     }
 

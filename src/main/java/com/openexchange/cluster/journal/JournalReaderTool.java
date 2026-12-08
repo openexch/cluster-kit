@@ -37,6 +37,12 @@ import java.util.function.LongSupplier;
  * of a release-forbidden reader that carries any release holds the journal
  * ({@link JournalRetention.State#RELEASE_FORBIDDEN}), and so does a missing one (MISSING).</p>
  *
+ * <p>The one {@code remove} of a release-forbidden reader that is done: its file is left from another genesis. The
+ * file must be valid and carry a genesis id other than {@code --genesis-id}, and {@code --genesis-id} must be the
+ * genesis the member recorded in its declaration (written by its last retention pass, 0 while it had none). Such a
+ * file names none of this genesis' records; the member holds the journal on it (FOREIGN) until it is gone. A file of
+ * this genesis, an invalid file and a missing file are still refused (65); an invalid one is deleted by hand.</p>
+ *
  * <p>Every value is a named flag with its unit in the name. A positional
  * argument, an unknown flag, a missing flag or a repeated flag is a usage error. Exit codes: 0 done, 64 usage,
  * 65 refused input, 1 I/O failure.</p>
@@ -267,7 +273,7 @@ public final class JournalReaderTool {
         final String journal = name(flags, JOURNAL);
         final String reader = name(flags, READER);
         final File dir = clusterDir(flags);
-        notForbidden(dir, journal, reader, "release", err);
+        notForbidden(JournalReaders.readReleaseForbidden(dir, journal), dir, journal, reader, "release", err);
         final JournalReaders.Record old = existingFor(dir, journal, reader, genesisId, "release");
         if (upTo <= old.appliedJournalSeq) {
             throw new Stop(EXIT_REFUSED, UP_TO + " " + upTo + " is not above the reader's applied journalSeq "
@@ -296,18 +302,15 @@ public final class JournalReaderTool {
      * whose declaration is invalid. Without a declaration the tool cannot know: it says so and goes on; the member's
      * pass holds the journal (RELEASE_FORBIDDEN on a release, MISSING on a removal).
      */
-    private static void notForbidden(final File dir, final String journal, final String reader, final String command,
-                                     final PrintStream err) {
-        final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
+    private static void notForbidden(final JournalReaders.Declaration declared, final File dir, final String journal,
+                                     final String reader, final String command, final PrintStream err) {
         if (!declared.absent() && !declared.valid()) {
             throw new Stop(EXIT_REFUSED, "the release-forbidden declaration at "
                 + JournalReaders.releaseForbiddenFile(dir, journal) + " is invalid (" + declared.invalid() + "): no "
                 + command + " in the " + journal + " journal until the member's next retention pass rewrites it");
         }
         if (declared.valid() && declared.readers().contains(reader)) {
-            throw new Stop(EXIT_REFUSED, "reader " + reader + " of the " + journal + " journal is release-forbidden"
-                + " on this member (declared by its engine): its records are purged only once it applied them; "
-                + command + " is refused");
+            throw new Stop(EXIT_REFUSED, forbidden(journal, reader, command));
         }
         if (declared.absent()) {
             err.println(LOG + "no release-forbidden declaration at " + JournalReaders.releaseForbiddenFile(dir, journal)
@@ -315,6 +318,11 @@ public final class JournalReaderTool {
                 + " is release-forbidden; if it is, the member holds the " + journal + " journal after this "
                 + command);
         }
+    }
+
+    private static String forbidden(final String journal, final String reader, final String command) {
+        return "reader " + reader + " of the " + journal + " journal is release-forbidden on this member (declared by"
+            + " its engine): its records are purged only once it applied them; " + command + " is refused";
     }
 
     /** Drop a reader's release; its applied journalSeq is kept exactly (never raised). */
@@ -358,7 +366,11 @@ public final class JournalReaderTool {
         if (reason.isEmpty()) {
             throw new Stop(EXIT_REFUSED, REASON + " must not be empty");
         }
-        notForbidden(dir, journal, reader, "remove", err);
+        final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
+        if (declared.valid() && declared.readers().contains(reader)) {
+            return removeForeignForbidden(dir, journal, reader, genesisId, declared, reason, out, err);
+        }
+        notForbidden(declared, dir, journal, reader, "remove", err);
         final JournalReaders.Read read = JournalReaders.read(dir, journal, reader);
         if (read.absent()) {
             out.println(LOG + "remove: no reader file at " + JournalReaders.file(dir, journal, reader));
@@ -373,6 +385,47 @@ public final class JournalReaderTool {
             + " this member (" + (read.valid() ? "was " + read.record : "its file was invalid: " + read.invalid)
             + "): its records are no longer held for it; reason: " + reason);
         out.println(LOG + "removed: " + JournalReaders.file(dir, journal, reader));
+        return EXIT_OK;
+    }
+
+    /**
+     * Remove the file of a release-forbidden reader only when it is left from another genesis: valid, its genesis id
+     * other than {@code genesisId}, and {@code genesisId} the genesis the member declared. Anything else is refused.
+     */
+    private static int removeForeignForbidden(final File dir, final String journal, final String reader,
+                                              final long genesisId, final JournalReaders.Declaration declared,
+                                              final String reason, final PrintStream out, final PrintStream err)
+        throws IOException {
+        final Path file = JournalReaders.file(dir, journal, reader);
+        final JournalReaders.Read read = JournalReaders.read(dir, journal, reader);
+        final String refused = forbidden(journal, reader, "remove");
+        if (read.absent()) {
+            throw new Stop(EXIT_REFUSED, refused + " (there is no file at " + file + ")");
+        }
+        if (!read.valid()) {
+            throw new Stop(EXIT_REFUSED, refused + ": the file at " + file + " is invalid (" + read.invalid + "), so"
+                + " the tool cannot tell which genesis it is of; an operator who has checked it deletes it by hand");
+        }
+        final long fileGenesis = read.record.genesisId;
+        if (fileGenesis == genesisId) {
+            throw new Stop(EXIT_REFUSED, refused + ": its file is of genesis " + fileGenesis + ", the one asked;"
+                + " only a file left from another genesis is removed");
+        }
+        if (declared.genesisId() == 0) {
+            throw new Stop(EXIT_REFUSED, refused + ": the member declared no genesis yet at "
+                + JournalReaders.releaseForbiddenFile(dir, journal) + " (genesis_id=0), so --genesis-id " + genesisId
+                + " cannot be checked; retry after the member's next retention pass");
+        }
+        if (declared.genesisId() != genesisId) {
+            throw new Stop(EXIT_REFUSED, refused + ": " + GENESIS_ID + " " + genesisId + " is not this member's"
+                + " genesis " + declared.genesisId() + " (declared at "
+                + JournalReaders.releaseForbiddenFile(dir, journal) + ")");
+        }
+        JournalReaders.delete(dir, journal, reader);
+        err.println(LOG + "removed the file of release-forbidden reader " + reader + " of the " + journal + " journal"
+            + " left from genesis " + fileGenesis + "; this member's genesis is " + genesisId + " (was " + read.record
+            + "); reason: " + reason);
+        out.println(LOG + "removed: " + file);
         return EXIT_OK;
     }
 

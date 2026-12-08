@@ -917,16 +917,17 @@ public final class JournalRetention {
     }
 
     /**
-     * Write what the engine declared release-forbidden for this journal where {@link JournalReaderTool} reads it,
-     * when the file does not already say it. A failure is a CRITICAL line and nothing more: the tool then cannot
-     * refuse such a release, and the evaluation still holds the journal on one.
+     * Write what the engine declared release-forbidden for this journal, with the genesis id this member has
+     * recorded (0 while it has none), where {@link JournalReaderTool} reads it, when the file does not already say
+     * it. A failure is a CRITICAL line and nothing more: the tool then cannot refuse such a release, and the
+     * evaluation still holds the journal on one.
      */
-    private void declareReleaseForbidden() {
+    private void declareReleaseForbidden(final long genesisId) {
         final String journal = profile.journal();
         try {
             final JournalReaders.Declaration now = JournalReaders.readReleaseForbidden(clusterDir, journal);
-            if (!now.valid() || !now.readers().equals(releaseForbidden)) {
-                JournalReaders.writeReleaseForbidden(clusterDir, journal, releaseForbidden);
+            if (!now.valid() || now.genesisId() != genesisId || !now.readers().equals(releaseForbidden)) {
+                JournalReaders.writeReleaseForbidden(clusterDir, journal, genesisId, releaseForbidden);
             }
         } catch (final IOException | RuntimeException failed) {
             err.accept(LOG + "CRITICAL: the release-forbidden readers " + new TreeSet<>(releaseForbidden) + " of the "
@@ -991,7 +992,7 @@ public final class JournalRetention {
      */
     public Report pass(final Archive archive, final long genesisId, final OffBox offBox, final long nowMs,
                        final long deadlineNs) {
-        declareReleaseForbidden();
+        declareReleaseForbidden(genesisId);
         final List<Recording> listed = archive.list();
         final Set<Long> listedIds = new HashSet<>();
         long retained = 0;

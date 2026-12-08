@@ -513,12 +513,19 @@ public class ReplicaProcessSmokeTest {
         startMember();
         send(20);
         toggle(ClusterControl.ToggleState.SNAPSHOT);
-        replica = startReplica(new Binding());
-        await("the live log replayed and the member snapshot retrieved", () -> (replica.events().liveLogPosition() > 0
-                && replica.events().snapshotsRetrieved() >= 1) || !fatals.isEmpty(), 90_000);
+        final Binding binding = new Binding();
+        replica = startReplica(binding);
+        // The replayed live log is proven by what the follower applied from the backup's recording of it, not by
+        // BackupEvents.liveLogPosition(): ClusterBackupAgent seeds its live-log position counter with the recording
+        // position it finds at discovery and calls onLiveLogProgress only when that position rises later. On this
+        // idle member the replay can be fully recorded before discovery, and then no progress event ever arrives.
+        await("the live log replayed and applied, and the member snapshot retrieved", () ->
+                (replica.follower().appliedPosition() > 0 && binding.hash.count() >= 20
+                        && replica.events().snapshotsRetrieved() >= 1) || !fatals.isEmpty(), 90_000);
         assertTrue("fatal: " + fatals, fatals.isEmpty());
-        System.out.println("GREEN replica: protected member archive, live log at "
-                + replica.events().liveLogPosition() + ", " + replica.events().snapshotsRetrieved()
+        System.out.println("GREEN replica: protected member archive, applied "
+                + replica.follower().appliedPosition() + " (" + binding.hash.count() + " messages, live progress "
+                + replica.events().liveLogPosition() + "), " + replica.events().snapshotsRetrieved()
                 + " snapshot recording(s) retrieved with the REPLICA credential");
     }
 

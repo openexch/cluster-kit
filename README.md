@@ -109,7 +109,7 @@ the kit's tests set, not a fallback.
 | `RETENTION_MEMBER_WAIT_BYTES` / `-Dretention.member.wait.bytes` | `SnapshotLogPruner`, `RetentionWatermark` | Required by a member (`installMember`). deploy value `2147483648` (1048576..1099511627776). How far behind the newest snapshot a member may be before the floor stops waiting for it. |
 | `RETENTION_PROBE_TIMEOUT_MS` / `-Dretention.probe.timeout.ms` | `SnapshotLogPruner`, `CatchupWatchdog`, `LogExtent` | Required by a member (`installMember`). deploy value `5000` (100..60000). How long one read of the leader's log start from the leader's archive may take. |
 | `RETENTION_RECHECK_MAX_MS` / `-Dretention.recheck.max.ms` | `SnapshotLogPruner` | Required by a member (`installMember`). deploy value `60000` (1000..3600000). After a purge pass the retention floor stopped, the floor is read again without a new snapshot: one poll interval later, then doubling up to this bound; a floor that rose starts a purge pass at once (a follower follows its leader's log start). |
-| `RETENTION_OFFBOX` / `-Dretention.offbox` | `SnapshotLogPruner`, `OffBoxWatermark`, `ArchiveHousekeeping` | Required by a member (`installMember`). deploy value `off`. `required`: the purge never passes the member's off-box watermark, and a watermark that is missing, invalid, foreign or above the commit position holds the whole log. `report`: the same evaluation, logged and exported, not applied. `off` with a watermark file present refuses the start. |
+| `RETENTION_OFFBOX` / `-Dretention.offbox` | `SnapshotLogPruner`, `OffBoxWatermark` | Required by a member (`installMember`). deploy value `off`. `required`: the purge never passes the member's off-box watermark, and a watermark that is missing, invalid, foreign or above the commit position holds the whole log. `report`: the same evaluation, logged and exported, not applied. `off` with a watermark file present refuses the start. |
 | `RETENTION_OFFBOX_ALARM_BYTES` / `-Dretention.offbox.alarm.bytes` | `OffBoxWatermark` | Required by a member (`installMember`). deploy value `2147483648` (1048576..1099511627776). Log bytes held for the off-box copy above which every purge pass prints a CRITICAL line. An alarm, not a limit. |
 | `RETENTION_OFFBOX_STALE_MS` / `-Dretention.offbox.stale.ms` | `OffBoxWatermark` | Required by a member (`installMember`). deploy value `3600000` (1000..604800000). Age of the watermark file above which every purge pass prints a CRITICAL line. It does not change the floor. |
 | `JOURNAL_RETENTION_<JOURNAL>` / `-Djournal.retention.<journal>` | `JournalRetention`, `JournalRetentionAgent` | Required by a member with journals: the host reads it (`JournalRetention.Settings.fromEnv`), not `install`. deploy value `off`. One setting per journal of the engine (the core's are `JOURNAL_RETENTION_MONEY` and `JOURNAL_RETENTION_ORDER`, the matching engine's is `JOURNAL_RETENTION_SETTLEMENT`). `off`: nothing of the journal is ever purged. `report`: evaluated, logged and exported, nothing purged. `readers`: the member purges its journal recordings behind the registered readers. |
@@ -184,7 +184,13 @@ follower cannot reach the leader's archive) holds its whole log for the same
 wait, then logs a CRITICAL line and purges to its own snapshot again; while
 the floor is unknown the pruner's `lastError()` says so. The time half of
 the bound runs on the local clock and restarts when leadership moves; the byte
-half needs no clock.
+half needs no clock. A leader archive that REFUSES the follower's credential
+(`authentication rejected`, or `UNAUTHORISED_ACTION` for its class) is a
+configuration error, not an unknown floor: the follower holds its whole log
+with no time or byte bound and logs a CRITICAL line naming the leader's
+archive on every read. The refusal is sticky: a pass in between whose floor is
+unknown (no leader during an election) still holds and names it; only a floor
+that is known again (a successful read of the leader's log start) clears it.
 
 ### Log retention and a copy off the cluster's hosts
 
@@ -269,10 +275,25 @@ build that knows it (write the watermark on every member first, then restart
 with `RETENTION_OFFBOX=required`). To turn it off: `clear` on the member,
 then restart with `off`.
 
-`ArchiveHousekeeping` (the command line purge) obeys the same file under the
-same setting. It is not the member, so it is told which member this is:
-`--offbox-engine=core|match --offbox-cluster-id=N --offbox-genesis-id=G`.
-Without them, under `required`, it purges nothing.
+There is no purge from outside the engine: `ArchiveHousekeeping` has no
+command line entry point, and only the member's own `SnapshotLogPruner` calls
+its purge, under every floor above. A member archive admits a purge only from
+the engine's own session.
+
+Every kit client of a peer's member archive presents a credential its host
+passes in; none has a form without one. The catch-up watchdog takes it as
+`EngineLifecycle.watchQuorum(context, archiveDir, peerArchiveCredentials)`, the
+follower floor as `SnapshotLogPruner.reportWatermark(positions, isLeader,
+peerArchiveCredentials)`, both through `LogExtent.remoteContext(...,
+credentials, ...)`. In shadow mode `RemoteFloor` (the leader's listing of the
+other members' attestations) and `ShadowPuller` (its listing clients and every
+replication, through `ReplicationParams.encodedCredentials`) take the same
+required credential in their constructors; the replica passes its `REPLICA`
+credential to its puller. `BundleCapture.run(args, schema, policy)` reads the
+engine's credential setting (`policy`, for example `ME_AUTH_CREDENTIAL`), which
+must claim class `REPLICA`, and exits 78 without it; its staging archive
+presents it to the source archive when it replicates
+(`StagingArchive.launch(root, sourceCredentials)`).
 
 A member that returns below the leader's log start cannot catch up: the leader
 refuses every catch-up replay and the member times out and tries again. After
@@ -289,7 +310,9 @@ CRITICAL catch-up watchdog: 3 catch-up attempt(s) in a row failed over 2006 ms: 
 A supervisor that restarts it gets the same exit again: the member is loud
 until it is reseeded. When the positions say the log is there, or the leader's
 archive cannot be read, the member does not exit; it logs what it found and
-checks again after the same number of further failures.
+checks again after the same number of further failures. A leader archive that
+refuses the member's credential is named as such (`CRITICAL ... authentication
+rejected`), never as a timeout.
 
 Both the pruner and the watchdogs open their own Aeron clients on the member's
 driver directory, so they behave the same with an embedded driver and an
@@ -626,7 +649,7 @@ The engine keeps the returned `TailReport` for the life of the process (it holds
 the lock), calls `verifyAfterLaunch` once the archive runs, adds
 `TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
 and passes its archive directory to `EngineLifecycle.watchQuorum(context,
-archiveDir)` so the catch-up watchdog exits 78
+archiveDir, peerArchiveCredentials)` so the catch-up watchdog exits 78
 (`HOST_RESTART_CUT_BELOW_LEADER_LOG_START`) instead of 1 when a member that cut
 its log can no longer catch up.
 

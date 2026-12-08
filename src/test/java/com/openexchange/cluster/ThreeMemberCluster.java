@@ -286,10 +286,12 @@ final class ThreeMemberCluster implements AutoCloseable {
         return new File(memberDir(id), "cluster");
     }
 
+    /** The member's own clients of its archive: the owner credential, as the engines' own clients present it. */
     AeronArchive.Context localArchive(final int id) {
         return new AeronArchive.Context()
                 .controlRequestChannel("aeron:ipc")
                 .controlResponseChannel("aeron:ipc")
+                .credentialsSupplier(ArchiveCredentialsRig.OWNER.supplier())
                 .aeronDirectoryName(aeronDir(id));
     }
 
@@ -323,8 +325,13 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .archiveDir(new File(memberDir(id), "archive"))
                 .controlChannel("aeron:udp?endpoint=localhost:" + port(id, 4))
                 .localControlChannel("aeron:ipc")
+                // a protected member archive, as the engines run it: the owner key for the member's own clients,
+                // the REPLICA key for a peer (replication from it, the catch-up watchdog's and the follower floor's
+                // read of its log start); anything else is rejected at connect
+                .authenticatorSupplier(ArchiveCredentialsRig.authenticator())
                 .archiveClientContext(new AeronArchive.Context()
-                        .controlResponseChannel("aeron:udp?endpoint=localhost:0"))
+                        .controlResponseChannel("aeron:udp?endpoint=localhost:0")
+                        .credentialsSupplier(ArchiveCredentialsRig.PEER.supplier()))
                 .replicationChannel("aeron:udp?endpoint=localhost:0")
                 .recordingEventsEnabled(false)
                 .segmentFileLength(SEGMENT)
@@ -356,7 +363,7 @@ final class ThreeMemberCluster implements AutoCloseable {
             n.module = n.driver.consensusModule();
         }
         if (lifecycle != null) {
-            lifecycle.watchQuorum(n.consensus());
+            lifecycle.watchQuorum(n.consensus(), ArchiveCredentialsRig.PEER.supplier());
         }
         n.container = ClusteredServiceContainer.launch(new ClusteredServiceContainer.Context()
                 .aeronDirectoryName(aeronDir(id))
@@ -377,7 +384,7 @@ final class ThreeMemberCluster implements AutoCloseable {
                 () -> true);
         if (wireRetention) {
             n.pruner.reportWatermark(ClusterMemberPositions.from(cc.aeron(), cc),
-                    () -> service.role == Cluster.Role.LEADER);
+                    () -> service.role == Cluster.Role.LEADER, ArchiveCredentialsRig.PEER.supplier());
         }
         prunerSetup.accept(n.pruner);
         n.pruner.start();

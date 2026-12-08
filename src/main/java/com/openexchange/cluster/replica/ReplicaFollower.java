@@ -595,7 +595,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             System.err.println("[REPLICA] NC STOP_WAITS_FOR_PULL: the pull runs to its deadline whatever a stop says");
         }
         final ShadowPuller puller = new ShadowPuller(aeron, writerArchiveContext, cfg.engineId, cfg.clusterId,
-                () -> knownGenesis, () -> false, cfg.replicaAddress, cfg.pullSettings, verdicts, shadowCounters,
+                () -> knownGenesis, () -> false, cfg.replicaAddress, cfg.credentials, cfg.pullSettings, verdicts,
+                shadowCounters,
                 clock, TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs), "shadow-puller-R" + cfg.slot);
         lastPuller = puller;
         final long t0 = clock.nanoTime();
@@ -744,7 +745,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         return null;
     }
 
-    /** L: the backup's last report, else the backup RecordingLog's last term (read side, as AH:148). */
+    /** L: the backup's last report, else the backup RecordingLog's last term (read side, as {@code ArchiveHousekeeping.purgeBelow} reads it). */
     long currentLogRecordingId() {
         final long reported = events.liveRecordingId();
         if (reported >= 0) {

@@ -60,9 +60,17 @@ public class ShadowPullerTest {
         final ShadowVerdicts verdicts = new ShadowVerdicts();
         final ShadowCounters counters = new ShadowCounters();
         ShadowPuller puller;
+        /** What the puller presents to the source archive. */
+        io.aeron.security.CredentialsSupplier credentials =
+                com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
 
         Pair(final int srcMaxReplays) {
-            src = new PullRig.Node("src", srcMaxReplays);
+            this(srcMaxReplays, false);
+        }
+
+        /** @param srcProtected the source archive admits only the credentials of {@code ArchiveCredentialsRig} */
+        Pair(final int srcMaxReplays, final boolean srcProtected) {
+            src = new PullRig.Node("src", srcMaxReplays, PullRig.ARCHIVE_THREADING, srcProtected);
             dst = new PullRig.Node("dst", 10);
         }
 
@@ -75,7 +83,8 @@ public class ShadowPullerTest {
 
         ShadowPuller puller(final ShadowPullSettings s, final long genesis, final BooleanSupplier leader,
                             final Set<NegativeControl> off) {
-            return new ShadowPuller(dst.aeron(), dst.localContext(), ENGINE, 0, () -> genesis, leader, "localhost", s,
+            return new ShadowPuller(dst.aeron(), dst.localContext(), ENGINE, 0, () -> genesis, leader, "localhost",
+                    credentials, s,
                     verdicts, counters, ShadowRig.CLOCK, ShadowRig.TIMEOUT_NS, "shadow-puller-test",
                     off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off));
         }
@@ -207,6 +216,47 @@ public class ShadowPullerTest {
                 () -> discovery(Set.of(NegativeControl.PULL_KINDS_ANY)));
         nc("PULL_ACTIVE_ALLOWED", "an ACTIVE source was pulled and never completed",
                 () -> discovery(Set.of(NegativeControl.PULL_ACTIVE_ALLOWED)));
+    }
+
+    // ------------------------------------------------------------------------------------------------ credentials
+
+    /**
+     * A PROTECTED source archive: the puller lists it and replicates from it with the peer credential it was given;
+     * with the same key id and a wrong secret the listing is refused at connect, the source counts as unreachable and
+     * nothing is pulled. The destination archive's own replication client context carries no credential, so the
+     * copy reaching the protected source proves the replication presents the puller's.
+     */
+    @Test(timeout = 120_000)
+    public void aProtectedSourceIsPulledWithThePeerCredentialOnly() {
+        try (Pair p = new Pair(10, true)) {
+            final long aligned = p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            final ShadowAlias alias = aliasOf(p.src, aligned);
+            p.start(p.settings(120_000, 1, false), () -> false, Set.of());
+            await("pulled from the protected source", () -> p.get(Counter.PULL_TOTAL) >= 1, 20_000);
+            final List<ShadowEntry> local = p.copies(alias);
+            assertEquals(local.toString(), 1, local.size());
+            assertEquals(ShadowEntry.State.VERIFIED, local.get(0).state());
+        }
+        try (Pair p = new Pair(10, true)) {
+            final long aligned = p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            p.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+            p.start(p.settings(120_000, 1, false), () -> false, Set.of());
+            await("the refused listing is counted", () -> p.get(Counter.SOURCE_UNREACHABLE_TOTAL) >= 1, 20_000);
+            assertEquals(0, p.get(Counter.STARTED_TOTAL));
+            assertEquals(0, p.get(Counter.PULL_TOTAL));
+            assertTrue(p.copies(aliasOf(p.src, aligned)).isEmpty());
+        }
+        ShadowRig.green("puller: a protected source pulled with the REPLICA credential only");
+    }
+
+    @Test
+    public void thePullerHasNoUncredentialedForm() {
+        try (Pair p = new Pair(10)) {
+            p.credentials = null;
+            final NullPointerException e = org.junit.Assert.assertThrows(NullPointerException.class,
+                    () -> p.puller(p.settings(120_000, 1, false), GENESIS, () -> false, Set.of()));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("sourceCredentials"));
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ MAX_REPLAYS

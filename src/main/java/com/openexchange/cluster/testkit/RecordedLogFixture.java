@@ -74,6 +74,19 @@ public final class RecordedLogFixture implements AutoCloseable {
      *                               listens on {@code localhost:<controlPort>} (a replication source)
      */
     public RecordedLogFixture(final ErrorHandler subscriberErrorHandler, final int controlPort) {
+        this(subscriberErrorHandler, controlPort, null, null);
+    }
+
+    /**
+     * An archive that judges every control session with {@code authenticator} (a protected member archive, for the
+     * tests of a client that must present a credential); the fixture's own client presents {@code ownCredentials}.
+     *
+     * @param authenticator  the archive's authenticator, or null for Aeron's default (accepts everyone)
+     * @param ownCredentials what the fixture's own client presents, or null for none
+     */
+    public RecordedLogFixture(final ErrorHandler subscriberErrorHandler, final int controlPort,
+                              final io.aeron.security.AuthenticatorSupplier authenticator,
+                              final io.aeron.security.CredentialsSupplier ownCredentials) {
         try {
             dir = Files.createTempDirectory("kit-recorded-log-").toFile();
         } catch (final IOException e) {
@@ -91,6 +104,9 @@ public final class RecordedLogFixture implements AutoCloseable {
                 archiveContext.controlChannelEnabled(true).controlChannel(controlChannel);
             } else {
                 archiveContext.controlChannelEnabled(false);
+            }
+            if (authenticator != null) {
+                archiveContext.authenticatorSupplier(authenticator);
             }
             launched = ArchivingMediaDriver.launch(
                     new MediaDriver.Context()
@@ -111,10 +127,14 @@ public final class RecordedLogFixture implements AutoCloseable {
                 clientContext.subscriberErrorHandler(subscriberErrorHandler);
             }
             client = Aeron.connect(clientContext);
-            archiveClient = AeronArchive.connect(new AeronArchive.Context()
+            final AeronArchive.Context ownContext = new AeronArchive.Context()
                     .aeron(client)
                     .controlRequestChannel("aeron:ipc")
-                    .controlResponseChannel("aeron:ipc"));
+                    .controlResponseChannel("aeron:ipc");
+            if (ownCredentials != null) {
+                ownContext.credentialsSupplier(ownCredentials);
+            }
+            archiveClient = AeronArchive.connect(ownContext);
         } catch (final RuntimeException | Error e) {
             CloseHelper.quietCloseAll(archiveClient, client, launched);
             IoUtil.delete(dir, true);

@@ -4,6 +4,7 @@ package com.openexchange.cluster;
 import io.aeron.Aeron;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.cluster.RecordingLog;
+import io.aeron.security.CredentialsSupplier;
 import org.agrona.ErrorHandler;
 
 import java.io.File;
@@ -150,21 +151,29 @@ public final class LogExtent {
 
     /**
      * A client context for a peer's archive: requests to {@code archiveEndpoint}, responses to a free port on
-     * {@code responseHost} (this member's own address as the peers know it).
+     * {@code responseHost} (this member's own address as the peers know it), presenting {@code credentials} on
+     * connect. A member archive admits a remote session only with a credential its authenticator accepts, so there
+     * is no uncredentialed form of this context.
      *
      * @param aeron        the client to run on, or null to let the archive client open (and own) one on
      *                     {@code aeronDirectoryName}; both work with an embedded driver and an external one
+     * @param credentials  what this member presents to the peer's archive (the host's peer credential, for example
+     *                     {@code ClusterCredentials.supplier()} of the member's {@code REPLICA} key); required
      * @param errorHandler for a client this context opens; never Aeron's default, which exits the JVM on a driver
      *                     timeout
+     * @throws NullPointerException when {@code credentials} is null
      */
     public static AeronArchive.Context remoteContext(final Aeron aeron, final String aeronDirectoryName,
                                                      final String archiveEndpoint, final String responseHost,
-                                                     final long timeoutMs, final ErrorHandler errorHandler) {
+                                                     final long timeoutMs, final CredentialsSupplier credentials,
+                                                     final ErrorHandler errorHandler) {
         final AeronArchive.Context context = new AeronArchive.Context()
                 .controlRequestChannel("aeron:udp?endpoint=" + archiveEndpoint)
                 .controlRequestStreamId(REMOTE_CONTROL_STREAM_ID)
                 .controlResponseChannel("aeron:udp?endpoint=" + responseHost + ":0")
                 .messageTimeoutNs(TimeUnit.MILLISECONDS.toNanos(timeoutMs))
+                .credentialsSupplier(java.util.Objects.requireNonNull(credentials,
+                        "credentials: a peer's archive admits no session without one"))
                 .errorHandler(errorHandler);
         if (aeron != null) {
             context.aeron(aeron).ownsAeronClient(false);
@@ -172,6 +181,64 @@ public final class LogExtent {
             context.aeronDirectoryName(aeronDirectoryName);
         }
         return context;
+    }
+
+    /**
+     * Whether {@code failure} (or a cause of it) is a peer archive refusing this client's credential: Aeron's
+     * {@code ArchiveException} with {@code AUTHENTICATION_REJECTED}, or an {@code AuthenticationException}. A
+     * refusal is a configuration error (a missing or wrong peer credential, or a key the peer's table lacks), never
+     * a peer that is merely unreachable.
+     */
+    public static boolean isAuthenticationRejected(final Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (t instanceof io.aeron.security.AuthenticationException) {
+                return true;
+            }
+            if (t instanceof io.aeron.archive.client.ArchiveException a
+                    && a.errorCode() == io.aeron.archive.client.ArchiveException.AUTHENTICATION_REJECTED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code failure} (or a cause of it) is a peer archive answering {@code UNAUTHORISED_ACTION}: the session
+     * was admitted, but its credential's class may not send that request.
+     */
+    public static boolean isUnauthorisedAction(final Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (t instanceof io.aeron.archive.client.ArchiveException a
+                    && a.errorCode() == io.aeron.archive.client.ArchiveException.UNAUTHORISED_ACTION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** An authentication rejection or an unauthorised action: the peer refused what this credential may do. */
+    public static boolean isCredentialRefused(final Throwable failure) {
+        return isAuthenticationRejected(failure) || isUnauthorisedAction(failure);
+    }
+
+    /**
+     * The log text of a failed read of a peer archive: an authentication rejection or an unauthorised action is
+     * named as one (with what to fix); anything else is the failure as it came. Aeron answers a refused credential
+     * with an explicit rejection, so a connect that only times out was not refused for its credential.
+     */
+    public static String describeFailure(final Throwable failure) {
+        if (isAuthenticationRejected(failure)) {
+            return "authentication rejected: the peer archive refused this member's credential (the host's peer"
+                    + " credential is wrong, of a class the archive does not admit, or not in the peer's key table);"
+                    + " a configuration error, not an unreachable peer";
+        }
+        if (isUnauthorisedAction(failure)) {
+            return "unauthorised action: the peer archive admitted this member's credential but refused the request"
+                    + " for its class (" + failure + "); a configuration error, not an unreachable peer";
+        }
+        return String.valueOf(failure);
     }
 
     /** The host part of a {@code host:port} endpoint. */

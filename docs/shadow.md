@@ -110,7 +110,7 @@ service message of a snapshot recording and answers FULL, STUB or UNKNOWN.
 `BundleCapture` refuses a stub-only bundle.
 
 `ShadowFloor` is the member's purge watermark, plugged into
-`SnapshotLogPruner`; `ArchiveHousekeeping` purges to
+`SnapshotLogPruner`, whose purge (`ArchiveHousekeeping.purgeBelow`) goes to
 `min(latest snapshot, floor)`:
 
 - no snapshot: 0;

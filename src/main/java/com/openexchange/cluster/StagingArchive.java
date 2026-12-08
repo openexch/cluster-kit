@@ -8,6 +8,7 @@ import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.codecs.RecordingSignal;
 import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
+import io.aeron.security.CredentialsSupplier;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.YieldingIdleStrategy;
 
@@ -100,16 +101,30 @@ public final class StagingArchive implements AutoCloseable {
      * <p>The archive passes {@link ArchiveBoot#prepare} first, like every archive the engines launch: record
      * checksums, the profile's sync level, the tail repair after a hard stop of a capture run.</p>
      *
-     * @param stagingRoot directory holding {@code aeron/} and {@code archive/}
-     * @throws ArchiveBoot.Refused when the durability settings ({@link ArchiveDurability#fromEnv()}) are missing or
-     *                             the staging archive cannot be prepared (exit 78)
+     * <p>The source is a member archive, which admits a remote session only with a credential its authenticator
+     * accepts. Replication is a session the STAGING archive opens to the source, through its
+     * {@code archiveClientContext}, so that context presents {@code sourceCredentials}; there is no uncredentialed
+     * staging archive.</p>
+     *
+     * @param stagingRoot       directory holding {@code aeron/} and {@code archive/}
+     * @param sourceCredentials what the staging archive presents to the source archive when it replicates from it
+     *                          (a credential of a class the member archive admits as a reader); required
+     * @throws ArchiveBoot.Refused  when the durability settings ({@link ArchiveDurability#fromEnv()}) are missing or
+     *                              the staging archive cannot be prepared (exit 78)
+     * @throws NullPointerException when {@code sourceCredentials} is null, before anything is launched
      */
-    public static StagingArchive launch(final File stagingRoot) {
-        return launch(stagingRoot, ArchiveDurability.fromEnv());
+    public static StagingArchive launch(final File stagingRoot, final CredentialsSupplier sourceCredentials) {
+        return launch(stagingRoot, ArchiveDurability.fromEnv(), sourceCredentials);
     }
 
-    /** As {@link #launch(File)} with explicit durability settings (a tool that read its profile itself). */
-    public static StagingArchive launch(final File stagingRoot, final ArchiveDurability durability) {
+    /**
+     * As {@link #launch(File, CredentialsSupplier)} with explicit durability settings (a tool that read its profile
+     * itself).
+     */
+    public static StagingArchive launch(final File stagingRoot, final ArchiveDurability durability,
+                                        final CredentialsSupplier sourceCredentials) {
+        java.util.Objects.requireNonNull(sourceCredentials,
+                "sourceCredentials: a member archive admits no replication session without one");
         final File aeronDir = new File(stagingRoot, "aeron");
         final File archiveDir = new File(stagingRoot, "archive");
         //noinspection ResultOfMethodCallIgnored
@@ -138,6 +153,9 @@ public final class StagingArchive implements AutoCloseable {
                 // Where the SOURCE archive sends the replayed data. Ephemeral
                 // port: nothing dials us, we dial out and tell them where to reply.
                 .replicationChannel("aeron:udp?endpoint=localhost:0")
+                // The client this archive opens to the SOURCE archive for every replication: it presents the
+                // caller's credential (Aeron clones this context per replication session).
+                .archiveClientContext(new AeronArchive.Context().credentialsSupplier(sourceCredentials))
                 .recordingEventsEnabled(false)
                 .threadingMode(ArchiveThreadingMode.SHARED)
                 .segmentFileLength(SEGMENT_FILE_LENGTH)

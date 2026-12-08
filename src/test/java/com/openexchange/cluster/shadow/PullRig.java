@@ -66,6 +66,7 @@ final class PullRig {
         final int controlPort;
         final int maxReplays;
         final ArchiveThreadingMode threading;
+        final boolean protectedArchive;
         private ArchivingMediaDriver driver;
         private Aeron aeron;
         private AeronArchive archive;
@@ -79,6 +80,13 @@ final class PullRig {
         }
 
         Node(final String name, final int maxReplays, final ArchiveThreadingMode threading) {
+            this(name, maxReplays, threading, false);
+        }
+
+        /** @param protectedArchive the archive admits only the credentials of {@code ArchiveCredentialsRig} */
+        Node(final String name, final int maxReplays, final ArchiveThreadingMode threading,
+             final boolean protectedArchive) {
+            this.protectedArchive = protectedArchive;
             this.name = name;
             this.threading = threading;
             this.dir = tempDir("kit-pull-" + name + "-");
@@ -103,6 +111,9 @@ final class PullRig {
                             .dirDeleteOnStart(true)
                             .dirDeleteOnShutdown(true),
                     new Archive.Context()
+                            .authenticatorSupplier(protectedArchive
+                                    ? com.openexchange.cluster.ArchiveCredentialsRig.authenticator()
+                                    : io.aeron.archive.Archive.Configuration.authenticatorSupplier())
                             .aeronDirectoryName(aeronDir)
                             .archiveDir(new File(dir, "archive"))
                             .controlChannel("aeron:udp?endpoint=" + endpoint())
@@ -120,11 +131,13 @@ final class PullRig {
 
         /** A local IPC archive client context on this node's driver (the caller sets the Aeron client). */
         AeronArchive.Context localContext() {
-            return new AeronArchive.Context()
+            final AeronArchive.Context c = new AeronArchive.Context()
                     .aeron(aeron)
                     .ownsAeronClient(false)
                     .controlRequestChannel("aeron:ipc")
                     .controlResponseChannel("aeron:ipc");
+            return protectedArchive ? c.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER
+                    .supplier()) : c;
         }
 
         /** On: this node's driver drops every UDP frame it receives (see the class comment); off: heals. */

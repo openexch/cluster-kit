@@ -79,11 +79,16 @@ final class FloorRig implements AutoCloseable {
 
     /** @param controlPort 0: IPC only; else the archive also answers control requests on {@code localhost:<port>} */
     FloorRig(final Service service, final int controlPort) {
+        this(service, controlPort, false);
+    }
+
+    /** @param protectedArchive the archive admits only the credentials of {@code ArchiveCredentialsRig} */
+    FloorRig(final Service service, final int controlPort, final boolean protectedArchive) {
         final String key = "aeron.archive.segment.file.length";
         final String before = System.getProperty(key);
         System.setProperty(key, String.valueOf(SEGMENT));
         try {
-            rig = new ShadowRig(controlPort);
+            rig = new ShadowRig(controlPort, protectedArchive);
         } finally {
             if (before == null) {
                 System.clearProperty(key);

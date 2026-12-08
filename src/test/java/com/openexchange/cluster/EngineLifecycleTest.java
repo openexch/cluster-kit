@@ -316,7 +316,8 @@ public class EngineLifecycleTest {
         assertTrue("nothing armed", notMember.rejoinWatchdog() == null);
         final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context();
         for (final org.junit.function.ThrowingRunnable call : new org.junit.function.ThrowingRunnable[] {
-            () -> notMember.watchQuorum(context), () -> notMember.watchQuorum(context, null)}) {
+            () -> notMember.watchQuorum(context, ArchiveCredentialsRig.PEER.supplier()),
+            () -> notMember.watchQuorum(context, null, ArchiveCredentialsRig.PEER.supplier())}) {
             final IllegalStateException c = assertThrows(IllegalStateException.class, call);
             assertTrue(c.getMessage(), c.getMessage().contains("a member calls installMember"));
         }
@@ -454,6 +455,22 @@ public class EngineLifecycleTest {
         }
     }
 
+    /** The catch-up watchdog reads the leader's protected archive: no peer credential, nothing is armed. */
+    @Test
+    public void watchQuorumWithoutAPeerCredentialRefusesToArm() {
+        final List<String> lines = new CopyOnWriteArrayList<>();
+        final EngineLifecycle lf = TestSettings.member("test-node", lines::add, status -> { }, 1_000, 50);
+        final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context();
+        for (final org.junit.function.ThrowingRunnable call : new org.junit.function.ThrowingRunnable[] {
+            () -> lf.watchQuorum(context, null), () -> lf.watchQuorum(context, new java.io.File("x"), null)}) {
+            final NullPointerException e = assertThrows(NullPointerException.class, call);
+            assertTrue(e.getMessage(), e.getMessage().startsWith("peerArchiveCredentials"));
+        }
+        assertEquals("nothing armed", null, lf.rejoinWatchdog());
+        assertEquals("nothing armed", null, lf.catchupWatchdog());
+        assertTrue(lines.toString(), lines.isEmpty());
+    }
+
     /** On the consensus stream the probe would read a restoring peer reachable: refused before anything is armed. */
     @Test
     public void aProbeStreamEqualToTheConsensusStreamRefusesToArm() {
@@ -461,7 +478,8 @@ public class EngineLifecycleTest {
         final EngineLifecycle lf = TestSettings.member("test-node", lines::add, status -> { }, 1_000, 50);
         final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context()
                 .consensusStreamId(PeerReachability.probeStreamId());
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> lf.watchQuorum(context));
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> lf.watchQuorum(context, ArchiveCredentialsRig.PEER.supplier()));
         final String consensusSetting = io.aeron.cluster.ConsensusModule.Configuration.CONSENSUS_STREAM_ID_PROP_NAME;
         assertTrue(e.getMessage(), e.getMessage().contains(PeerReachability.PROBE_STREAM_ID_ENV)
                 && e.getMessage().contains(consensusSetting));

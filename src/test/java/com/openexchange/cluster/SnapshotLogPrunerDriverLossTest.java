@@ -82,7 +82,7 @@ public class SnapshotLogPrunerDriverLossTest {
                     new AeronArchive.Context().aeron(engineClient).ownsAeronClient(false),
                     engineClient.countersReader(), 0, () -> true)
                     .reportWatermark(new ClusterMemberPositions(engineClient, "aeron:ipc?term-length=64k", 104, 105),
-                            () -> true)
+                            () -> true, ArchiveCredentialsRig.PEER.supplier())
                     .pollIntervalMs(300);
 
             // kill -9 of the external driver: the client learns it only through the keepalive age. The pruner's first

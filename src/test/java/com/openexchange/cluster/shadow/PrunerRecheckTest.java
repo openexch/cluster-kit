@@ -37,7 +37,9 @@ public class PrunerRecheckTest {
                             .controlResponseChannel("aeron:ipc"),
                     follower.rig.fixture.aeron().countersReader(), 0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
-                    1, "localhost:1", 0, "localhost:" + leaderPort, POLL_MS, RECHECK_MAX_MS, recheckOff);
+                    1, "localhost:1", 0, "localhost:" + leaderPort,
+                    com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier(), POLL_MS, RECHECK_MAX_MS,
+                    recheckOff);
             pruner.start();
             try {
                 await(() -> pruner.prunesRun() >= 1, "the first purge pass");
@@ -60,6 +62,8 @@ public class PrunerRecheckTest {
                             + " log start " + follower.logStart() + ", leader's " + LEADER_START + ", passes "
                             + pruner.prunesRun());
                 }
+                // the pass counts its wake after its purge returns: the purge is visible first
+                await(() -> pruner.wakesByRecheck() >= 1, "the re-check pass to finish");
                 assertEquals(1, pruner.wakesByRecheck());
                 assertEquals(LEADER_START, pruner.lastAppliedFloor());
                 assertEquals(1, pruner.wakesByShadow());

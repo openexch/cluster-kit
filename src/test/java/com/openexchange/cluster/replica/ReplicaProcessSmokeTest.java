@@ -75,6 +75,20 @@ public class ReplicaProcessSmokeTest {
     private ReplicaProcess replica;
     private final List<String> fatals = new CopyOnWriteArrayList<>();
     private int base;
+    /** The member archive admits only the credentials of {@code ArchiveCredentialsRig} (owner, REPLICA). */
+    private boolean protectedMember;
+    /** What the replica presents: to the consensus module (accepts all here) and to the member archive. */
+    private CredentialsSupplier replicaCredentials = new CredentialsSupplier() {
+        @Override
+        public byte[] encodedCredentials() {
+            return "replica".getBytes(StandardCharsets.US_ASCII);
+        }
+
+        @Override
+        public byte[] onChallenge(final byte[] encodedChallenge) {
+            return new byte[0];
+        }
+    };
 
     @Before
     public void setUp() throws IOException {
@@ -206,6 +220,9 @@ public class ReplicaProcessSmokeTest {
                 .controlRequestChannel("aeron:ipc")
                 .controlResponseChannel("aeron:ipc")
                 .aeronDirectoryName(aeronDir);
+        if (protectedMember) {
+            archiveClient.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER.supplier());
+        }
         memberDriver = ClusteredMediaDriver.launch(
                 new MediaDriver.Context()
                         .aeronDirectoryName(aeronDir)
@@ -214,6 +231,9 @@ public class ReplicaProcessSmokeTest {
                         .dirDeleteOnStart(true)
                         .dirDeleteOnShutdown(true),
                 new Archive.Context()
+                        .authenticatorSupplier(protectedMember
+                                ? com.openexchange.cluster.ArchiveCredentialsRig.authenticator()
+                                : Archive.Configuration.authenticatorSupplier())
                         .aeronDirectoryName(aeronDir)
                         .archiveDir(new File(dir, "member-archive"))
                         .controlChannel("aeron:udp?endpoint=" + ep(1))
@@ -394,17 +414,7 @@ public class ReplicaProcessSmokeTest {
                 .aeronDir(new File(dir, "replica-driver").getAbsolutePath())
                 .engineId(HashChainEngine.ENGINE_ID)
                 .nodePort(freeTcp())
-                .credentials(new CredentialsSupplier() {
-                    @Override
-                    public byte[] encodedCredentials() {
-                        return "replica".getBytes(StandardCharsets.US_ASCII);
-                    }
-
-                    @Override
-                    public byte[] onChallenge(final byte[] encodedChallenge) {
-                        return new byte[0];
-                    }
-                })
+                .credentials(replicaCredentials)
                 .backupCooldownMs(2_000)
                 .backupQueryIntervalMs(12_000)
                 .shadowBufferMb(16)
@@ -489,6 +499,44 @@ public class ReplicaProcessSmokeTest {
                 unquoted.end() + 20) : ""), !unquoted.reset().find());
         assertEquals(400, com.openexchange.cluster.NodeEndpointProbeTest.get(replica.endpoint().port(),
                 "/activity?limit=0").status());
+    }
+
+    /**
+     * A protected member archive (owner and REPLICA keys only): the replica's backup replays the live log and
+     * retrieves the member snapshot with its REPLICA credential (the live replay on the cluster archive client, the
+     * snapshot replication on its own archive's client context).
+     */
+    @Test(timeout = 180_000)
+    public void aProtectedMemberArchiveServesTheReplicaWithItsReplicaCredential() throws IOException {
+        protectedMember = true;
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
+        startMember();
+        send(20);
+        toggle(ClusterControl.ToggleState.SNAPSHOT);
+        replica = startReplica(new Binding());
+        await("the live log replayed and the member snapshot retrieved", () -> (replica.events().liveLogPosition() > 0
+                && replica.events().snapshotsRetrieved() >= 1) || !fatals.isEmpty(), 90_000);
+        assertTrue("fatal: " + fatals, fatals.isEmpty());
+        System.out.println("GREEN replica: protected member archive, live log at "
+                + replica.events().liveLogPosition() + ", " + replica.events().snapshotsRetrieved()
+                + " snapshot recording(s) retrieved with the REPLICA credential");
+    }
+
+    /** The same member archive with the REPLICA key id and a wrong secret: no replay, no snapshot, nothing applied. */
+    @Test(timeout = 180_000)
+    public void aProtectedMemberArchiveRefusesAWrongReplicaCredential() throws IOException {
+        protectedMember = true;
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+        startMember();
+        send(20);
+        toggle(ClusterControl.ToggleState.SNAPSHOT);
+        replica = startReplica(new Binding());
+        await("a backup cycle that failed", () -> replica.events().resets() >= 1 || !fatals.isEmpty(), 90_000);
+        assertEquals("no live log replayed", -1, replica.events().liveLogPosition());
+        assertEquals("no snapshot retrieved", 0, replica.events().snapshotsRetrieved());
+        assertTrue("nothing applied: " + replica.follower().appliedPosition(), replica.follower().appliedPosition() <= 0);
+        System.out.println("GREEN replica: a wrong secret failed closed after " + replica.events().resets()
+                + " backup reset(s), fatals " + fatals);
     }
 
     @Test(timeout = 180_000)

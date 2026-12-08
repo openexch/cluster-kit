@@ -351,11 +351,28 @@ are at that moment; nothing is remembered between passes. The states
 | `AHEAD` (8) | a reader's bound is above the member's own journal tail | hold; it clears when the member catches up |
 | `MISSING` (9) | a required reader has no file | hold, CRITICAL |
 | `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required` and the off-box watermark is not VALID | hold |
+| `RELEASE_FORBIDDEN` (11) | the file of a release-forbidden reader carries any release | hold, CRITICAL |
 
 A reader that stops moving holds the journal; nothing gives up for it. The
 disk grows and two alarms are printed (`JOURNAL_RETENTION_ALARM_BYTES`,
 `JOURNAL_RETENTION_STALE_MS`). The way past it is an operator's `release`
 (said on every pass until a `set` reaches it) or `remove`, per member.
+
+Release-forbidden readers. The engine declares, in code and per journal, the
+readers whose unapplied records must never be purged on an operator's word
+(`JournalRetention.Settings.releaseForbidden(journal, readers)`, `Set.of()` for
+none; every journal must be declared before the agent is built, there is no
+default and no environment setting). For such a reader the bound is
+`applied` alone, and a file of it that carries any release (from the tool or
+edited by hand with its digest recomputed) is `RELEASE_FORBIDDEN`: nothing of
+the journal is purged until a `set` at or above the release clears it, or the
+file is removed and set again. Each pass writes the declaration to
+`<clusterDir>/retention/journal-release-forbidden/<journal>` (format
+`journal-release-forbidden/1`, `journal`, `readers`, `sha256`), and
+`JournalReaderTool release` refuses such a reader with exit 65; an invalid
+declaration refuses every release of its journal. Before the member's first
+pass there is no declaration: the tool says it cannot tell and writes the
+release, and the member's pass holds the journal.
 
 A purge removes whole segments. The first record at a segment base is read
 through a bounded replay, and the base qualifies when that record is a whole

@@ -302,7 +302,7 @@ final class JournalRig implements AutoCloseable {
                                final Set<String> required, final long alarmBytes, final long staleMs) {
         final PrintStream out = new PrintStream(outBytes, true);
         final PrintStream err = new PrintStream(errBytes, true);
-        return new JournalRetention(profile, clusterDir, "core", 0, mode, required, alarmBytes, staleMs,
+        return new JournalRetention(profile, clusterDir, "core", 0, mode, required, Set.of(), alarmBytes, staleMs,
             SystemNanoClock.INSTANCE, line -> {
                 out.println(line);
                 System.out.println(line);

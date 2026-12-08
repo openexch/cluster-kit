@@ -26,7 +26,15 @@ import java.util.function.LongSupplier;
  * </pre>
  *
  * <p>Registering a reader is its first {@code set} (the value 0 is legal), done before the reader first starts. A
- * reader with no file is not protected. Every value is a named flag with its unit in the name. A positional
+ * reader with no file is not protected.</p>
+ *
+ * <p>{@code release} refuses (65) a reader the member's engine declared release-forbidden: the tool reads the
+ * declaration the member writes on every retention pass ({@link JournalReaders#readReleaseForbidden}), and an invalid
+ * declaration refuses every release of that journal. Before the member's first pass there is no declaration and the
+ * tool cannot know; it says so, and the member's pass is the guard: a file of a release-forbidden reader that carries
+ * any release holds the journal ({@link JournalRetention.State#RELEASE_FORBIDDEN}).</p>
+ *
+ * <p>Every value is a named flag with its unit in the name. A positional
  * argument, an unknown flag, a missing flag or a repeated flag is a usage error. Exit codes: 0 done, 64 usage,
  * 65 refused input, 1 I/O failure.</p>
  */
@@ -252,6 +260,22 @@ public final class JournalReaderTool {
         final String journal = name(flags, JOURNAL);
         final String reader = name(flags, READER);
         final File dir = clusterDir(flags);
+        final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
+        if (!declared.absent() && !declared.valid()) {
+            throw new Stop(EXIT_REFUSED, "the release-forbidden declaration at "
+                + JournalReaders.releaseForbiddenFile(dir, journal) + " is invalid (" + declared.invalid() + "): no"
+                + " release of the " + journal + " journal until the member's next retention pass rewrites it");
+        }
+        if (declared.valid() && declared.readers().contains(reader)) {
+            throw new Stop(EXIT_REFUSED, "reader " + reader + " of the " + journal + " journal is release-forbidden"
+                + " on this member (declared by its engine): its records are purged only once it applied them, and a"
+                + " release would hold the journal");
+        }
+        if (declared.absent()) {
+            err.println(LOG + "no release-forbidden declaration at " + JournalReaders.releaseForbiddenFile(dir, journal)
+                + " (the member writes it on its first retention pass): this tool cannot tell whether reader " + reader
+                + " is release-forbidden; if it is, the member holds the " + journal + " journal on this release");
+        }
         final JournalReaders.Record old = existingFor(dir, journal, reader, genesisId, "release");
         if (upTo <= old.appliedJournalSeq) {
             throw new Stop(EXIT_REFUSED, UP_TO + " " + upTo + " is not above the reader's applied journalSeq "

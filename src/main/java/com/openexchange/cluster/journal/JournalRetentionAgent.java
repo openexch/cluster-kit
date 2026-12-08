@@ -138,7 +138,8 @@ public final class JournalRetentionAgent {
      * @param engine         {@link JournalReaders#ENGINE_CORE} or {@link JournalReaders#ENGINE_MATCH}
      * @param clusterId      this member's cluster id
      * @param genesisId      the genesis id this member has recorded, 0 while it has none
-     * @param settings       the settings, read for every profile's journal
+     * @param settings       the settings, read for every profile's journal, with every journal's release-forbidden
+     *                       readers declared ({@link JournalRetention.Settings#releaseForbidden})
      * @param profiles       the member's journals
      */
     public JournalRetentionAgent(final File clusterDir, final AeronArchive.Context archiveContext, final String engine,
@@ -164,8 +165,8 @@ public final class JournalRetentionAgent {
         for (final JournalProfile profile : profiles) {
             final JournalRetention.Mode mode = settings.mode(profile.journal());
             retentions.add(new JournalRetention(profile, clusterDir, engine, clusterId, mode,
-                settings.requiredReaders(profile.journal()), settings.alarmBytes(), settings.staleMs(), clock, out,
-                err));
+                settings.requiredReaders(profile.journal()), settings.releaseForbiddenReaders(profile.journal()),
+                settings.alarmBytes(), settings.staleMs(), clock, out, err));
             status.put(profile.journal(), new Status(profile.journal(), mode, null, 0, 0, nowMs, 0, null));
         }
     }
@@ -437,7 +438,8 @@ public final class JournalRetentionAgent {
         family(sb, base + "mode", "gauge", "Journal retention mode (0 off, 1 report, 2 readers)", all,
             s -> s.mode.code());
         family(sb, base + "state", "gauge", "Journal retention state of the last pass (0 VALID, 1 OFF, 2 NO_JOURNAL,"
-            + " 3 UNBOUND, 4 NO_READERS, 5 INVALID, 6 FOREIGN, 7 TAIL_UNKNOWN, 8 AHEAD, 9 MISSING, 10 OFFBOX_HOLD;"
+            + " 3 UNBOUND, 4 NO_READERS, 5 INVALID, 6 FOREIGN, 7 TAIL_UNKNOWN, 8 AHEAD, 9 MISSING, 10 OFFBOX_HOLD,"
+            + " 11 RELEASE_FORBIDDEN;"
             + " -1 before the first pass)", all, s -> s.report == null ? -1 : s.report.evaluation.state.code());
         family(sb, base + "safe_seq", "gauge", "journalSeq every registered reader has applied (-1 when not VALID)",
             all, s -> s.report == null ? -1 : s.report.evaluation.safeSeq);

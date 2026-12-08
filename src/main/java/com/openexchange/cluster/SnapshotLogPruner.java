@@ -495,6 +495,14 @@ public final class SnapshotLogPruner {
                     continue;
                 }
 
+                if (!hasLogRecording()) {
+                    // a member seeded from a peer: the replicated snapshot is in recording.log, but Aeron names this
+                    // member's log recording (a TERM entry) only at the next election; nothing to purge until then
+                    System.out.println("[PRUNE] " + (newSnapshot ? "snapshot " + count : "purge request")
+                        + " seen but this node has no cluster log recording yet - not purging");
+                    seenSnapshots = Math.max(seenSnapshots, count);
+                    continue;
+                }
                 if (archive == null) {
                     archive = AeronArchive.connect(archiveContext);
                 }
@@ -941,6 +949,13 @@ public final class SnapshotLogPruner {
     /** The last retention report, for status and tests. */
     public String lastWatermarkReport() {
         return lastWatermarkReport;
+    }
+
+    /** Whether recording.log names a cluster log recording (a seeded member has none until its first election). */
+    private boolean hasLogRecording() {
+        try (io.aeron.cluster.RecordingLog log = new io.aeron.cluster.RecordingLog(clusterDir, false)) {
+            return log.findLastTermRecordingId() != -1;
+        }
     }
 
     /**

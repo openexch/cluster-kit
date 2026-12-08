@@ -39,7 +39,7 @@ final class ArchiveCatalogFile {
     /** One descriptor as it is on disk. {@code offset} is the file offset of its descriptor header. */
     record Descriptor(int offset, int length, int state, int checksum, long recordingId, long startPosition,
                       long stopPosition, int initialTermId, int segmentFileLength, int termBufferLength,
-                      int mtuLength, int streamId) {
+                      int mtuLength, int streamId, int sessionId) {
         boolean valid() {
             return state == RecordingState.VALID.value();
         }
@@ -121,7 +121,7 @@ final class ArchiveCatalogFile {
             out.add(new Descriptor(offset, length, headerDecoder.stateRaw(), headerDecoder.checksum(),
                     decoder.recordingId(), decoder.startPosition(), decoder.stopPosition(), decoder.initialTermId(),
                     decoder.segmentFileLength(), decoder.termBufferLength(), decoder.mtuLength(),
-                    decoder.streamId()));
+                    decoder.streamId(), decoder.sessionId()));
             offset += frameLength;
         }
         return new Catalog(version, out);

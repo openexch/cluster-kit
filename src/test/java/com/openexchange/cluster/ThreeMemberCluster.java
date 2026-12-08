@@ -70,6 +70,14 @@ final class ThreeMemberCluster implements AutoCloseable {
      * client is the live one either way.
      */
     boolean staleArchiveDirectoryName;
+    /**
+     * True: a start runs {@link SeedFromPeer#checkBoot} before anything launches (a refusal throws from
+     * {@link #start}) and the service runs {@link SeedFromPeer#afterReplication} first in {@code onStart}, the way
+     * the engines wire a peer seed.
+     */
+    boolean seedChecks;
+    /** True: every service snapshot is an enveloped stub image (shadow snapshot mode's shape), not the count. */
+    boolean stubSnapshots;
 
     /** One member's components and what its service has applied. */
     static final class Node {
@@ -96,6 +104,8 @@ final class ThreeMemberCluster implements AutoCloseable {
         /** Set once the consensus agent is held. */
         volatile boolean held;
         volatile boolean releaseForClose;
+        /** What {@link SeedFromPeer#checkBoot} answered at the last start ({@link #seedChecks}). */
+        volatile SeedFromPeer.BootState bootState;
         /**
          * Null (default): the service starts at once. Otherwise the next start's service {@code onStart} idles until
          * this latch opens, the way a long snapshot restore does: the consensus module stays in startup recovery
@@ -178,6 +188,14 @@ final class ThreeMemberCluster implements AutoCloseable {
         volatile Cluster.Role role = Cluster.Role.FOLLOWER;
         volatile Cluster cluster;
         private final java.util.concurrent.CountDownLatch startGate;
+        /** Set by {@link ThreeMemberCluster#start} when {@link #seedChecks} is on. */
+        File seedClusterDir;
+        int seedMemberId = -1;
+        boolean stubSnapshots;
+        /** The refusal {@link SeedFromPeer#afterReplication} threw at the last start, or null. */
+        volatile String seedRefusal;
+        /** Whether the last start applied a pending seed. */
+        volatile boolean seedApplied;
 
         CountingService(final java.util.concurrent.CountDownLatch startGate) {
             this.startGate = startGate;
@@ -186,6 +204,16 @@ final class ThreeMemberCluster implements AutoCloseable {
         @Override
         public void onStart(final Cluster cluster, final Image snapshotImage) {
             this.cluster = cluster;
+            if (seedClusterDir != null) {
+                try {
+                    seedApplied = SeedFromPeer.afterReplication(seedClusterDir, seedMemberId, snapshotImage != null);
+                } catch (final SeedFromPeer.Refused refused) {
+                    seedRefusal = refused.getMessage();
+                    throw refused;
+                } catch (final java.io.IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
             if (startGate != null) {
                 // idle through the cluster's idle strategy, as a restore does: it keeps the service's client alive
                 while (startGate.getCount() > 0) {
@@ -223,6 +251,16 @@ final class ThreeMemberCluster implements AutoCloseable {
 
         @Override
         public void onTakeSnapshot(final ExclusivePublication snapshotPublication) {
+            if (stubSnapshots) {
+                final UnsafeBuffer stub = new UnsafeBuffer(new byte[com.openexchange.cluster.shadow.ShadowStub
+                        .ENVELOPED_LENGTH]);
+                new com.openexchange.cluster.shadow.ShadowStub(1, 0, 0x5EEDL, 0, cluster.logPosition(), -1, -1)
+                        .encodeEnveloped(new SnapshotEnvelope(), stub);
+                while (snapshotPublication.offer(stub, 0, stub.capacity()) < 0) {
+                    cluster.idleStrategy().idle();
+                }
+                return;
+            }
             final UnsafeBuffer buffer = new UnsafeBuffer(new byte[Long.BYTES]);
             buffer.putLong(0, applied);
             while (snapshotPublication.offer(buffer, 0, Long.BYTES) < 0) {
@@ -286,6 +324,15 @@ final class ThreeMemberCluster implements AutoCloseable {
         return new File(memberDir(id), "cluster");
     }
 
+    File archiveDir(final int id) {
+        return new File(memberDir(id), "archive");
+    }
+
+    /** {@code id}'s archive control endpoint, as a member's STANDBY_SNAPSHOT entry names it. */
+    String archiveEndpoint(final int id) {
+        return "localhost:" + port(id, 4);
+    }
+
     /** The member's own clients of its archive: the owner credential, as the engines' own clients present it. */
     AeronArchive.Context localArchive(final int id) {
         return new AeronArchive.Context()
@@ -314,6 +361,12 @@ final class ThreeMemberCluster implements AutoCloseable {
         n.releaseForClose = false;
         n.service = new CountingService(n.startGate);
         final File clusterDir = clusterDir(id);
+        n.service.stubSnapshots = stubSnapshots;
+        if (seedChecks) {
+            n.bootState = SeedFromPeer.checkBoot(clusterDir, id, 0);
+            n.service.seedClusterDir = clusterDir;
+            n.service.seedMemberId = id;
+        }
         final MediaDriver.Context driverContext = new MediaDriver.Context()
                 .aeronDirectoryName(aeronDir(id))
                 .threadingMode(ThreadingMode.SHARED)

@@ -328,12 +328,51 @@ public class JournalRetentionEvaluateTest {
                     JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
                 assertEquals(what, JournalReaderTool.EXIT_REFUSED, release(p, "bridge", 130));
                 assertEquals(120, JournalReaders.read(clusterDir, p.journal(), "bridge").record.releasedUpToJournalSeq);
-                // a set at the release clears it: the bound is what the reader applied
-                set(p, "bridge", 120);
+                // clear-release drops it and keeps what the reader applied: the bound is applied
+                assertEquals(what, 0, toolExit("clear-release", "--cluster-dir", clusterDir.getAbsolutePath(),
+                    "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason",
+                    "release was a mistake"));
+                final JournalReaders.Record kept = JournalReaders.read(clusterDir, p.journal(), "bridge").record;
+                assertEquals(what, 10, kept.appliedJournalSeq);
+                assertEquals(what, JournalReaders.NO_RELEASE, kept.releasedUpToJournalSeq);
                 final Report cleared = pass(p, mode, GENESIS);
                 assertEquals(what, State.VALID, cleared.evaluation.state);
-                assertEquals(what, 120, cleared.evaluation.safeSeq);
+                assertEquals(what, 10, cleared.evaluation.safeSeq);
             }
+        }
+    }
+
+    /**
+     * A release-forbidden reader is required: removed while another reader has a file, the journal holds (MISSING)
+     * and nothing is purged, whatever the required readers say; the tool refuses the removal once declared.
+     */
+    @Test
+    public void aRemovedForbiddenReaderHoldsAndPurgesNothing() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final JournalProfile p : PROFILES) {
+            fresh();
+            set(p, "bridge", 10);
+            set(p, "other", 150);
+            // before the first pass the tool cannot know, and removes
+            assertEquals(0, toolExit("remove", "--cluster-dir", clusterDir.getAbsolutePath(), "--genesis-id",
+                String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason", "gone"));
+            Report r = pass(p, Mode.READERS, GENESIS);
+            assertHolds(p.journal() + " removed", r, State.MISSING);
+            assertEquals("bridge", r.evaluation.subject);
+            assertTrue(r.evaluation.detail, r.evaluation.detail.contains("the release-forbidden reader bridge has no"
+                + " file"));
+            // set again; now declared, the tool refuses the removal and the file stays
+            set(p, "bridge", 10);
+            assertEquals(State.VALID, pass(p, Mode.REPORT, GENESIS).evaluation.state);
+            assertEquals(JournalReaderTool.EXIT_REFUSED, toolExit("remove", "--cluster-dir",
+                clusterDir.getAbsolutePath(), "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(),
+                "--reader", "bridge", "--reason", "gone"));
+            assertTrue(JournalReaders.read(clusterDir, p.journal(), "bridge").valid());
+            // a file deleted by hand holds the same way
+            Files.delete(JournalReaders.file(clusterDir, p.journal(), "bridge"));
+            r = pass(p, Mode.READERS, GENESIS);
+            assertHolds(p.journal() + " deleted by hand", r, State.MISSING);
+            assertEquals("bridge", r.evaluation.subject);
         }
     }
 

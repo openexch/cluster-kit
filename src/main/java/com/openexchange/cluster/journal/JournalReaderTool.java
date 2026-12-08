@@ -21,6 +21,7 @@ import java.util.function.LongSupplier;
  * set     --cluster-dir DIR --engine core|match --cluster-id N --genesis-id G --journal J --reader R
  *         --applied-journal-seq S --source NAME [--allow-lower]
  * release --cluster-dir DIR --genesis-id G --journal J --reader R --up-to-journal-seq S --reason TEXT
+ * clear-release --cluster-dir DIR --genesis-id G --journal J --reader R --reason TEXT
  * remove  --cluster-dir DIR --genesis-id G --journal J --reader R --reason TEXT
  * show    --cluster-dir DIR
  * </pre>
@@ -28,11 +29,13 @@ import java.util.function.LongSupplier;
  * <p>Registering a reader is its first {@code set} (the value 0 is legal), done before the reader first starts. A
  * reader with no file is not protected.</p>
  *
- * <p>{@code release} refuses (65) a reader the member's engine declared release-forbidden: the tool reads the
- * declaration the member writes on every retention pass ({@link JournalReaders#readReleaseForbidden}), and an invalid
- * declaration refuses every release of that journal. Before the member's first pass there is no declaration and the
- * tool cannot know; it says so, and the member's pass is the guard: a file of a release-forbidden reader that carries
- * any release holds the journal ({@link JournalRetention.State#RELEASE_FORBIDDEN}).</p>
+ * <p>{@code release} and {@code remove} refuse (65) a reader the member's engine declared release-forbidden: the tool
+ * reads the declaration the member writes on every retention pass ({@link JournalReaders#readReleaseForbidden}), and
+ * an invalid declaration refuses every release and removal of that journal. {@code clear-release} drops a reader's
+ * release and keeps its applied sequence exactly; it is the way out of a RELEASE_FORBIDDEN hold. Before the member's
+ * first pass there is no declaration and the tool cannot know; it says so, and the member's pass is the guard: a file
+ * of a release-forbidden reader that carries any release holds the journal
+ * ({@link JournalRetention.State#RELEASE_FORBIDDEN}), and so does a missing one (MISSING).</p>
  *
  * <p>Every value is a named flag with its unit in the name. A positional
  * argument, an unknown flag, a missing flag or a repeated flag is a usage error. Exit codes: 0 done, 64 usage,
@@ -51,6 +54,7 @@ public final class JournalReaderTool {
         "          --reader <r> --applied-journal-seq <s> --source <name> [--allow-lower]",
         "  release --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --up-to-journal-seq <s>",
         "          --reason <text>",
+        "  clear-release --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --reason <text>",
         "  remove  --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --reason <text>",
         "  show    --cluster-dir <dir>",
         "Exit codes: 0 done, 64 usage, 65 refused input, 1 I/O failure.");
@@ -99,6 +103,9 @@ public final class JournalReaderTool {
                         SOURCE), Set.of(ALLOW_LOWER)), out, err, clock);
                 case "release":
                     return release(flags(args, Set.of(CLUSTER_DIR, GENESIS_ID, JOURNAL, READER, UP_TO, REASON),
+                        Set.of()), out, err, clock);
+                case "clear-release":
+                    return clearRelease(flags(args, Set.of(CLUSTER_DIR, GENESIS_ID, JOURNAL, READER, REASON),
                         Set.of()), out, err, clock);
                 case "remove":
                     return remove(flags(args, Set.of(CLUSTER_DIR, GENESIS_ID, JOURNAL, READER, REASON), Set.of()),
@@ -260,22 +267,7 @@ public final class JournalReaderTool {
         final String journal = name(flags, JOURNAL);
         final String reader = name(flags, READER);
         final File dir = clusterDir(flags);
-        final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
-        if (!declared.absent() && !declared.valid()) {
-            throw new Stop(EXIT_REFUSED, "the release-forbidden declaration at "
-                + JournalReaders.releaseForbiddenFile(dir, journal) + " is invalid (" + declared.invalid() + "): no"
-                + " release of the " + journal + " journal until the member's next retention pass rewrites it");
-        }
-        if (declared.valid() && declared.readers().contains(reader)) {
-            throw new Stop(EXIT_REFUSED, "reader " + reader + " of the " + journal + " journal is release-forbidden"
-                + " on this member (declared by its engine): its records are purged only once it applied them, and a"
-                + " release would hold the journal");
-        }
-        if (declared.absent()) {
-            err.println(LOG + "no release-forbidden declaration at " + JournalReaders.releaseForbiddenFile(dir, journal)
-                + " (the member writes it on its first retention pass): this tool cannot tell whether reader " + reader
-                + " is release-forbidden; if it is, the member holds the " + journal + " journal on this release");
-        }
+        notForbidden(dir, journal, reader, "release", err);
         final JournalReaders.Record old = existingFor(dir, journal, reader, genesisId, "release");
         if (upTo <= old.appliedJournalSeq) {
             throw new Stop(EXIT_REFUSED, UP_TO + " " + upTo + " is not above the reader's applied journalSeq "
@@ -299,6 +291,63 @@ public final class JournalReaderTool {
         return EXIT_OK;
     }
 
+    /**
+     * Refuse (65) {@code command} on a reader the member declared release-forbidden, and on any reader of a journal
+     * whose declaration is invalid. Without a declaration the tool cannot know: it says so and goes on; the member's
+     * pass holds the journal (RELEASE_FORBIDDEN on a release, MISSING on a removal).
+     */
+    private static void notForbidden(final File dir, final String journal, final String reader, final String command,
+                                     final PrintStream err) {
+        final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
+        if (!declared.absent() && !declared.valid()) {
+            throw new Stop(EXIT_REFUSED, "the release-forbidden declaration at "
+                + JournalReaders.releaseForbiddenFile(dir, journal) + " is invalid (" + declared.invalid() + "): no "
+                + command + " in the " + journal + " journal until the member's next retention pass rewrites it");
+        }
+        if (declared.valid() && declared.readers().contains(reader)) {
+            throw new Stop(EXIT_REFUSED, "reader " + reader + " of the " + journal + " journal is release-forbidden"
+                + " on this member (declared by its engine): its records are purged only once it applied them; "
+                + command + " is refused");
+        }
+        if (declared.absent()) {
+            err.println(LOG + "no release-forbidden declaration at " + JournalReaders.releaseForbiddenFile(dir, journal)
+                + " (the member writes it on its first retention pass): this tool cannot tell whether reader " + reader
+                + " is release-forbidden; if it is, the member holds the " + journal + " journal after this "
+                + command);
+        }
+    }
+
+    /** Drop a reader's release; its applied journalSeq is kept exactly (never raised). */
+    private static int clearRelease(final Map<String, String> flags, final PrintStream out, final PrintStream err,
+                                    final LongSupplier clock) throws IOException {
+        final long genesisId = number(flags, GENESIS_ID);
+        final String reason = flags.get(REASON);
+        final String journal = name(flags, JOURNAL);
+        final String reader = name(flags, READER);
+        final File dir = clusterDir(flags);
+        if (reason.isEmpty()) {
+            throw new Stop(EXIT_REFUSED, REASON + " must not be empty");
+        }
+        final JournalReaders.Record old = existingFor(dir, journal, reader, genesisId, "clear-release");
+        if (!old.carriesRelease()) {
+            throw new Stop(EXIT_REFUSED, "reader " + reader + " of the " + journal + " journal carries no release:"
+                + " nothing to clear");
+        }
+        final JournalReaders.Record record = new JournalReaders.Record(old.engine, old.clusterId, old.genesisId,
+            old.journal, old.reader, old.appliedJournalSeq, JournalReaders.NO_RELEASE, "", next(old.seq),
+            clock.getAsLong(), old.source);
+        final String refusal = record.refusal();
+        if (refusal != null) {
+            throw new Stop(EXIT_REFUSED, refusal);
+        }
+        JournalReaders.write(dir, record);
+        err.println(LOG + "release of reader " + reader + " of the " + journal + " journal cleared by operator (was up"
+            + " to journalSeq " + old.releasedUpToJournalSeq + ", applied " + old.appliedJournalSeq + " kept): its"
+            + " records above " + old.appliedJournalSeq + " are held for it again; reason: " + reason);
+        out.println(LOG + "clear-release: " + record);
+        return EXIT_OK;
+    }
+
     private static int remove(final Map<String, String> flags, final PrintStream out, final PrintStream err)
         throws IOException {
         final long genesisId = number(flags, GENESIS_ID);
@@ -309,6 +358,7 @@ public final class JournalReaderTool {
         if (reason.isEmpty()) {
             throw new Stop(EXIT_REFUSED, REASON + " must not be empty");
         }
+        notForbidden(dir, journal, reader, "remove", err);
         final JournalReaders.Read read = JournalReaders.read(dir, journal, reader);
         if (read.absent()) {
             out.println(LOG + "remove: no reader file at " + JournalReaders.file(dir, journal, reader));

@@ -268,6 +268,48 @@ public class JournalReaderToolTest {
         assertEquals(err.toString(), 0, release(500, "projector is down"));
     }
 
+    /** remove refuses a release-forbidden reader (65) and leaves the file; other readers are removed as before. */
+    @Test
+    public void removeRefusesAReleaseForbiddenReader() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, set("order", "audit", 100));
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of("oe-projector"));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, run("remove", "--cluster-dir", dir, "--genesis-id", "17",
+            "--journal", "order", "--reader", "oe-projector", "--reason", "gone"));
+        assertTrue(err.toString(), err.toString().contains("is release-forbidden on this member"));
+        assertEquals(100, file("order", "oe-projector").appliedJournalSeq);
+        assertEquals(err.toString(), 0, run("remove", "--cluster-dir", dir, "--genesis-id", "17", "--journal",
+            "order", "--reader", "audit", "--reason", "audit retired"));
+        assertTrue(JournalReaders.read(clusterDir, "order", "audit").absent());
+    }
+
+    /** clear-release drops the release and keeps applied exactly, for any reader; it refuses when there is none. */
+    @Test
+    public void clearReleaseKeepsAppliedExactly() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, release(500, "projector is down"));
+        final long seq = file("order", "oe-projector").seq;
+        // works on a release-forbidden reader too: it is the way out of the hold
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of("oe-projector"));
+        final String[] clear = {"clear-release", "--cluster-dir", dir, "--genesis-id", "17", "--journal", "order",
+            "--reader", "oe-projector", "--reason", "projector is back"};
+        assertEquals(err.toString(), 0, run(clear));
+        assertTrue(err.toString(), err.toString().contains("release of reader oe-projector of the order journal"
+            + " cleared by operator (was up to journalSeq 500, applied 100 kept)"));
+        final JournalReaders.Record r = file("order", "oe-projector");
+        assertEquals(100, r.appliedJournalSeq);
+        assertEquals(JournalReaders.NO_RELEASE, r.releasedUpToJournalSeq);
+        assertEquals("", r.releaseReason);
+        assertEquals(seq + 1, r.seq);
+        assertEquals("nothing to clear", JournalReaderTool.EXIT_REFUSED, run(clear));
+        assertEquals("a reason is required", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir",
+            dir, "--genesis-id", "17", "--journal", "order", "--reader", "oe-projector", "--reason", ""));
+        assertEquals("a genesis mismatch", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir", dir,
+            "--genesis-id", "18", "--journal", "order", "--reader", "oe-projector", "--reason", "x"));
+        assertEquals("no file", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir", dir,
+            "--genesis-id", "17", "--journal", "order", "--reader", "nobody", "--reason", "x"));
+    }
+
     /** An invalid declaration refuses every release of its journal; no declaration is said and not refused. */
     @Test
     public void releaseWithAnInvalidOrNoDeclaration() throws Exception {

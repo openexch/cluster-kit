@@ -44,7 +44,7 @@ import java.util.function.Consumer;
  *   <tr><td>no recording of this genesis with bytes</td><td>NO_JOURNAL</td><td>none, nothing to do</td></tr>
  *   <tr><td>the member has no recorded genesis yet</td><td>UNBOUND</td><td>hold</td></tr>
  *   <tr><td>no reader file</td><td>NO_READERS</td><td>hold</td></tr>
- *   <tr><td>a required reader has no file</td><td>MISSING</td><td>hold</td></tr>
+ *   <tr><td>a required or release-forbidden reader has no file</td><td>MISSING</td><td>hold</td></tr>
  *   <tr><td>a reader file is invalid</td><td>INVALID</td><td>hold</td></tr>
  *   <tr><td>a reader file names another engine, cluster, genesis, journal or reader</td><td>FOREIGN</td><td>hold</td></tr>
  *   <tr><td>the file of a reader the engine declared release-forbidden carries a release</td><td>RELEASE_FORBIDDEN</td>
@@ -59,7 +59,9 @@ import java.util.function.Consumer;
  * <p>A release-forbidden reader ({@link Settings#releaseForbidden}) is one whose unapplied records must never be
  * purged by an operator's word: the matching engine's settlement reader, whose unapplied records are unsettled fills.
  * The engine declares it in code; no setting and no file can take it off the list. A file of such a reader that
- * carries any release, however it got there, holds the journal.</p>
+ * carries any release, however it got there, holds the journal, and so does a missing file of it (it is required
+ * whatever the setting says). {@link JournalReaderTool} {@code clear-release} drops the release and keeps the
+ * reader's applied sequence.</p>
  *
  * <h2>From {@code journalSeq} to bytes</h2>
  *
@@ -713,10 +715,17 @@ public final class JournalRetention {
         for (final JournalReaders.Entry e : readers) {
             present.add(e.name());
         }
-        for (final String required : new TreeSet<>(requiredReaders)) {
+        final boolean forbidOn = !Seams.releaseForbiddenOff;
+        // a release-forbidden reader is required whatever JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL> says: without
+        // its file the other readers' cursors would decide alone
+        final Set<String> mustHaveFile = new TreeSet<>(requiredReaders);
+        if (forbidOn) {
+            mustHaveFile.addAll(releaseForbidden);
+        }
+        for (final String required : mustHaveFile) {
             if (!present.contains(required) && !unconstrained) {
-                return Evaluation.hold(mode, State.MISSING, required, "the required reader " + required
-                    + " has no file");
+                return Evaluation.hold(mode, State.MISSING, required, (requiredReaders.contains(required)
+                    ? "the required reader " : "the release-forbidden reader ") + required + " has no file");
             }
         }
         for (final JournalReaders.Entry e : readers) {
@@ -735,7 +744,6 @@ public final class JournalRetention {
                     + " cluster_id=" + clusterId + " genesis_id=" + genesisId + " journal=" + journal);
             }
         }
-        final boolean forbidOn = !Seams.releaseForbiddenOff;
         for (final JournalReaders.Entry e : readers) {
             final JournalReaders.Record r = e.read().record;
             if (forbidOn && releaseForbidden.contains(e.name()) && r.carriesRelease()) {
@@ -753,6 +761,9 @@ public final class JournalRetention {
         long safeSeq = unconstrained ? tailSeq : Seams.minIsMax ? Long.MIN_VALUE : Long.MAX_VALUE;
         for (final JournalReaders.Entry e : readers) {
             final JournalReaders.Record r = e.read().record;
+            // a second layer behind the RELEASE_FORBIDDEN hold above: a forbidden reader that reaches this line carries
+            // no release, so its bound is its applied journalSeq either way; if that hold were ever lost, the
+            // forbidden reader's release still would not move the bound
             final long bound = forbidOn && releaseForbidden.contains(e.name()) ? r.appliedJournalSeq : r.bound();
             if (!Seams.aheadCheckOff && bound > tailSeq) {
                 return Evaluation.hold(mode, State.AHEAD, e.name(), "reader " + e.name() + " is at journalSeq "
@@ -1350,8 +1361,9 @@ public final class JournalRetention {
                 break;
             case RELEASE_FORBIDDEN:
                 err.accept(LOG + "CRITICAL: " + journal + " journal RELEASE_FORBIDDEN: " + e.detail + ". "
-                    + consequence + " A release of this reader is never honoured: a set at or above the released"
-                    + " journalSeq clears it, or remove the file and set the reader again.");
+                    + consequence + " A release of this reader is never honoured: clear it with JournalReaderTool"
+                    + " clear-release (the reader's applied journalSeq is kept), or it clears once the reader's"
+                    + " applied journalSeq reaches it.");
                 break;
             default:
                 break;

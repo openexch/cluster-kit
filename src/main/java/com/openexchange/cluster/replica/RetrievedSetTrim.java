@@ -49,7 +49,7 @@ public final class RetrievedSetTrim {
         this.keep = keep;
     }
 
-    /** The valid SNAPSHOT entries of the backup RecordingLog, newest position first (read side, as AH:148-155). */
+    /** The valid SNAPSHOT entries of the backup RecordingLog, newest position first (read side, as {@code ArchiveHousekeeping.purgeBelow} reads them). */
     static TreeMap<Long, List<RecordingLog.Entry>> sets(final File clusterDir) {
         final TreeMap<Long, List<RecordingLog.Entry>> byPosition = new TreeMap<>(java.util.Comparator.reverseOrder());
         if (!new File(clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {

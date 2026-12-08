@@ -773,6 +773,11 @@ public final class SnapshotLogPruner {
                 throw e; // stop() interrupted the read: a stop, not an unknown floor
             }
             reportDriverLoss(e);
+            if (LogExtent.isAuthenticationRejected(e)) {
+                return floorRefused("the archive of the leader (member " + leader.memberId + ") at "
+                    + leader.archiveEndpoint + " refused this member's read of its log start: "
+                    + LogExtent.describeFailure(e), snapshotPosition, ownStart);
+            }
             return floorUnknown("the log start of the leader (member " + leader.memberId + ") could not be read from"
                 + " its archive at " + leader.archiveEndpoint + ": " + e, snapshotPosition, ownStart, nowMs);
         }
@@ -836,6 +841,23 @@ public final class SnapshotLogPruner {
         floorUnknownSinceMs = -1;
         floorUnknownGivenUp = false;
         floorProblem = null;
+    }
+
+    /**
+     * The leader's archive refused this member's credential: a configuration error, not a leader that is away.
+     * Hold the whole log (0) with NO time or byte bound (the member wait is for a peer that may come back by itself;
+     * a wrong credential never does), and say so on every pass. The unknown-floor clock restarts, so a later
+     * unknown floor gets its full wait.
+     */
+    private long floorRefused(final String why, final long snapshotPosition, final long ownStart) {
+        floorUnknownSinceMs = -1;
+        floorUnknownGivenUp = false;
+        floorProblem = "retention floor refused: " + why;
+        lastWatermarkReport = "floor refused, holding: " + why;
+        System.err.println("[RETENTION] CRITICAL: holding the whole log (start " + ownStart + ", "
+            + (snapshotPosition - ownStart) + " bytes below the snapshot) with no bound until the credential is"
+            + " fixed: " + why);
+        return 0;
     }
 
     /**

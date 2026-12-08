@@ -40,7 +40,7 @@ import java.util.function.LongSupplier;
  *       skip-safe candidate, so with {@code previous-verified} the floor is the previous verified shadow's P_s.
  *       Guards: L known, a term entry in the backup RecordingLog, {@code scan.known()}, bootstrap done
  *       and not fenced. The purge point is {@code min(floor, newest retrieved member set)}, segment aligned; with no
- *       retrieved set nothing is purged (as {@code ArchiveHousekeeping.purgeBelow}, AH:177-181). Only the KEPT sets'
+ *       retrieved set nothing is purged (as {@code ArchiveHousekeeping.purgeBelow} with no valid snapshot). Only the KEPT sets'
  *       recordings are checked to resolve (the trimmed older sets are gone by design), so the replica does not
  *       call {@code ArchiveHousekeeping.purgeBelow}, whose safety net would report every trimmed set as CRITICAL.</li>
  *   <li>{@link RetrievedSetTrim}, and the orphan purge through it.</li>
@@ -488,7 +488,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         }
         final TreeMap<Long, List<RecordingLog.Entry>> sets = setsNow;
         if (sets.isEmpty()) {
-            refusedOnce("[REPLICA-HK] no retrieved member snapshot set yet: the log of L is not purged (AH:177-181)");
+            refusedOnce("[REPLICA-HK] no retrieved member snapshot set yet: the log of L is not purged (as ArchiveHousekeeping.purgeBelow with no valid snapshot)");
             return;
         }
         final long newestSet = sets.firstKey();

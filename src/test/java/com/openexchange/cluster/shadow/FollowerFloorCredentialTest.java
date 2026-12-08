@@ -27,11 +27,19 @@ public class FollowerFloorCredentialTest {
     private static final long POLL_MS = 100;
     private static final long RECHECK_MAX_MS = 400;
     private static final long LEADER_START = 4L * SEGMENT;
+    /** {@code [RETENTION] CRITICAL} refusal lines the pruner wrote in the current run. */
+    private static final java.util.concurrent.atomic.AtomicInteger CRITICAL_REFUSALS =
+            new java.util.concurrent.atomic.AtomicInteger();
 
-    /** The follower's log start after its pruner read the protected leader with {@code credentials}. */
-    private static String run(final CredentialsSupplier credentials, final long[] followerStart) throws Exception {
+    /**
+     * One follower pruner next to a protected leader archive (or, {@code leaderUp=false}, a port nobody answers on).
+     * {@code bounded}: the member wait is 1 ms and 1 byte, so an UNKNOWN floor gives up on its first pass.
+     * Returns the pruner's report after the first floor read, or after two re-checks when {@code rechecks}.
+     */
+    private static String run(final CredentialsSupplier credentials, final boolean leaderUp, final boolean bounded,
+                              final boolean rechecks, final long[] followerStart) throws Exception {
         final int leaderPort = PullRig.freeUdpPort();
-        try (FloorRig leader = new FloorRig(FloorRig.Service.STUB, leaderPort, true);
+        try (FloorRig leader = new FloorRig(FloorRig.Service.STUB, leaderUp ? leaderPort : 0, true);
              FloorRig follower = new FloorRig()) {
             leader.archive().purgeSegments(leader.logRecordingId, LEADER_START);
             assertEquals(LEADER_START, leader.logStart());
@@ -44,16 +52,46 @@ public class FollowerFloorCredentialTest {
                     follower.rig.fixture.aeron().countersReader(), 0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
                     1, "localhost:1", 0, "localhost:" + leaderPort, credentials, POLL_MS, RECHECK_MAX_MS, false);
+            if (bounded) {
+                pruner.retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, 1);
+            }
+            final java.io.PrintStream err = System.err;
+            CRITICAL_REFUSALS.set(0);
+            System.setErr(new java.io.PrintStream(new java.io.OutputStream() {
+                private final StringBuilder line = new StringBuilder();
+
+                @Override
+                public void write(final int b) {
+                    err.write(b);
+                    if (b == '\n') {
+                        final String l = line.toString();
+                        if (l.startsWith("[RETENTION] CRITICAL: holding the whole log")
+                                && l.contains("authentication rejected")) {
+                            CRITICAL_REFUSALS.incrementAndGet();
+                        }
+                        line.setLength(0);
+                    } else {
+                        line.append((char)b);
+                    }
+                }
+            }, true));
             pruner.start();
             try {
                 await(() -> pruner.lastWatermarkReport() != null, "the first floor read");
                 if (pruner.lastWatermarkReport().startsWith("follower floor=")) {
                     await(() -> follower.logStart() == LEADER_START, "the follower's purge to the leader's start");
+                } else if (pruner.lastWatermarkReport().startsWith("floor unknown, bound passed")) {
+                    await(() -> follower.logStart() > 0, "the follower's purge to its own snapshot");
+                }
+                if (rechecks) {
+                    // the re-check reads the floor again on its backoff: every read says CRITICAL again
+                    await(() -> CRITICAL_REFUSALS.get() >= 3, "three CRITICAL refusal lines (re-checks)");
                 }
                 followerStart[0] = follower.logStart();
-                return pruner.lastWatermarkReport();
+                return pruner.lastWatermarkReport() + " | lastError=" + pruner.lastError();
             } finally {
                 pruner.stop();
+                System.setErr(err);
             }
         }
     }
@@ -71,14 +109,32 @@ public class FollowerFloorCredentialTest {
     @Test
     public void theFollowerReadsAProtectedLeaderWithItsPeerCredential() throws Exception {
         final long[] start = {-1};
-        final String report = run(ArchiveCredentialsRig.PEER.supplier(), start);
-        assertTrue(report, report.equals("follower floor=" + LEADER_START + " leader=0"));
+        final String report = run(ArchiveCredentialsRig.PEER.supplier(), true, false, false, start);
+        assertTrue(report, report.startsWith("follower floor=" + LEADER_START + " leader=0"));
         assertEquals("the follower purged to the leader's log start", LEADER_START, start[0]);
+        ShadowRig.green("follower floor: read the protected leader with the REPLICA credential");
+    }
 
+    /**
+     * A refused credential is a configuration error: the follower holds its whole log past the member wait, on every
+     * pass, and names the rejection. The control: a leader that does not answer, under the same 1 ms / 1 byte member
+     * wait, is given up on and the follower purges to its own snapshot (the bound the refusal must not take).
+     */
+    @Test
+    public void aRefusedCredentialHoldsTheWholeLogWithNoBound() throws Exception {
         final long[] held = {-1};
-        final String refused = run(ArchiveCredentialsRig.WRONG_SECRET.supplier(), held);
-        assertTrue(refused, refused.startsWith("floor unknown, holding:") && refused.contains("could not be read"));
-        assertEquals("a refused read holds the follower's whole log", 0, held[0]);
-        ShadowRig.green("follower floor: read the protected leader with the REPLICA credential, refused without it");
+        final String refused = run(ArchiveCredentialsRig.WRONG_SECRET.supplier(), true, true, true, held);
+        assertTrue(refused, refused.startsWith("floor refused, holding:")
+                && refused.contains("authentication rejected") && refused.contains("localhost:")
+                && refused.contains("lastError=retention floor refused:"));
+        assertEquals("a refused read holds the follower's whole log past the member wait", 0, held[0]);
+        assertTrue("CRITICAL on every read: " + CRITICAL_REFUSALS.get(), CRITICAL_REFUSALS.get() >= 3);
+
+        final long[] givenUp = {-1};
+        final String down = run(ArchiveCredentialsRig.PEER.supplier(), false, true, false, givenUp);
+        assertTrue(down, down.startsWith("floor unknown, bound passed:") && !down.contains("authentication"));
+        assertTrue("control: an unknown floor past the same bound purges to the own snapshot", givenUp[0] > 0);
+        ShadowRig.green("follower floor: a refused credential held the whole log past the member wait ("
+                + "unknown floor control purged to " + givenUp[0] + ")");
     }
 }

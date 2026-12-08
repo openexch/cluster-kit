@@ -82,8 +82,15 @@ public class ArchiveClientCredentialsTest {
                 assertEquals(src.stop, extent.position);
             }
             // negative controls: the REPLICA key id with a wrong secret, and no credential at all
-            assertThrows("a wrong secret was admitted", RuntimeException.class, () -> AeronArchive.connect(
-                    peerContext(src, ArchiveCredentialsRig.WRONG_SECRET.supplier(), errors)).close());
+            final RuntimeException refused = assertThrows("a wrong secret was admitted", RuntimeException.class,
+                    () -> AeronArchive.connect(peerContext(src, ArchiveCredentialsRig.WRONG_SECRET.supplier(),
+                            errors)).close());
+            // what the follower floor and the catch-up watchdog log for it: a rejection, never a timeout
+            assertTrue(String.valueOf(refused), LogExtent.isAuthenticationRejected(refused));
+            assertTrue(LogExtent.describeFailure(refused).startsWith("authentication rejected"));
+            final RuntimeException timeout = new io.aeron.exceptions.TimeoutException("connect timed out");
+            assertFalse(LogExtent.isAuthenticationRejected(timeout));
+            assertEquals(String.valueOf(timeout), LogExtent.describeFailure(timeout));
             assertThrows("a session without a credential was admitted", RuntimeException.class,
                     () -> AeronArchive.connect(peerContext(src, new NullCredentialsSupplier(), errors)).close());
         }

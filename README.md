@@ -184,7 +184,11 @@ follower cannot reach the leader's archive) holds its whole log for the same
 wait, then logs a CRITICAL line and purges to its own snapshot again; while
 the floor is unknown the pruner's `lastError()` says so. The time half of
 the bound runs on the local clock and restarts when leadership moves; the byte
-half needs no clock.
+half needs no clock. A leader archive that REFUSES the follower's credential
+(`authentication rejected`) is a configuration error, not an unknown floor:
+the follower holds its whole log with no time or byte bound and logs a
+CRITICAL line naming the leader's archive on every read until the credential
+is fixed.
 
 ### Log retention and a copy off the cluster's hosts
 
@@ -304,7 +308,9 @@ CRITICAL catch-up watchdog: 3 catch-up attempt(s) in a row failed over 2006 ms: 
 A supervisor that restarts it gets the same exit again: the member is loud
 until it is reseeded. When the positions say the log is there, or the leader's
 archive cannot be read, the member does not exit; it logs what it found and
-checks again after the same number of further failures.
+checks again after the same number of further failures. A leader archive that
+refuses the member's credential is named as such (`CRITICAL ... authentication
+rejected`), never as a timeout.
 
 Both the pruner and the watchdogs open their own Aeron clients on the member's
 driver directory, so they behave the same with an embedded driver and an

@@ -469,6 +469,12 @@ public final class CatchupWatchdog {
                 }
                 return new Diagnosis(own, leaderId, extent.startPosition, null);
             } catch (final RuntimeException e) {
+                if (LogExtent.isAuthenticationRejected(e)) {
+                    // named as the configuration error it is (the watchdog's line carries it), never as a timeout
+                    return Diagnosis.unknown("CRITICAL: the archive of the leader (member " + leaderId + ") at "
+                            + leader.archiveEndpoint() + " refused this member's read of its log start: "
+                            + LogExtent.describeFailure(e));
+                }
                 return Diagnosis.unknown("the archive of the leader (member " + leaderId + ") at "
                         + leader.archiveEndpoint() + " did not answer: " + e);
             }

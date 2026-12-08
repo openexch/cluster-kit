@@ -745,7 +745,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         return null;
     }
 
-    /** L: the backup's last report, else the backup RecordingLog's last term (read side, as AH:148). */
+    /** L: the backup's last report, else the backup RecordingLog's last term (read side, as {@code ArchiveHousekeeping.purgeBelow} reads it). */
     long currentLogRecordingId() {
         final long reported = events.liveRecordingId();
         if (reported >= 0) {

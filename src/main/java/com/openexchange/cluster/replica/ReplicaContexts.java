@@ -182,9 +182,12 @@ public final class ReplicaContexts {
                 .localControlChannel(localControlChannel(c))
                 // replication into this archive: fixed p5, never used by the replica itself
                 .replicationChannel(transferChannel(c))
+                // the client this archive opens to a member archive when it replicates (the backup's snapshot
+                // retrieval falls back to it): a protected member archive admits it only with the REPLICA credential
                 .archiveClientContext(new AeronArchive.Context()
                         .controlResponseChannel(transferChannel(c))
-                        .controlResponseStreamId(ARCHIVE_CLIENT_RESPONSE_STREAM_ID))
+                        .controlResponseStreamId(ARCHIVE_CLIENT_RESPONSE_STREAM_ID)
+                        .credentialsSupplier(c.credentials))
                 .recordingEventsEnabled(false)
                 .threadingMode(ArchiveThreadingMode.SHARED)
                 .idleStrategySupplier(() -> idle(c))
@@ -207,12 +210,16 @@ public final class ReplicaContexts {
                 .controlResponseChannel(localControlChannel(c));
     }
 
-    /** The supplier side: the agent fills the request endpoint from the BackupResponse (CBA:578-592). */
+    /**
+     * The supplier side: the agent fills the request endpoint from the BackupResponse (CBA:578-592). It presents the
+     * REPLICA credential: the member archive it reaches (live log replay, snapshot retrieval) is protected.
+     */
     public static AeronArchive.Context clusterArchiveClient(final ReplicaConfig c) {
         return new AeronArchive.Context()
                 .aeronDirectoryName(c.aeronDir)
                 .controlRequestChannel("aeron:udp?endpoint=0.0.0.0:0")
-                .controlResponseChannel(transferChannel(c));
+                .controlResponseChannel(transferChannel(c))
+                .credentialsSupplier(c.credentials);
     }
 
     /**

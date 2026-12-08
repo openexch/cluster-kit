@@ -183,6 +183,40 @@ public final class LogExtent {
         return context;
     }
 
+    /**
+     * Whether {@code failure} (or a cause of it) is a peer archive refusing this client's credential: Aeron's
+     * {@code ArchiveException} with {@code AUTHENTICATION_REJECTED}, or an {@code AuthenticationException}. A
+     * refusal is a configuration error (a missing or wrong peer credential, or a key the peer's table lacks), never
+     * a peer that is merely unreachable.
+     */
+    public static boolean isAuthenticationRejected(final Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (t instanceof io.aeron.security.AuthenticationException) {
+                return true;
+            }
+            if (t instanceof io.aeron.archive.client.ArchiveException a
+                    && a.errorCode() == io.aeron.archive.client.ArchiveException.AUTHENTICATION_REJECTED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The log text of a failed read of a peer archive: an authentication rejection is named as one (with what to
+     * fix); anything else is the failure as it came. Aeron answers a refused credential with an explicit
+     * rejection, so a connect that only times out was not refused for its credential.
+     */
+    public static String describeFailure(final Throwable failure) {
+        if (isAuthenticationRejected(failure)) {
+            return "authentication rejected: the peer archive refused this member's credential (the host's peer"
+                    + " credential is wrong, of a class the archive does not admit, or not in the peer's key table);"
+                    + " a configuration error, not an unreachable peer";
+        }
+        return String.valueOf(failure);
+    }
+
     /** The host part of a {@code host:port} endpoint. */
     public static String hostOf(final String endpoint) {
         final int colon = endpoint.lastIndexOf(':');

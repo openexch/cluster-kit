@@ -4,6 +4,11 @@
 requires service application evidence and a live, active consensus module with
 its election closed. A role transition alone cannot establish readiness.
 
+Request shape: `/health`, `/ready` and `/metrics` answer only `GET` of exactly
+that path with no query and no body. Another method is 405 (`Allow: GET`),
+another path (`/healthz`, `/health/x`) is 404, a query (`/ready?verbose=1`, a
+bare `?` included) or a body is 400, and none of them reads the probe.
+
 `ConsensusReadiness` reads the already-open `ConsensusModule.Context`. In Aeron
 1.53.0, ordinary background work follows log application, but `idle()` can also
 reenter background work before a callback returns. Engines must suppress consensus

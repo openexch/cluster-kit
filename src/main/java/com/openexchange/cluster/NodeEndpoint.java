@@ -16,6 +16,10 @@ import java.util.function.Supplier;
  * {@code /ready} and {@code /metrics}. The first two end with the node's build
  * identity ({@link #withBuild}).
  *
+ * <p>Every route takes exactly its path and {@code GET}, with no request body; {@code /health}, {@code /ready} and
+ * {@code /metrics} take no query either ({@link ExactGet}). A {@link #jsonRoute} gets its query and must refuse a
+ * parameter it does not know.</p>
+ *
  * <p>They live in the node process because the node owns the facts. Deriving
  * health from outside meant reading another process's Aeron counters and
  * guessing, and guessing is how a dead node kept being reported as running.</p>
@@ -119,22 +123,25 @@ public final class NodeEndpoint {
     public void start(final int port) throws IOException {
         server = HttpServer.create(new InetSocketAddress(port), 0);
 
+        // Every route takes exactly its path, GET, no query and no body (ExactGet); anything else is refused before
+        // a probe is read.
+
         // 200 while the duty cycle is advancing. A failure here is a restart
         // request: the process is up but no longer doing its job.
-        server.createContext("/health", exchange -> {
+        ExactGet.route(server, "/health", exchange -> {
             final NodeReadiness.Probe p = probe.get();
             respond(exchange, p.live() ? 200 : 503, p.detail() + suffix());
         });
 
         // 200 only when this member can be counted on. A rolling restart waits
         // on this, so a false 200 costs quorum.
-        server.createContext("/ready", exchange -> {
+        ExactGet.route(server, "/ready", exchange -> {
             final NodeReadiness.Probe p = probe.get();
             respond(exchange, p.ready() ? 200 : 503, p.detail() + suffix());
         });
 
         if (metricsBody != null) {
-            server.createContext("/metrics", exchange -> {
+            ExactGet.route(server, "/metrics", exchange -> {
                 final byte[] body = metricsBody.get().getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set(
                     "Content-Type", "text/plain; version=0.0.4; charset=utf-8");
@@ -150,10 +157,12 @@ public final class NodeEndpoint {
             final Function<String, JsonReply> handler = route.getValue();
             server.createContext(path, exchange -> {
                 JsonReply reply;
-                if (!"GET".equals(exchange.getRequestMethod())) {
-                    reply = new JsonReply(405, "{\"error\":\"GET only\"}");
-                } else if (!path.equals(exchange.getRequestURI().getPath())) {
-                    reply = new JsonReply(404, "{\"error\":\"not found\"}");
+                // The route parses its own query (and refuses an unknown parameter); the gate does the rest.
+                final ExactGet.Refusal refused = ExactGet.refusal(exchange, path, true);
+                if (refused != null) {
+                    reply = new JsonReply(refused.status(), refused.status() == 405 ? "{\"error\":\"GET only\"}"
+                            : refused.status() == 404 ? "{\"error\":\"not found\"}"
+                            : "{\"error\":\"a request body is refused\"}");
                 } else {
                     try {
                         reply = handler.apply(exchange.getRequestURI().getRawQuery());
@@ -164,6 +173,9 @@ public final class NodeEndpoint {
                 final byte[] body = reply.body().getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
                 exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (reply.status() == 405) {
+                    exchange.getResponseHeaders().set("Allow", "GET");
+                }
                 exchange.sendResponseHeaders(reply.status(), body.length);
                 try (OutputStream out = exchange.getResponseBody()) {
                     out.write(body);

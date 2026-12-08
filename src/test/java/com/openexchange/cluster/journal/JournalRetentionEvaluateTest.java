@@ -33,6 +33,7 @@ import static org.junit.Assert.assertTrue;
 public class JournalRetentionEvaluateTest {
 
     private static final long GENESIS = JournalRig.GENESIS;
+    private static final long POLL_MS = 60_000;
     private static final int SEG = FakeJournalArchive.SEG;
 
     private File clusterDir;
@@ -57,7 +58,7 @@ public class JournalRetentionEvaluateTest {
 
     private JournalRetention retention(final JournalProfile profile, final Mode mode, final String... required) {
         return new JournalRetention(profile, clusterDir, "core", 0, mode, Set.of(required), releaseForbidden, 1L << 30,
-            3_600_000, SystemNanoClock.INSTANCE, out::add, err::add);
+            3_600_000, POLL_MS, SystemNanoClock.INSTANCE, out::add, err::add);
     }
 
     private Report pass(final JournalProfile profile, final Mode mode, final long genesis, final String... required) {
@@ -324,7 +325,7 @@ public class JournalRetentionEvaluateTest {
                     assertTrue(r.problem, r.problem.contains("RELEASE_FORBIDDEN"));
                 }
                 // the pass declared the reader: the tool now refuses, and the file keeps its release
-                assertEquals(new JournalReaders.Declaration(Set.of("bridge"), null),
+                assertEquals(new JournalReaders.Declaration(GENESIS, POLL_MS, now, Set.of("bridge"), null),
                     JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
                 assertEquals(what, JournalReaderTool.EXIT_REFUSED, release(p, "bridge", 130));
                 assertEquals(120, JournalReaders.read(clusterDir, p.journal(), "bridge").record.releasedUpToJournalSeq);
@@ -374,6 +375,57 @@ public class JournalRetentionEvaluateTest {
             assertHolds(p.journal() + " deleted by hand", r, State.MISSING);
             assertEquals("bridge", r.evaluation.subject);
         }
+    }
+
+    /**
+     * A release-forbidden reader's file left from another genesis holds the journal (FOREIGN); once the member's pass
+     * declared its genesis, the tool removes that file, the reader is set for this genesis and the pass is VALID.
+     */
+    @Test
+    public void aForbiddenReaderFileOfAnotherGenesisIsRemovedThenSet() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final JournalProfile p : PROFILES) {
+            final String what = p.journal();
+            fresh();
+            write(p, "bridge", new JournalReaders.Record("core", 0, GENESIS + 1, p.journal(), "bridge", 900, -1, "", 4,
+                now, "t"));
+            set(p, "other", 150);
+            now += 1; // the pass comes after the file was written
+            assertHolds(what + " foreign", pass(p, Mode.READERS, GENESIS), State.FOREIGN);
+            assertEquals(new JournalReaders.Declaration(GENESIS, POLL_MS, now, Set.of("bridge"), null),
+                JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
+            assertEquals(what, 0, toolExit("remove", "--cluster-dir", clusterDir.getAbsolutePath(), "--genesis-id",
+                String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason", "new genesis"));
+            assertTrue(what, JournalReaders.read(clusterDir, p.journal(), "bridge").absent());
+            assertHolds(what + " removed", pass(p, Mode.READERS, GENESIS), State.MISSING);
+            set(p, "bridge", 10);
+            final Report r = pass(p, Mode.READERS, GENESIS);
+            assertEquals(what, State.VALID, r.evaluation.state);
+            assertEquals(what, 10, r.evaluation.safeSeq);
+            // the file is of this genesis now: its removal is refused again
+            assertEquals(what, JournalReaderTool.EXIT_REFUSED, toolExit("remove", "--cluster-dir",
+                clusterDir.getAbsolutePath(), "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(),
+                "--reader", "bridge", "--reason", "gone"));
+            assertTrue(what, JournalReaders.read(clusterDir, p.journal(), "bridge").valid());
+        }
+    }
+
+    /** Every pass writes the declaration: a pass at G then one at G+1 with the same readers says G+1 and its time. */
+    @Test
+    public void everyPassRewritesTheDeclarationWithItsGenesis() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        set(JournalRig.ORDER, "bridge", 10);
+        pass(JournalRig.ORDER, Mode.READERS, GENESIS);
+        assertEquals(new JournalReaders.Declaration(GENESIS, POLL_MS, now, Set.of("bridge"), null),
+            JournalReaders.readReleaseForbidden(clusterDir, "order"));
+        now += 7;
+        pass(JournalRig.ORDER, Mode.READERS, GENESIS + 1);
+        assertEquals(new JournalReaders.Declaration(GENESIS + 1, POLL_MS, now, Set.of("bridge"), null),
+            JournalReaders.readReleaseForbidden(clusterDir, "order"));
+        now += 7;
+        pass(JournalRig.ORDER, Mode.OFF, GENESIS + 1);
+        assertEquals("the same genesis again: the time moves", now,
+            JournalReaders.readReleaseForbidden(clusterDir, "order").writtenAtEpochMs());
     }
 
     /** The control: with the rule off the same release purges records the forbidden reader never applied. */
@@ -613,7 +665,7 @@ public class JournalRetentionEvaluateTest {
     public void retainedBytesAndAStaleReaderAreAlarmsNotLimits() throws Exception {
         set(JournalRig.ORDER, "reader", 40);
         JournalRetention r = new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS, Set.of(),
-            Set.of(), 8L * SEG - 1, 1_000, SystemNanoClock.INSTANCE, out::add, err::add);
+            Set.of(), 8L * SEG - 1, 1_000, POLL_MS, SystemNanoClock.INSTANCE, out::add, err::add);
         now += 5_000; // the reader file is five seconds old, the stale bound is one
         final Report report = r.pass(archive, GENESIS, JournalRetention.OffBox.NONE, now,
             System.nanoTime() + 10_000_000_000L);
@@ -759,7 +811,7 @@ public class JournalRetentionEvaluateTest {
             }
         };
         final JournalRetention retention = new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS,
-            Set.of(), Set.of(), 1L << 30, 3_600_000, () -> clock[0], out::add, err::add);
+            Set.of(), Set.of(), 1L << 30, 3_600_000, POLL_MS, () -> clock[0], out::add, err::add);
         out.clear();
         err.clear();
         Report r = retention.pass(slow, GENESIS, JournalRetention.OffBox.NONE, now, deadline);

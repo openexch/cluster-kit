@@ -39,7 +39,9 @@ import java.util.function.LongSupplier;
  *
  * <p>The one {@code remove} of a release-forbidden reader that is done: its file is left from another genesis. The
  * file must be valid and carry a genesis id other than {@code --genesis-id}, and {@code --genesis-id} must be the
- * genesis the member recorded in its declaration (written by its last retention pass, 0 while it had none). Such a
+ * genesis the member recorded in its declaration (written by every retention pass, 0 while it had none), and that
+ * declaration must be fresh: written after the reader file's last write and within
+ * {@link JournalReaders#DECLARATION_FRESH_POLLS} of the member's pass intervals of now. Such a
  * file names none of this genesis' records; the member holds the journal on it (FOREIGN) until it is gone. A file of
  * this genesis, an invalid file and a missing file are still refused (65); an invalid one is deleted by hand.</p>
  *
@@ -115,7 +117,7 @@ public final class JournalReaderTool {
                         Set.of()), out, err, clock);
                 case "remove":
                     return remove(flags(args, Set.of(CLUSTER_DIR, GENESIS_ID, JOURNAL, READER, REASON), Set.of()),
-                        out, err);
+                        out, err, clock);
                 case "show":
                     return show(flags(args, Set.of(CLUSTER_DIR), Set.of()), out, err);
                 default:
@@ -356,8 +358,8 @@ public final class JournalReaderTool {
         return EXIT_OK;
     }
 
-    private static int remove(final Map<String, String> flags, final PrintStream out, final PrintStream err)
-        throws IOException {
+    private static int remove(final Map<String, String> flags, final PrintStream out, final PrintStream err,
+                              final LongSupplier clock) throws IOException {
         final long genesisId = number(flags, GENESIS_ID);
         final String reason = flags.get(REASON);
         final String journal = name(flags, JOURNAL);
@@ -368,7 +370,8 @@ public final class JournalReaderTool {
         }
         final JournalReaders.Declaration declared = JournalReaders.readReleaseForbidden(dir, journal);
         if (declared.valid() && declared.readers().contains(reader)) {
-            return removeForeignForbidden(dir, journal, reader, genesisId, declared, reason, out, err);
+            return removeForeignForbidden(dir, journal, reader, genesisId, declared, reason, out, err,
+                clock.getAsLong());
         }
         notForbidden(declared, dir, journal, reader, "remove", err);
         final JournalReaders.Read read = JournalReaders.read(dir, journal, reader);
@@ -390,12 +393,14 @@ public final class JournalReaderTool {
 
     /**
      * Remove the file of a release-forbidden reader only when it is left from another genesis: valid, its genesis id
-     * other than {@code genesisId}, and {@code genesisId} the genesis the member declared. Anything else is refused.
+     * other than {@code genesisId}, and {@code genesisId} the genesis the member declared in a fresh declaration
+     * (written after the file and within {@link JournalReaders#DECLARATION_FRESH_POLLS} pass intervals of
+     * {@code nowMs}). Anything else is refused.
      */
     private static int removeForeignForbidden(final File dir, final String journal, final String reader,
                                               final long genesisId, final JournalReaders.Declaration declared,
-                                              final String reason, final PrintStream out, final PrintStream err)
-        throws IOException {
+                                              final String reason, final PrintStream out, final PrintStream err,
+                                              final long nowMs) throws IOException {
         final Path file = JournalReaders.file(dir, journal, reader);
         final JournalReaders.Read read = JournalReaders.read(dir, journal, reader);
         final String refused = forbidden(journal, reader, "remove");
@@ -410,6 +415,14 @@ public final class JournalReaderTool {
         if (fileGenesis == genesisId) {
             throw new Stop(EXIT_REFUSED, refused + ": its file is of genesis " + fileGenesis + ", the one asked;"
                 + " only a file left from another genesis is removed");
+        }
+        final long declaredAt = declared.writtenAtEpochMs();
+        final long freshMs = JournalReaders.DECLARATION_FRESH_POLLS * declared.pollMs();
+        if (declaredAt <= read.record.writtenAtEpochMs || declaredAt > nowMs || nowMs - declaredAt > freshMs) {
+            throw new Stop(EXIT_REFUSED, refused + ": declaration stale, retry after the next pass (the declaration at "
+                + JournalReaders.releaseForbiddenFile(dir, journal) + " was written at " + declaredAt + " ms, the"
+                + " reader file at " + read.record.writtenAtEpochMs + " ms, now " + nowMs + " ms; it must be after the"
+                + " file and at most " + freshMs + " ms old)");
         }
         if (declared.genesisId() == 0) {
             throw new Stop(EXIT_REFUSED, refused + ": the member declared no genesis yet at "

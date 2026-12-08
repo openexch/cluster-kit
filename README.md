@@ -396,26 +396,35 @@ also required whatever `JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>` says: a
 missing file of it is `MISSING`. Each pass writes the declaration to
 `<clusterDir>/retention/journal-release-forbidden/<journal>` (format
 `journal-release-forbidden/2`, `journal`, `genesis_id` (the member's recorded
-genesis at that pass, 0 while it has none), `readers`, `sha256`), and
-`JournalReaderTool release` and `remove` refuse such a reader with exit 65; an
-invalid declaration refuses every release and removal in its journal. Before
-the member's first pass there is no declaration: the tool says it cannot tell
-and goes on, and the member's pass holds the journal.
+genesis at that pass, 0 while it has none), `poll_ms` (its pass interval),
+`written_at_epoch_ms` (the time of that pass), `readers`, `sha256`); every pass
+rewrites it. `JournalReaderTool release` and `remove` refuse such a reader with
+exit 65; an invalid declaration refuses every release and removal in its
+journal. Before the member's first pass there is no declaration: the tool says
+it cannot tell and goes on, and the member's pass holds the journal.
 
 The one `remove` of a release-forbidden reader that is done: its file is left
 from another genesis (`FOREIGN`). There `--genesis-id` is the member's current
 genesis, not the file's: the file must be valid, its `genesis_id` must differ
 from `--genesis-id`, and `--genesis-id` must equal the declaration's
-`genesis_id` (0 there means the member has not passed with a genesis yet:
-refused, retry after its next pass). The tool prints the reader, the journal,
-the file's genesis and the member's. A file of the current genesis, an invalid
-file and a missing file are still refused with 65.
+`genesis_id` (0 there means the member has not passed with a genesis yet).
+The declaration must be fresh: written after the reader file's last write
+(`written_at_epoch_ms` of both) and at most three `poll_ms` before the tool's
+clock; otherwise it is refused as "declaration stale, retry after the next
+pass". The tool prints the reader, the journal, the file's genesis and the
+member's. A file of the current genesis, an invalid file and a missing file
+are still refused with 65.
 
 Runbook, a release-forbidden reader's file left from an earlier genesis (the
 journal holds `FOREIGN` naming that reader): run `JournalReaderTool remove
---genesis-id <current genesis> --journal <j> --reader <r> --reason <text>`,
-then `set` the reader for the current genesis. If `remove` refuses because the
-file is invalid, check the file and delete it by hand, then `set`.
+--genesis-id <current genesis> --journal <j> --reader <r> --reason <text>`
+(on 65 "declaration stale", wait one pass interval and run it again), then
+`set` the reader for the current genesis to the journalSeq it has really
+applied in that genesis, 0 if none. Never carry the old file's
+`applied_journal_seq` over: it counts another genesis' records, and in this
+genesis it would let records the reader never applied be purged. If `remove`
+refuses because the file is invalid, check the file and delete it by hand,
+then `set` the same way.
 
 A purge removes whole segments. The first record at a segment base is read
 through a bounded replay, and the base qualifies when that record is a whole

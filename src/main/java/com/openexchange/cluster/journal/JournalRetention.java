@@ -860,6 +860,7 @@ public final class JournalRetention {
     private final Set<String> releaseForbidden;
     private final long alarmBytes;
     private final long staleMs;
+    private final long pollMs;
     private final NanoClock clock;
     private final Consumer<String> out;
     private final Consumer<String> err;
@@ -874,6 +875,7 @@ public final class JournalRetention {
      * @param releaseForbidden reader names the engine declared release-forbidden ({@link Settings#releaseForbidden})
      * @param alarmBytes      retained bytes above which a CRITICAL line is printed
      * @param staleMs         reader file age above which a CRITICAL line is printed
+     * @param pollMs          the member's pass interval, written into the release-forbidden declaration
      * @param clock           the clock of the pass deadline
      * @param out             where an informational line goes
      * @param err             where a CRITICAL line goes
@@ -881,7 +883,8 @@ public final class JournalRetention {
     public JournalRetention(final JournalProfile profile, final File clusterDir, final String engine,
                             final int clusterId, final Mode mode, final Set<String> requiredReaders,
                             final Set<String> releaseForbidden, final long alarmBytes, final long staleMs,
-                            final NanoClock clock, final Consumer<String> out, final Consumer<String> err) {
+                            final long pollMs, final NanoClock clock, final Consumer<String> out,
+                            final Consumer<String> err) {
         this.profile = Objects.requireNonNull(profile, "profile");
         this.clusterDir = Objects.requireNonNull(clusterDir, "clusterDir");
         if (!JournalReaders.ENGINE_CORE.equals(engine) && !JournalReaders.ENGINE_MATCH.equals(engine)) {
@@ -899,6 +902,10 @@ public final class JournalRetention {
         }
         this.alarmBytes = alarmBytes;
         this.staleMs = staleMs;
+        if (pollMs <= 0) {
+            throw new IllegalArgumentException("pollMs must be above 0, got " + pollMs);
+        }
+        this.pollMs = pollMs;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.out = Objects.requireNonNull(out, "out");
         this.err = Objects.requireNonNull(err, "err");
@@ -918,17 +925,15 @@ public final class JournalRetention {
 
     /**
      * Write what the engine declared release-forbidden for this journal, with the genesis id this member has
-     * recorded (0 while it has none), where {@link JournalReaderTool} reads it, when the file does not already say
-     * it. A failure is a CRITICAL line and nothing more: the tool then cannot refuse such a release, and the
-     * evaluation still holds the journal on one.
+     * recorded (0 while it has none), its pass interval and the time of this pass, where {@link JournalReaderTool}
+     * reads it. It is written on every pass: the tool takes its time as the proof that the genesis in it is the
+     * member's current one. A failure is a CRITICAL line and nothing more: the tool then cannot refuse such a
+     * release (and refuses a removal as stale), and the evaluation still holds the journal on one.
      */
-    private void declareReleaseForbidden(final long genesisId) {
+    private void declareReleaseForbidden(final long genesisId, final long nowMs) {
         final String journal = profile.journal();
         try {
-            final JournalReaders.Declaration now = JournalReaders.readReleaseForbidden(clusterDir, journal);
-            if (!now.valid() || now.genesisId() != genesisId || !now.readers().equals(releaseForbidden)) {
-                JournalReaders.writeReleaseForbidden(clusterDir, journal, genesisId, releaseForbidden);
-            }
+            JournalReaders.writeReleaseForbidden(clusterDir, journal, genesisId, pollMs, nowMs, releaseForbidden);
         } catch (final IOException | RuntimeException failed) {
             err.accept(LOG + "CRITICAL: the release-forbidden readers " + new TreeSet<>(releaseForbidden) + " of the "
                 + journal + " journal could not be written to "
@@ -992,7 +997,7 @@ public final class JournalRetention {
      */
     public Report pass(final Archive archive, final long genesisId, final OffBox offBox, final long nowMs,
                        final long deadlineNs) {
-        declareReleaseForbidden(genesisId);
+        declareReleaseForbidden(genesisId, nowMs);
         final List<Recording> listed = archive.list();
         final Set<Long> listedIds = new HashSet<>();
         long retained = 0;

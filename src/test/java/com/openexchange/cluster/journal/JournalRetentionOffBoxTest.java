@@ -71,7 +71,7 @@ public class JournalRetentionOffBoxTest {
         out.clear();
         err.clear();
         return new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS, Set.of(), Set.of(), 1L << 30,
-            3_600_000, SystemNanoClock.INSTANCE, out::add, err::add).pass(archive, GENESIS, offBox(mode), 1L,
+            3_600_000, 60_000, SystemNanoClock.INSTANCE, out::add, err::add).pass(archive, GENESIS, offBox(mode), 1L,
             System.nanoTime() + 10_000_000_000L);
     }
 
@@ -127,7 +127,7 @@ public class JournalRetentionOffBoxTest {
         assertTrue(archive.purges.isEmpty());
         // not wired at all under required: a hold, never "no bound"
         assertEquals(State.OFFBOX_HOLD, new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS,
-            Set.of(), Set.of(), 1L << 30, 3_600_000, SystemNanoClock.INSTANCE, out::add, err::add)
+            Set.of(), Set.of(), 1L << 30, 3_600_000, 60_000, SystemNanoClock.INSTANCE, out::add, err::add)
             .pass(archive, GENESIS,
             new OffBox(OffBoxWatermark.Mode.REQUIRED, null), 1L, System.nanoTime() + 10_000_000_000L)
             .evaluation.state);
@@ -153,7 +153,7 @@ public class JournalRetentionOffBoxTest {
         assertEquals(State.VALID, report.evaluation.state);
         assertEquals(6L * SEG, archive.start(2));
         assertEquals(State.VALID, new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS,
-            Set.of(), Set.of(), 1L << 30, 3_600_000, SystemNanoClock.INSTANCE, out::add, err::add)
+            Set.of(), Set.of(), 1L << 30, 3_600_000, 60_000, SystemNanoClock.INSTANCE, out::add, err::add)
             .pass(archive, GENESIS,
             OffBox.NONE, 1L, System.nanoTime() + 10_000_000_000L).evaluation.state);
     }
@@ -208,7 +208,7 @@ public class JournalRetentionOffBoxTest {
             }
         };
         final Report report = new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS, Set.of(),
-            Set.of(), 1L << 30, 3_600_000, SystemNanoClock.INSTANCE, out::add, err::add).pass(noLogPosition, GENESIS,
+            Set.of(), 1L << 30, 3_600_000, 60_000, SystemNanoClock.INSTANCE, out::add, err::add).pass(noLogPosition, GENESIS,
             offBox(OffBoxWatermark.Mode.REQUIRED), 1L, System.nanoTime() + 10_000_000_000L);
         assertEquals(State.VALID, report.evaluation.state);
         assertTrue("nothing qualifies without a log position: " + archive.purges, archive.purges.isEmpty());

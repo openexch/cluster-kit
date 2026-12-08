@@ -56,6 +56,13 @@ public class JournalReaderToolTest {
             "oe-projector", "--up-to-journal-seq", String.valueOf(upTo), "--reason", reason);
     }
 
+    /** The member's declaration as its pass writes it: one millisecond on, with a 60 s pass interval. */
+    private void declare(final String journal, final long genesis, final java.util.Set<String> readers)
+        throws java.io.IOException {
+        now += 1;
+        JournalReaders.writeReleaseForbidden(clusterDir, journal, genesis, 60_000, now, readers);
+    }
+
     private JournalReaders.Record file(final String journal, final String reader) {
         final JournalReaders.Read read = JournalReaders.read(clusterDir, journal, reader);
         assertTrue(String.valueOf(read.invalid), read.valid());
@@ -252,7 +259,7 @@ public class JournalReaderToolTest {
         assertEquals(0, set("order", "oe-projector", 100));
         assertEquals(0, set("order", "audit", 100));
         final byte[] before = Files.readAllBytes(JournalReaders.file(clusterDir, "order", "oe-projector"));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of("oe-projector"));
+        declare("order", 17, java.util.Set.of("oe-projector"));
         assertEquals(JournalReaderTool.EXIT_REFUSED, release(500, "projector is down"));
         assertTrue(err.toString(), err.toString().contains("refused: reader oe-projector of the order journal is"
             + " release-forbidden on this member"));
@@ -263,8 +270,8 @@ public class JournalReaderToolTest {
             "order", "--reader", "audit", "--up-to-journal-seq", "500", "--reason", "audit retired"));
         assertEquals(500, file("order", "audit").releasedUpToJournalSeq);
         // the declaration of another journal says nothing about this one
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of());
-        JournalReaders.writeReleaseForbidden(clusterDir, "money", 17, java.util.Set.of("oe-projector"));
+        declare("order", 17, java.util.Set.of());
+        declare("money", 17, java.util.Set.of("oe-projector"));
         assertEquals(err.toString(), 0, release(500, "projector is down"));
     }
 
@@ -273,7 +280,7 @@ public class JournalReaderToolTest {
     public void removeRefusesAReleaseForbiddenReader() throws Exception {
         assertEquals(0, set("order", "oe-projector", 100));
         assertEquals(0, set("order", "audit", 100));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of("oe-projector"));
+        declare("order", 17, java.util.Set.of("oe-projector"));
         assertEquals(JournalReaderTool.EXIT_REFUSED, run("remove", "--cluster-dir", dir, "--genesis-id", "17",
             "--journal", "order", "--reader", "oe-projector", "--reason", "gone"));
         assertTrue(err.toString(), err.toString().contains("is release-forbidden on this member"));
@@ -297,22 +304,22 @@ public class JournalReaderToolTest {
         assertEquals(0, set("order", "oe-projector", 100));
         final java.nio.file.Path file = JournalReaders.file(clusterDir, "order", "oe-projector");
         final byte[] before = Files.readAllBytes(file);
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of("oe-projector"));
+        declare("order", 17, java.util.Set.of("oe-projector"));
         assertEquals("a file of the asked genesis", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
         assertTrue(err.toString(), err.toString().contains("is release-forbidden on this member"));
         assertTrue(err.toString(), err.toString().contains("its file is of genesis 17, the one asked"));
         // the member moved to genesis 18; the file is still genesis 17's
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 18, java.util.Set.of("oe-projector"));
+        declare("order", 18, java.util.Set.of("oe-projector"));
         assertEquals("the file's own genesis is refused", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
         assertEquals("a genesis the member did not declare", JournalReaderTool.EXIT_REFUSED,
             remove("oe-projector", 19));
         assertTrue(err.toString(), err.toString().contains("--genesis-id 19 is not this member's genesis 18"));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 0, java.util.Set.of("oe-projector"));
+        declare("order", 0, java.util.Set.of("oe-projector"));
         assertEquals("no genesis declared yet", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 18));
         assertTrue(err.toString(), err.toString().contains("the member declared no genesis yet"));
         assertTrue("the file is not touched", java.util.Arrays.equals(before, Files.readAllBytes(file)));
 
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 18, java.util.Set.of("oe-projector"));
+        declare("order", 18, java.util.Set.of("oe-projector"));
         assertEquals(err.toString(), 0, remove("oe-projector", 18));
         assertTrue(err.toString(), err.toString().contains("removed the file of release-forbidden reader oe-projector"
             + " of the order journal left from genesis 17; this member's genesis is 18"));
@@ -326,13 +333,61 @@ public class JournalReaderToolTest {
         assertEquals(18, file("order", "oe-projector").genesisId);
     }
 
+    /**
+     * A stale declaration is no proof of the member's genesis: one written before the reader file (the member has not
+     * passed since; here it still says genesis 17 while the file is genesis 18's), or older than three pass
+     * intervals, refuses the removal and leaves the file.
+     */
+    @Test
+    public void removeOfAForbiddenReaderRefusesAStaleDeclaration() throws Exception {
+        declare("order", 17, java.util.Set.of("oe-projector"));
+        now += 1;
+        assertEquals(0, run("set", "--cluster-dir", dir, "--engine", "core", "--cluster-id", "0", "--genesis-id",
+            "18", "--journal", "order", "--reader", "oe-projector", "--applied-journal-seq", "5", "--source", "c"));
+        final java.nio.file.Path file = JournalReaders.file(clusterDir, "order", "oe-projector");
+        final byte[] before = Files.readAllBytes(file);
+        assertEquals("a declaration older than the file", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
+        assertTrue(err.toString(), err.toString().contains("declaration stale, retry after the next pass"));
+        assertTrue("the file is not touched", java.util.Arrays.equals(before, Files.readAllBytes(file)));
+        // the member passed at genesis 18 since; a removal at 17 now meets the same-genesis rule the other way round
+        declare("order", 18, java.util.Set.of("oe-projector"));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
+        assertTrue(err.toString(), err.toString().contains("--genesis-id 17 is not this member's genesis 18"));
+        // older than three pass intervals: stale again
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, 60_000, now + 1, java.util.Set.of("oe-projector"));
+        now += 1 + 3 * 60_000 + 1;
+        assertEquals("a declaration three intervals old", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
+        assertTrue(err.toString(), err.toString().contains("declaration stale, retry after the next pass"));
+        // written in the future of this clock: stale
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, 60_000, now + 10, java.util.Set.of("oe-projector"));
+        assertEquals("a declaration from the future", JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 17));
+        assertTrue(err.toString(), err.toString().contains("declaration stale, retry after the next pass"));
+        assertTrue("the file is not touched", java.util.Arrays.equals(before, Files.readAllBytes(file)));
+        // exactly three intervals old is still fresh
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, 60_000, now, java.util.Set.of("oe-projector"));
+        now += 3 * 60_000;
+        assertEquals(err.toString(), 0, remove("oe-projector", 17));
+        assertTrue(err.toString(), err.toString().contains("left from genesis 18; this member's genesis is 17"));
+    }
+
+    /** A declaration of genesis 0 is never a genesis to remove at, also when --genesis-id says 0. */
+    @Test
+    public void removeOfAForbiddenReaderRefusesDeclaredGenesisZero() throws Exception {
+        assertEquals(0, run("set", "--cluster-dir", dir, "--engine", "core", "--cluster-id", "0", "--genesis-id",
+            "18", "--journal", "order", "--reader", "oe-projector", "--applied-journal-seq", "5", "--source", "c"));
+        declare("order", 0, java.util.Set.of("oe-projector"));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 0));
+        assertTrue(err.toString(), err.toString().contains("the member declared no genesis yet"));
+        assertEquals(18, file("order", "oe-projector").genesisId);
+    }
+
     /** An invalid file of a release-forbidden reader is refused (65) and left for the operator to delete by hand. */
     @Test
     public void removeRefusesAnInvalidFileOfAForbiddenReader() throws Exception {
         assertEquals(0, set("order", "oe-projector", 100));
         final java.nio.file.Path file = JournalReaders.file(clusterDir, "order", "oe-projector");
         Files.write(file, "garbage\n".getBytes(StandardCharsets.US_ASCII));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 18, java.util.Set.of("oe-projector"));
+        declare("order", 18, java.util.Set.of("oe-projector"));
         assertEquals(JournalReaderTool.EXIT_REFUSED, remove("oe-projector", 18));
         assertTrue(err.toString(), err.toString().contains("is invalid"));
         assertTrue(err.toString(), err.toString().contains("deletes it by hand"));
@@ -343,7 +398,7 @@ public class JournalReaderToolTest {
     @Test
     public void removeOfANonForbiddenReaderIsUnchanged() throws Exception {
         assertEquals(0, set("order", "audit", 100));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 18, java.util.Set.of("oe-projector"));
+        declare("order", 18, java.util.Set.of("oe-projector"));
         assertEquals("the member's genesis is not the file's", JournalReaderTool.EXIT_REFUSED, remove("audit", 18));
         assertTrue(err.toString(), err.toString().contains("genesis mismatch: asked 18, the file has 17"));
         assertEquals(err.toString(), 0, remove("audit", 17));
@@ -357,7 +412,7 @@ public class JournalReaderToolTest {
         assertEquals(0, release(500, "projector is down"));
         final long seq = file("order", "oe-projector").seq;
         // works on a release-forbidden reader too: it is the way out of the hold
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of("oe-projector"));
+        declare("order", 17, java.util.Set.of("oe-projector"));
         final String[] clear = {"clear-release", "--cluster-dir", dir, "--genesis-id", "17", "--journal", "order",
             "--reader", "oe-projector", "--reason", "projector is back"};
         assertEquals(err.toString(), 0, run(clear));
@@ -386,10 +441,11 @@ public class JournalReaderToolTest {
             + JournalReaders.releaseForbiddenFile(clusterDir, "order") + " (the member writes it on its first retention"
             + " pass): this tool cannot tell whether reader oe-projector is release-forbidden"));
         assertEquals(0, set("order", "oe-projector", 500));
-        JournalReaders.writeReleaseForbidden(clusterDir, "order", 17, java.util.Set.of());
+        declare("order", 17, java.util.Set.of());
         final java.nio.file.Path declaration = JournalReaders.releaseForbiddenFile(clusterDir, "order");
         final String text = new String(Files.readAllBytes(declaration), StandardCharsets.US_ASCII);
-        assertTrue(text, text.startsWith("format=journal-release-forbidden/2\njournal=order\ngenesis_id=17\nreaders=none\nsha256="));
+        assertTrue(text, text.startsWith("format=journal-release-forbidden/2\njournal=order\ngenesis_id=17\npoll_ms=60000\n"
+            + "written_at_epoch_ms=" + now + "\nreaders=none\nsha256="));
         // one changed byte, the digest not recomputed: invalid
         Files.write(declaration, text.replace("readers=none", "readers=nonf").getBytes(StandardCharsets.US_ASCII));
         assertEquals(JournalReaderTool.EXIT_REFUSED, release(900, "projector is down"));

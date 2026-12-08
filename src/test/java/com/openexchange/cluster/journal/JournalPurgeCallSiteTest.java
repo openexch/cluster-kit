@@ -89,7 +89,7 @@ public class JournalPurgeCallSiteTest {
                     new PrintStream(new ByteArrayOutputStream()), new PrintStream(toolErr), () -> 1L));
                 final JournalAudit.Snapshot before = archive.snapshot();
                 new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, JournalRetention.Mode.READERS, Set.of(),
-                    Set.of(), 1L << 40, 3_600_000, SystemNanoClock.INSTANCE, l -> { }, l -> { })
+                    Set.of(), 1L << 40, 3_600_000, 60_000, SystemNanoClock.INSTANCE, l -> { }, l -> { })
                     .pass(archive, JournalRig.GENESIS, JournalRetention.OffBox.NONE, 1L,
                         System.nanoTime() + 10_000_000_000L);
                 for (final long purged : archive.purgedIds) {

@@ -495,23 +495,33 @@ public final class JournalReaders {
      * format=journal-release-forbidden/2
      * journal=settlement
      * genesis_id=17
+     * poll_ms=60000
+     * written_at_epoch_ms=1765000000000
      * readers=ct-bridge
      * sha256=...
      * </pre>
      *
      * <p>{@code genesis_id} is the genesis id the member had recorded at that pass, 0 while it had none; the tool
      * compares it with its {@code --genesis-id} before it removes a release-forbidden reader's file of another genesis.
+     * {@code poll_ms} is the member's pass interval and {@code written_at_epoch_ms} the time of the pass that wrote
+     * the file (every pass writes it); the tool takes the genesis as current only when that write is after the
+     * reader file's last write and within {@link #DECLARATION_FRESH_POLLS} pass intervals of its own clock.
      * {@code readers} is the sorted names separated by commas, or {@link #NO_READERS}.</p>
      */
     public static final String RELEASE_FORBIDDEN_DIRECTORY = "journal-release-forbidden";
     public static final String RELEASE_FORBIDDEN_FORMAT = "journal-release-forbidden/2";
-    private static final String[] DECLARATION_KEYS = {"format", "journal", "genesis_id", "readers", "sha256"};
+    private static final String[] DECLARATION_KEYS = {"format", "journal", "genesis_id", "poll_ms",
+        "written_at_epoch_ms", "readers", "sha256"};
+    /** A declaration older than this many pass intervals is stale for a removal. */
+    public static final long DECLARATION_FRESH_POLLS = 3;
 
     /**
      * One read of a declaration: absent, invalid (with the reason), or the declared readers with the genesis id the
-     * member had recorded when it wrote them (0 while it had none; 0 when absent or invalid).
+     * member had recorded when it wrote them (0 while it had none), its pass interval and the time of that pass (all
+     * three 0 when absent or invalid).
      */
-    public record Declaration(long genesisId, java.util.Set<String> readers, String invalid) {
+    public record Declaration(long genesisId, long pollMs, long writtenAtEpochMs, java.util.Set<String> readers,
+                              String invalid) {
         public boolean absent() {
             return readers == null && invalid == null;
         }
@@ -529,10 +539,13 @@ public final class JournalReaders {
         return clusterDir.toPath().resolve(DIRECTORY).resolve(RELEASE_FORBIDDEN_DIRECTORY).resolve(journal);
     }
 
-    static byte[] encodeDeclaration(final String journal, final long genesisId, final java.util.Set<String> readers) {
+    static byte[] encodeDeclaration(final String journal, final long genesisId, final long pollMs,
+                                    final long writtenAtEpochMs, final java.util.Set<String> readers) {
         final String body = "format=" + RELEASE_FORBIDDEN_FORMAT + "\n"
             + "journal=" + journal + "\n"
             + "genesis_id=" + genesisId + "\n"
+            + "poll_ms=" + pollMs + "\n"
+            + "written_at_epoch_ms=" + writtenAtEpochMs + "\n"
             + "readers=" + (readers.isEmpty() ? NO_READERS : String.join(",", new java.util.TreeSet<>(readers)))
             + "\n";
         final byte[] covered = body.getBytes(StandardCharsets.US_ASCII);
@@ -545,71 +558,85 @@ public final class JournalReaders {
         final byte[] bytes;
         try {
             if (Files.size(file) > MAX_FILE_BYTES) {
-                return new Declaration(0, null, "the file is larger than " + MAX_FILE_BYTES + " bytes");
+                return new Declaration(0, 0, 0, null, "the file is larger than " + MAX_FILE_BYTES + " bytes");
             }
             bytes = Files.readAllBytes(file);
         } catch (final NoSuchFileException absent) {
-            return new Declaration(0, null, null);
+            return new Declaration(0, 0, 0, null, null);
         } catch (final IOException e) {
-            return new Declaration(0, null, "the file could not be read: " + e);
+            return new Declaration(0, 0, 0, null, "the file could not be read: " + e);
         }
         for (final byte b : bytes) {
             if (b != '\n' && (b < 0x20 || b > 0x7e)) {
-                return new Declaration(0, null, "a byte outside printable ASCII");
+                return new Declaration(0, 0, 0, null, "a byte outside printable ASCII");
             }
         }
         if (bytes.length == 0 || bytes[bytes.length - 1] != '\n') {
-            return new Declaration(0, null, "the file does not end with a line end");
+            return new Declaration(0, 0, 0, null, "the file does not end with a line end");
         }
         final String text = new String(bytes, StandardCharsets.US_ASCII);
         final String[] lines = text.substring(0, text.length() - 1).split("\n", -1);
         if (lines.length != DECLARATION_KEYS.length) {
-            return new Declaration(0, null, "expected " + DECLARATION_KEYS.length + " lines, found " + lines.length);
+            return new Declaration(0, 0, 0, null, "expected " + DECLARATION_KEYS.length + " lines, found "
+                + lines.length);
         }
         final String[] values = new String[DECLARATION_KEYS.length];
         for (int i = 0; i < DECLARATION_KEYS.length; i++) {
             final String prefix = DECLARATION_KEYS[i] + "=";
             if (!lines[i].startsWith(prefix)) {
-                return new Declaration(0, null, "line " + (i + 1) + " must be the key " + DECLARATION_KEYS[i]);
+                return new Declaration(0, 0, 0, null, "line " + (i + 1) + " must be the key " + DECLARATION_KEYS[i]);
             }
             values[i] = lines[i].substring(prefix.length());
         }
         if (!RELEASE_FORBIDDEN_FORMAT.equals(values[0])) {
-            return new Declaration(0, null, "format must be " + RELEASE_FORBIDDEN_FORMAT + ", got '" + values[0] + "'");
+            return new Declaration(0, 0, 0, null, "format must be " + RELEASE_FORBIDDEN_FORMAT + ", got '" + values[0]
+                + "'");
         }
-        if (!sha256Hex(bytes, text.lastIndexOf("sha256=")).equals(values[4])) {
-            return new Declaration(0, null, "sha256 does not match the content");
+        if (!sha256Hex(bytes, text.lastIndexOf("sha256=")).equals(values[6])) {
+            return new Declaration(0, 0, 0, null, "sha256 does not match the content");
         }
         if (!journal.equals(values[1])) {
-            return new Declaration(0, null, "the file is for journal '" + values[1] + "'");
+            return new Declaration(0, 0, 0, null, "the file is for journal '" + values[1] + "'");
         }
         final long genesisId;
+        final long pollMs;
+        final long writtenAt;
         try {
             genesisId = number("genesis_id", values[2]);
+            pollMs = number("poll_ms", values[3]);
+            writtenAt = number("written_at_epoch_ms", values[4]);
         } catch (final IllegalArgumentException e) {
-            return new Declaration(0, null, e.getMessage());
+            return new Declaration(0, 0, 0, null, e.getMessage());
         }
         if (genesisId < 0) {
-            return new Declaration(0, null, "genesis_id must be 0 or above, got " + genesisId);
+            return new Declaration(0, 0, 0, null, "genesis_id must be 0 or above, got " + genesisId);
         }
-        if (NO_READERS.equals(values[3])) {
-            return new Declaration(genesisId, java.util.Set.of(), null);
+        if (pollMs <= 0) {
+            return new Declaration(0, 0, 0, null, "poll_ms must be above 0, got " + pollMs);
+        }
+        if (writtenAt < 0) {
+            return new Declaration(0, 0, 0, null, "written_at_epoch_ms must be 0 or above, got " + writtenAt);
+        }
+        if (NO_READERS.equals(values[5])) {
+            return new Declaration(genesisId, pollMs, writtenAt, java.util.Set.of(), null);
         }
         final java.util.Set<String> readers = new java.util.TreeSet<>();
-        for (final String name : values[3].split(",", -1)) {
+        for (final String name : values[5].split(",", -1)) {
             if (!validReaderName(name) || !readers.add(name)) {
-                return new Declaration(0, null, "readers must be distinct reader names separated by commas, or "
-                    + NO_READERS + ", got '" + values[3] + "'");
+                return new Declaration(0, 0, 0, null, "readers must be distinct reader names separated by commas, or "
+                    + NO_READERS + ", got '" + values[5] + "'");
             }
         }
-        return new Declaration(genesisId, java.util.Collections.unmodifiableSet(readers), null);
+        return new Declaration(genesisId, pollMs, writtenAt, java.util.Collections.unmodifiableSet(readers), null);
     }
 
     /** Replace the declaration of one journal (temp file, fsync, atomic rename, fsync of the directory). */
     static void writeReleaseForbidden(final File clusterDir, final String journal, final long genesisId,
+                                      final long pollMs, final long writtenAtEpochMs,
                                       final java.util.Set<String> readers) throws IOException {
-        if (genesisId < 0) {
-            throw new IllegalArgumentException("genesis id must be 0 or above, got " + genesisId);
+        if (genesisId < 0 || pollMs <= 0 || writtenAtEpochMs < 0) {
+            throw new IllegalArgumentException("genesis id and written time must be 0 or above and poll ms above 0,"
+                + " got " + genesisId + ", " + writtenAtEpochMs + " and " + pollMs);
         }
         for (final String reader : readers) {
             if (!validReaderName(reader)) {
@@ -622,7 +649,8 @@ public final class JournalReaders {
         final Path temp = dir.resolve(journal + TEMP_SUFFIX);
         try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
             StandardOpenOption.TRUNCATE_EXISTING)) {
-            final ByteBuffer bytes = ByteBuffer.wrap(encodeDeclaration(journal, genesisId, readers));
+            final ByteBuffer bytes = ByteBuffer.wrap(encodeDeclaration(journal, genesisId, pollMs, writtenAtEpochMs,
+                readers));
             while (bytes.hasRemaining()) {
                 channel.write(bytes);
             }

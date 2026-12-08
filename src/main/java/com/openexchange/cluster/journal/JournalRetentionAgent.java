@@ -166,7 +166,7 @@ public final class JournalRetentionAgent {
             final JournalRetention.Mode mode = settings.mode(profile.journal());
             retentions.add(new JournalRetention(profile, clusterDir, engine, clusterId, mode,
                 settings.requiredReaders(profile.journal()), settings.releaseForbiddenReaders(profile.journal()),
-                settings.alarmBytes(), settings.staleMs(), clock, out, err));
+                settings.alarmBytes(), settings.staleMs(), settings.pollMs(), clock, out, err));
             status.put(profile.journal(), new Status(profile.journal(), mode, null, 0, 0, nowMs, 0, null));
         }
     }

@@ -72,6 +72,11 @@ public final class TestSettings {
      * value and expect the refusal. The member's other settings come from the test launcher (surefire).
      */
     public static EngineLifecycle installMember(final String name) {
+        return withLifecycleSettings(() -> EngineLifecycle.installMember(name, line -> { }, line -> { }));
+    }
+
+    /** Runs {@code call} with the lifecycle settings a test did not set itself put at this fixture's values. */
+    public static <T> T withLifecycleSettings(final java.util.function.Supplier<T> call) {
         final java.util.Map<String, Long> lifecycle = new java.util.LinkedHashMap<>();
         lifecycle.put(EngineLifecycle.SHUTDOWN_TIMEOUT_PROP, SHUTDOWN_TIMEOUT_MS);
         lifecycle.put(EngineLifecycle.FATAL_EXIT_GRACE_PROP, FATAL_EXIT_GRACE_MS);
@@ -90,7 +95,7 @@ public final class TestSettings {
             }
         }
         try {
-            return EngineLifecycle.installMember(name, line -> { }, line -> { });
+            return call.get();
         } finally {
             set.forEach(System::clearProperty);
         }

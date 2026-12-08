@@ -277,6 +277,46 @@ public class OffBoxWatermarkEvaluateTest {
         assertEquals(State.OFF.code(), OffBoxWatermark.Gauge.STATE.read(null));
     }
 
+    /**
+     * A member with the off-box watermark and no retention floor wired still needs the re-check bound: wiring the
+     * watermark reads {@code RETENTION_RECHECK_MAX_MS}, refuses it unset or out of range, and leaves a bound that is
+     * already set alone.
+     */
+    @Test
+    public void wiringTheWatermarkAloneReadsTheRecheckBound() {
+        if (System.getenv(SnapshotLogPruner.RECHECK_MAX_MS_ENV) != null) {
+            return; // the environment wins over the property
+        }
+        final OffBoxWatermark w = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.REQUIRED, 10_000,
+                60_000);
+        final String before = System.getProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP);
+        try {
+            System.setProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP, "1234");
+            assertEquals(1234, pruner().offBoxWatermark(w).recheckMaxMs());
+            System.clearProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP);
+            assertEquals("RETENTION_RECHECK_MAX_MS (or -Dretention.recheck.max.ms) is required: a number in"
+                    + " 1000..3600000", org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                            () -> pruner().offBoxWatermark(w)).getMessage());
+            assertEquals("a bound already set is not read again", 500,
+                    pruner().recheckMaxMs(500).offBoxWatermark(w).recheckMaxMs());
+            System.setProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP, "999");
+            final String low = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                    () -> pruner().offBoxWatermark(w)).getMessage();
+            assertEquals("retention.recheck.max.ms must be 1000..3600000, got '999'", low);
+        } finally {
+            if (before == null) {
+                System.clearProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP);
+            } else {
+                System.setProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP, before);
+            }
+        }
+    }
+
+    /** A pruner with nothing wired: the constructor only stores its arguments. */
+    private SnapshotLogPruner pruner() {
+        return new SnapshotLogPruner(clusterDir, null, null, 0, () -> true);
+    }
+
     @Test
     public void settingsAreParsedAndRefused() throws Exception {
         for (final String unset : new String[] {null, ""}) {

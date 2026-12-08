@@ -294,6 +294,13 @@ public final class EngineLifecycle {
 
     private static EngineLifecycle register(final String name, final Consumer<String> info,
                                             final java.util.function.Supplier<EngineLifecycle> fromSettings) {
+        return register(name, info, fromSettings, Runtime.getRuntime()::addShutdownHook);
+    }
+
+    /** As above with the hook registry given (tests: a refusal must register nothing). */
+    static EngineLifecycle register(final String name, final Consumer<String> info,
+                                    final java.util.function.Supplier<EngineLifecycle> fromSettings,
+                                    final Consumer<Thread> shutdownHooks) {
         java.util.Objects.requireNonNull(info, "info");
         final EngineLifecycle lifecycle;
         try {
@@ -302,12 +309,12 @@ public final class EngineLifecycle {
             throw new Refused(refused.getMessage(), refused);
         }
         lifecycle.infoLog(info);
-        Runtime.getRuntime().addShutdownHook(new Thread(lifecycle::onJvmShutdown, name + "-shutdown"));
+        shutdownHooks.accept(new Thread(lifecycle::onJvmShutdown, name + "-shutdown"));
         return lifecycle;
     }
 
     /** Every member setting, parsed and checked, before anything is registered: a refusal is an IAE. */
-    private static EngineLifecycle memberFromSettings(final String name, final Consumer<String> log) {
+    static EngineLifecycle memberFromSettings(final String name, final Consumer<String> log) {
         final long shutdownMs = shutdownTimeoutMs();
         final long graceMs = fatalExitGraceMs();
         driverWaitMs();

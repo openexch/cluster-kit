@@ -388,6 +388,7 @@ public class ReplicaProcessSmokeTest {
                 .replicaAddress("localhost")
                 .portBase(base)
                 .portStride(100)
+                .driverMode(ReplicaConfig.DriverMode.EMBEDDED)
                 .slot(3)
                 .baseDir(new File(dir, "replica"))
                 .aeronDir(new File(dir, "replica-driver").getAbsolutePath())

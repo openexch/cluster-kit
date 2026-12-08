@@ -29,29 +29,9 @@ public class ReplicaContextsTest {
     }
 
     static ReplicaConfig.Builder base() {
-        return ReplicaConfig.builder()
-                .archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
-                .clusterTime(com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS))
-                .driverClientLivenessMs(com.openexchange.cluster.TestSettings.DRIVER_CLIENT_LIVENESS_MS)
-                .driverPublicationUnblockMs(com.openexchange.cluster.TestSettings.DRIVER_PUBLICATION_UNBLOCK_MS)
-                .memberHosts(List.of("10.0.0.1", "10.0.0.2", "10.0.0.3"))
-                .replicaAddress("10.0.0.9")
-                .portBase(9300)
-                .portStride(100)
-                .slot(3)
-                .baseDir(new File("/var/lib/core-replica3"))
-                .aeronDir("/dev/shm/aeron-core-replica3-driver")
-                .engineId(1)
-                .nodePort(9703)
-                .credentials(new NullCredentialsSupplier());
+        return copyBase(ReplicaConfig.builder()).portStride(100).driverMode(ReplicaConfig.DriverMode.EMBEDDED);
     }
 
-    /**
-     * External-driver control: the embedded driver on a directory a live driver owns (an operator's
-     * {@code TRANSPORT_DRIVER_MODE=embedded} with the aeronmd's {@code AERON_DIR}) is refused by the embedded launch's
-     * own {@code ActiveDriverException}, and the live driver keeps its CnC: never a silent take-over of a shared
-     * driver directory (the {@code dirDeleteOnStart(true)} context deleted it without a check, MD:488).
-     */
     /** With the embedded driver the client liveness and the publication unblock have no default. */
     @Test
     public void theEmbeddedDriverTimeoutsAreRequired() {
@@ -65,6 +45,67 @@ public class ReplicaContextsTest {
                 + " above the client liveness)", unblock.getMessage());
     }
 
+    /** The port stride and the driver mode have no default: an unset one is refused. */
+    @Test
+    public void theStrideAndTheDriverModeAreRequired() {
+        final IllegalArgumentException stride = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> copyBase(ReplicaConfig.builder()).driverMode(ReplicaConfig.DriverMode.EMBEDDED).build());
+        assertEquals("CLUSTER_PORT_STRIDE is required: 0 when each member has its own host, the co-located stride"
+                + " otherwise; it has no default", stride.getMessage());
+        final IllegalArgumentException mode = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> copyBase(ReplicaConfig.builder()).portStride(100).build());
+        assertEquals("TRANSPORT_DRIVER_MODE is required (EMBEDDED or EXTERNAL); it has no default", mode.getMessage());
+        assertEquals(0, base().portStride(0).build().portStride);
+    }
+
+    /** Everything {@link #base()} sets except the stride and the driver mode. */
+    private static ReplicaConfig.Builder copyBase(final ReplicaConfig.Builder b) {
+        return b.archiveDurability(new com.openexchange.cluster.ArchiveDurability(0, com.openexchange.cluster.ArchiveDurability.Verify.RECENT, 2, 1L << 30))
+                .clusterTime(com.openexchange.cluster.time.ClusterTime.of(java.util.concurrent.TimeUnit.MILLISECONDS))
+                .driverClientLivenessMs(com.openexchange.cluster.TestSettings.DRIVER_CLIENT_LIVENESS_MS)
+                .driverPublicationUnblockMs(com.openexchange.cluster.TestSettings.DRIVER_PUBLICATION_UNBLOCK_MS)
+                .memberHosts(List.of("10.0.0.1", "10.0.0.2", "10.0.0.3"))
+                .replicaAddress("10.0.0.9")
+                .portBase(9300)
+                .slot(3)
+                .baseDir(new File("/var/lib/core-replica3"))
+                .aeronDir("/dev/shm/aeron-core-replica3-driver")
+                .engineId(1)
+                .nodePort(9703)
+                .credentials(new NullCredentialsSupplier());
+    }
+
+    /**
+     * The external driver needs neither timeout, but one that is set is range-checked all the same: a set-but-invalid
+     * value is refused in any mode.
+     */
+    @Test
+    public void aSetDriverTimeoutIsRangeCheckedInAnyMode() {
+        base().driverMode(ReplicaConfig.DriverMode.EXTERNAL).driverClientLivenessMs(0).driverPublicationUnblockMs(0)
+                .build();
+        assertEquals("TRANSPORT_DRIVER_CLIENT_LIVENESS_MS must be 1000..600000 ms: 999",
+                org.junit.Assert.assertThrows(IllegalArgumentException.class, () -> base()
+                        .driverMode(ReplicaConfig.DriverMode.EXTERNAL).driverClientLivenessMs(999)
+                        .driverPublicationUnblockMs(0).build()).getMessage());
+        assertEquals("TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS must be 2000..1200000 ms: -1",
+                org.junit.Assert.assertThrows(IllegalArgumentException.class, () -> base()
+                        .driverMode(ReplicaConfig.DriverMode.EXTERNAL).driverClientLivenessMs(0)
+                        .driverPublicationUnblockMs(-1).build()).getMessage());
+        assertEquals("TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS 5000 must exceed TRANSPORT_DRIVER_CLIENT_LIVENESS_MS 5000"
+                + " (Aeron refuses the driver otherwise)",
+                org.junit.Assert.assertThrows(IllegalArgumentException.class, () -> base()
+                        .driverMode(ReplicaConfig.DriverMode.EXTERNAL).driverClientLivenessMs(5_000)
+                        .driverPublicationUnblockMs(5_000).build()).getMessage());
+        base().driverMode(ReplicaConfig.DriverMode.EXTERNAL).driverClientLivenessMs(5_000).driverPublicationUnblockMs(0)
+                .build();
+    }
+
+    /**
+     * External-driver control: the embedded driver on a directory a live driver owns (an operator's
+     * {@code TRANSPORT_DRIVER_MODE=embedded} with the aeronmd's {@code AERON_DIR}) is refused by the embedded launch's
+     * own {@code ActiveDriverException}, and the live driver keeps its CnC: never a silent take-over of a shared
+     * driver directory (the {@code dirDeleteOnStart(true)} context deleted it without a check, MD:488).
+     */
     @Test(timeout = 60_000)
     public void theEmbeddedDriverRefusesADirectoryALiveDriverOwns() throws Exception {
         final File dir = java.nio.file.Files.createTempDirectory("replica-embedded-on-live-dir-").toFile();

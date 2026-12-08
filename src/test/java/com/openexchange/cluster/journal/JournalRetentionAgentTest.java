@@ -343,12 +343,27 @@ public class JournalRetentionAgentTest {
             {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", " ", "JOURNAL_RETENTION_REQUIRED_READERS_MONEY is required"},
             {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "none,audit",
                 "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: none stands alone"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "none,x",
+                "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: none stands alone, got 'none,x'"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "NONE",
+                "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: the keyword is none in lower case; 'NONE' is neither"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "None",
+                "JOURNAL_RETENTION_REQUIRED_READERS_MONEY: the keyword is none in lower case; 'None' is neither"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "audit, NONE",
+                "JOURNAL_RETENTION_REQUIRED_READERS_MONEY: the keyword is none in lower case; 'NONE' is neither"},
         }) {
             final String message = assertThrows(bad[0] + "=" + bad[1], IllegalArgumentException.class,
                 () -> settings(Map.of(bad[0], bad[1]))).getMessage();
             assertTrue(message, message.contains(bad[2]));
         }
         assertThrows("a journal nobody read settings for", IllegalArgumentException.class, () -> d.mode("me"));
+        assertEquals("no settings were read for journal 'me'", assertThrows("required readers of an unread journal",
+            IllegalArgumentException.class, () -> d.requiredReaders("me")).getMessage());
+        final Settings padded = settings(Map.of("JOURNAL_RETENTION_REQUIRED_READERS_ORDER", " none "));
+        assertEquals(Set.of(), padded.requiredReaders("order"));
+        assertTrue(padded.toString(), padded.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_ORDER=none "));
+        assertTrue(padded.toString(), padded.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_MONEY=none "));
+        assertTrue(s.toString(), s.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_ORDER=audit,oe-projector "));
     }
 
     private static boolean threadAlive() {

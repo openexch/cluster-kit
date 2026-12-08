@@ -314,6 +314,53 @@ public class EngineLifecycleTest {
                 () -> notMember.watchQuorum(() -> 0, () -> 0));
         assertTrue(e.getMessage(), e.getMessage().contains("a member calls installMember"));
         assertTrue("nothing armed", notMember.rejoinWatchdog() == null);
+        final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context();
+        for (final org.junit.function.ThrowingRunnable call : new org.junit.function.ThrowingRunnable[] {
+            () -> notMember.watchQuorum(context), () -> notMember.watchQuorum(context, null)}) {
+            final IllegalStateException c = assertThrows(IllegalStateException.class, call);
+            assertTrue(c.getMessage(), c.getMessage().contains("a member calls installMember"));
+        }
+        assertEquals("nothing armed", null, notMember.rejoinWatchdog());
+        assertEquals("nothing armed", null, notMember.catchupWatchdog());
+    }
+
+    /**
+     * A refused setting registers nothing: no shutdown hook reaches the registry and no thread starts. The control
+     * passes a lifecycle through the same registration and sees its one hook.
+     */
+    @Test
+    public void aRefusalRegistersNothing() {
+        if (System.getenv(PeerReachability.PROBE_STREAM_ID_ENV) != null) {
+            return; // the environment wins over the property
+        }
+        final List<Thread> hooks = new CopyOnWriteArrayList<>();
+        final java.util.Set<Thread> before = Thread.getAllStackTraces().keySet();
+        final String probe = System.getProperty(PeerReachability.PROBE_STREAM_ID_PROP);
+        System.setProperty(PeerReachability.PROBE_STREAM_ID_PROP, "0");
+        try {
+            final EngineLifecycle.Refused e = assertThrows(EngineLifecycle.Refused.class,
+                    () -> TestSettings.withLifecycleSettings(() -> EngineLifecycle.register("refused-node", line -> { },
+                            () -> EngineLifecycle.memberFromSettings("refused-node", line -> { }), hooks::add)));
+            assertEquals(EngineLifecycle.EXIT_CONFIG, e.exitCode());
+            assertTrue(e.getMessage(), e.getMessage().startsWith(
+                    "[LIFECYCLE] REFUSED " + PeerReachability.PROBE_STREAM_ID_PROP + " must"));
+        } finally {
+            if (probe == null) {
+                System.clearProperty(PeerReachability.PROBE_STREAM_ID_PROP);
+            } else {
+                System.setProperty(PeerReachability.PROBE_STREAM_ID_PROP, probe);
+            }
+        }
+        assertTrue("no hook registered: " + hooks, hooks.isEmpty());
+        final List<String> started = Thread.getAllStackTraces().keySet().stream().filter(t -> !before.contains(t))
+                .map(Thread::getName).filter(n -> n.startsWith("refused-node")).toList();
+        assertTrue("no thread started: " + started, started.isEmpty());
+        final EngineLifecycle control = EngineLifecycle.register("control-node", line -> { },
+                () -> TestSettings.member("control-node", logs::add, halts::add, 1_000, 50), hooks::add);
+        assertEquals("the control registers its hook", 1, hooks.size());
+        assertEquals("control-node-shutdown", hooks.get(0).getName());
+        assertFalse("a hook is registered, never started", hooks.get(0).isAlive());
+        assertTrue(control != null);
     }
 
     /** A rejoin wait no longer than the peer window would restart the survivor of a quorum loss once. */

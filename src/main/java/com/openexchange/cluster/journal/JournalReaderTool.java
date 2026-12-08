@@ -166,9 +166,9 @@ public final class JournalReaderTool {
     /** The journal and reader names of a command, checked as names (a path can never leave the reader directory). */
     private static String name(final Map<String, String> flags, final String flag) {
         final String value = flags.get(flag);
-        if (READER.equals(flag) && JournalReaders.NO_READERS.equals(value)) {
+        if (READER.equals(flag) && JournalReaders.NO_READERS.equalsIgnoreCase(value)) {
             throw new Stop(EXIT_REFUSED, flag + " must not be " + JournalReaders.NO_READERS
-                + ": that keyword means no required reader in JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>");
+                + " in any case: that keyword means no required reader in JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>");
         }
         if (!JournalReaders.validName(value)) {
             throw new Stop(EXIT_REFUSED, flag + " must be a name (1.." + JournalReaders.MAX_NAME_LENGTH

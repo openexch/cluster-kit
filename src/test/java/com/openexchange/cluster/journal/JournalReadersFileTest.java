@@ -205,6 +205,8 @@ public class JournalReadersFileTest {
     @Test
     public void noReaderIsNamedNone() {
         assertFalse(JournalReaders.validReaderName(JournalReaders.NO_READERS));
+        assertFalse(JournalReaders.validReaderName("NONE"));
+        assertFalse(JournalReaders.validReaderName("None"));
         assertTrue(JournalReaders.validReaderName("oe-projector"));
         org.junit.Assert.assertThrows(IllegalArgumentException.class,
             () -> JournalReaders.file(new java.io.File("/tmp"), "order", "none"));

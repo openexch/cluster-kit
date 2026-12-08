@@ -57,10 +57,9 @@ import java.util.function.BooleanSupplier;
  * <h2>The bound: a member that stays down for ever</h2>
  *
  * <p>The floor must not hold the log for ever, or one dead member fills every disk. A member that has held the
- * floor for {@link #MEMBER_WAIT_MS_ENV} (default 30 minutes) since it last moved or was last heard from while level
- * with the leader, or that is
- * {@link #MEMBER_WAIT_BYTES_ENV} (default 2 GiB) behind the newest snapshot, is written off: one STRANDED line on
- * the leader, and the purge proceeds past it. If that member returns below the leader's log start it cannot catch up
+ * floor for {@link #MEMBER_WAIT_MS_ENV} (required, no default) since it last moved or was last heard from while
+ * level with the leader, or that is {@link #MEMBER_WAIT_BYTES_ENV} (required, no default) behind the newest snapshot,
+ * is written off: one STRANDED line on the leader, and the purge proceeds past it. If that member returns below the leader's log start it cannot catch up
  * from the log; its {@link CatchupWatchdog} exits it with a FATAL line naming both positions, and it has to be
  * reseeded. The same bound applies to a floor this node cannot work out (no answer from its consensus module, a
  * follower that cannot read the leader's archive): it holds its log for the wait, then says so and purges to its own
@@ -69,8 +68,8 @@ import java.util.function.BooleanSupplier;
  *
  * <p>A purge pass runs after a snapshot. A pass the retention floor stopped (below this node's own floor and its
  * newest snapshot) is not the last word until the next snapshot: the floor is read again one poll interval later, then
- * on a doubling backoff up to {@link #RECHECK_MAX_MS_ENV} (default 60 s), and a floor that rose starts a purge pass at
- * once. So a follower follows its leader's log start within that bound, not a snapshot interval later.</p>
+ * on a doubling backoff up to {@link #RECHECK_MAX_MS_ENV} (required, no default), and a floor that rose starts a
+ * purge pass at once. So a follower follows its leader's log start within that bound, not a snapshot interval later.</p>
  *
  * <p>{@link #FLOOR_MODE_ENV}{@code =report} computes and logs the floor without applying it (the purge then goes to
  * this node's own snapshot, as before the floor existed).</p>
@@ -82,8 +81,8 @@ import java.util.function.BooleanSupplier;
  * then goes to the lowest of this node's own floor, the retention floor and that position. Unlike the retention
  * floor this bound has no wait and no give-up: a watermark that is lost, unreadable, from another cluster or above
  * this member's commit position holds the whole log, and only a correct watermark or an operator's explicit release
- * moves it. A pass this bound stopped is looked at again on the same backoff as the retention floor. The default,
- * {@code off}, changes nothing.</p>
+ * moves it. A pass this bound stopped is looked at again on the same backoff as the retention floor.
+ * {@code RETENTION_OFFBOX} has no default; {@code off} changes nothing.</p>
  *
  * <p>Two guards, both cheap. A node purges nothing unless it reports itself
  * caught up ({@link NodeReadiness#ready()}) - a member still replaying has no
@@ -289,7 +288,8 @@ public final class SnapshotLogPruner {
      *
      * <p>The settings are read here, once, and range checked: {@link #FLOOR_MODE_ENV},
      * {@link #MEMBER_WAIT_MS_ENV}, {@link #MEMBER_WAIT_BYTES_ENV} and {@link LogExtent#PROBE_TIMEOUT_ENV}
-     * (environment first, then the system property, then the default). A malformed or out-of-range value throws
+     * (environment first, then the system property; none has a default, an unset one throws). A malformed or
+     * out-of-range value throws
      * {@link IllegalArgumentException}; {@link EngineLifecycle#installMember} has already checked the same settings at the
      * top of the bootstrap ({@link #checkSettings}), so a bad value refuses the boot before any thread starts.</p>
      *
@@ -370,6 +370,11 @@ public final class SnapshotLogPruner {
         }
         this.recheckMaxMs = recheckMaxMs;
         return this;
+    }
+
+    /** The bound of the re-check backoff (tests): 0 until a floor, the off-box watermark or a test sets it. */
+    long recheckMaxMs() {
+        return recheckMaxMs;
     }
 
     /** How often the pruner wakes (tests shorten it); the default is {@link #pollIntervalSeconds()}. */

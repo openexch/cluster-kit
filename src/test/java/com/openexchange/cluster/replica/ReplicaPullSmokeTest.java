@@ -227,6 +227,7 @@ public class ReplicaPullSmokeTest {
                 .replicaAddress("localhost")
                 .portBase(base)
                 .portStride(100)
+                .driverMode(ReplicaConfig.DriverMode.EMBEDDED)
                 .slot(slot)
                 .baseDir(new File(dir, "replica" + slot))
                 .aeronDir(new File(dir, "replica" + slot + "-driver").getAbsolutePath())

@@ -249,7 +249,10 @@ public final class JournalRetention {
 
         public Set<String> requiredReaders(final String journal) {
             final Set<String> r = requiredReaders.get(journal);
-            return r == null ? Set.of() : r;
+            if (r == null) {
+                throw new IllegalArgumentException("no settings were read for journal '" + journal + "'");
+            }
+            return r;
         }
 
         public long pollMs() {
@@ -297,6 +300,11 @@ public final class JournalRetention {
                 if (n.equals(NO_READERS)) {
                     throw new IllegalArgumentException(name + ": " + NO_READERS + " stands alone, got '" + raw + "'");
                 }
+                if (n.equalsIgnoreCase(NO_READERS)) {
+                    // never read as the keyword nor as a reader's name: which one the operator meant is ambiguous
+                    throw new IllegalArgumentException(name + ": the keyword is " + NO_READERS + " in lower case; '"
+                        + n + "' is neither the keyword nor a reader name, got '" + raw + "'");
+                }
                 if (!JournalReaders.validName(n)) {
                     throw new IllegalArgumentException(name + " must be reader names separated by commas, got '" + raw
                         + "'");
@@ -333,7 +341,8 @@ public final class JournalRetention {
                 final String upper = e.getKey().toUpperCase(Locale.ROOT);
                 sb.append(MODE_ENV_PREFIX).append(upper).append('=').append(e.getValue().text()).append(' ')
                     .append(REQUIRED_ENV_PREFIX).append(upper).append('=')
-                    .append(String.join(",", requiredReaders.get(e.getKey()))).append(' ');
+                    .append(requiredReaders.get(e.getKey()).isEmpty() ? NO_READERS
+                        : String.join(",", requiredReaders.get(e.getKey()))).append(' ');
             }
             return sb.append(POLL_MS_ENV).append('=').append(pollMs).append(' ').append(PASS_TIMEOUT_MS_ENV)
                 .append('=').append(passTimeoutMs).append(' ').append(ALARM_BYTES_ENV).append('=').append(alarmBytes)

@@ -48,8 +48,22 @@ public class JournalRetentionAgentTest {
         rig.close();
     }
 
+    /** Every journal retention setting at the test fixture's values: none has a default. */
+    private static final Map<String, String> REQUIRED = Map.of("JOURNAL_RETENTION_MONEY", "off",
+        "JOURNAL_RETENTION_ORDER", "off",
+        "JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "none", "JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "none",
+        "JOURNAL_RETENTION_POLL_MS", String.valueOf(com.openexchange.cluster.TestSettings.JOURNAL_RETENTION_POLL_MS),
+        "JOURNAL_RETENTION_PASS_TIMEOUT_MS",
+        String.valueOf(com.openexchange.cluster.TestSettings.JOURNAL_RETENTION_PASS_TIMEOUT_MS),
+        "JOURNAL_RETENTION_ALARM_BYTES",
+        String.valueOf(com.openexchange.cluster.TestSettings.JOURNAL_RETENTION_ALARM_BYTES),
+        "JOURNAL_RETENTION_STALE_MS", String.valueOf(com.openexchange.cluster.TestSettings.JOURNAL_RETENTION_STALE_MS));
+
+    /** The required settings, the row's on top. */
     private static Settings settings(final Map<String, String> env) {
-        return Settings.parse((e, p) -> env.get(e), "money", "order");
+        final Map<String, String> all = new java.util.HashMap<>(REQUIRED);
+        all.putAll(env);
+        return Settings.parse((e, p) -> all.get(e), "money", "order");
     }
 
     private JournalRetentionAgent agent(final Map<String, String> env) {
@@ -290,15 +304,18 @@ public class JournalRetentionAgentTest {
     }
 
     @Test
-    public void settingsDefaultsAndRefusals() {
+    public void settingsAreRequiredAndRefused() {
         final Settings d = settings(Map.of());
         assertEquals(Mode.OFF, d.mode("money"));
-        assertEquals(Mode.OFF, d.mode("order"));
         assertEquals(60_000, d.pollMs());
-        assertEquals(10_000, d.passTimeoutMs());
-        assertEquals(2_147_483_648L, d.alarmBytes());
-        assertEquals(3_600_000, d.staleMs());
         assertEquals(Set.of(), d.requiredReaders("order"));
+        for (final String key : REQUIRED.keySet()) {
+            final Map<String, String> without = new java.util.HashMap<>(REQUIRED);
+            without.remove(key);
+            final String message = assertThrows(key + " unset", IllegalArgumentException.class,
+                () -> Settings.parse((e, p) -> without.get(e), "money", "order")).getMessage();
+            assertTrue(message, message.startsWith(key + " ") && message.contains("is required"));
+        }
         final Settings s = settings(Map.of("JOURNAL_RETENTION_MONEY", "report", "JOURNAL_RETENTION_ORDER", " readers ",
             "JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "money-projector", "JOURNAL_RETENTION_REQUIRED_READERS_ORDER",
             "oe-projector, audit", "JOURNAL_RETENTION_POLL_MS", "1000", "JOURNAL_RETENTION_PASS_TIMEOUT_MS", "600000",
@@ -322,12 +339,31 @@ public class JournalRetentionAgentTest {
             {"JOURNAL_RETENTION_STALE_MS", "604800001", "JOURNAL_RETENTION_STALE_MS must be 1000..604800000"},
             {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "a b", "JOURNAL_RETENTION_REQUIRED_READERS_ORDER must be"},
             {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "a,,b", "JOURNAL_RETENTION_REQUIRED_READERS_MONEY must be"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "", "JOURNAL_RETENTION_REQUIRED_READERS_MONEY is required"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", " ", "JOURNAL_RETENTION_REQUIRED_READERS_MONEY is required"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "none,audit",
+                "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: none stands alone"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "none,x",
+                "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: none stands alone, got 'none,x'"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "NONE",
+                "JOURNAL_RETENTION_REQUIRED_READERS_ORDER: the keyword is none in lower case; 'NONE' is neither"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "None",
+                "JOURNAL_RETENTION_REQUIRED_READERS_MONEY: the keyword is none in lower case; 'None' is neither"},
+            {"JOURNAL_RETENTION_REQUIRED_READERS_MONEY", "audit, NONE",
+                "JOURNAL_RETENTION_REQUIRED_READERS_MONEY: the keyword is none in lower case; 'NONE' is neither"},
         }) {
             final String message = assertThrows(bad[0] + "=" + bad[1], IllegalArgumentException.class,
                 () -> settings(Map.of(bad[0], bad[1]))).getMessage();
             assertTrue(message, message.contains(bad[2]));
         }
         assertThrows("a journal nobody read settings for", IllegalArgumentException.class, () -> d.mode("me"));
+        assertEquals("no settings were read for journal 'me'", assertThrows("required readers of an unread journal",
+            IllegalArgumentException.class, () -> d.requiredReaders("me")).getMessage());
+        final Settings padded = settings(Map.of("JOURNAL_RETENTION_REQUIRED_READERS_ORDER", " none "));
+        assertEquals(Set.of(), padded.requiredReaders("order"));
+        assertTrue(padded.toString(), padded.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_ORDER=none "));
+        assertTrue(padded.toString(), padded.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_MONEY=none "));
+        assertTrue(s.toString(), s.toString().contains("JOURNAL_RETENTION_REQUIRED_READERS_ORDER=audit,oe-projector "));
     }
 
     private static boolean threadAlive() {

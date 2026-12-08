@@ -54,7 +54,6 @@ public final class ReplicaConfig {
      * aeronmd's properties instead.
      */
     public static final String DRIVER_CLIENT_LIVENESS_SETTING = "TRANSPORT_DRIVER_CLIENT_LIVENESS_MS";
-    public static final long DEFAULT_DRIVER_CLIENT_LIVENESS_MS = 5_000;
     public static final long MIN_DRIVER_CLIENT_LIVENESS_MS = 1_000;
     public static final long MAX_DRIVER_CLIENT_LIVENESS_MS = 600_000;
     /**
@@ -62,7 +61,6 @@ public final class ReplicaConfig {
      * refuses a driver whose unblock timeout does not exceed the client liveness, so the two are checked together.
      */
     public static final String DRIVER_PUBLICATION_UNBLOCK_SETTING = "TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS";
-    public static final long DEFAULT_DRIVER_PUBLICATION_UNBLOCK_MS = 10_000;
     public static final long MIN_DRIVER_PUBLICATION_UNBLOCK_MS = 2_000;
     public static final long MAX_DRIVER_PUBLICATION_UNBLOCK_MS = 1_200_000;
     public static final int DEFAULT_SHADOW_BUFFER_MB = 512;
@@ -75,7 +73,7 @@ public final class ReplicaConfig {
     public static final long DEFAULT_READY_SHADOW_AGE_MS = 30L * 60_000;
     public static final long DEFAULT_READY_STALE_MS = 5_000;
     public static final long DEFAULT_LIVENESS_STALE_MS = 30_000;
-    /** The leader's drain belt ticks the log every ~10 ms, so 3 s of cluster time is stale. */
+    /** The leader liveness timer (500 ms) ticks the log at least every 1 s, so 3 s of cluster time is stale. */
     public static final long DEFAULT_READY_TIME_LAG_MS = 3_000;
     public static final long DEFAULT_ATTACH_BACKOFF_MS = 250;
     public static final long MAX_ATTACH_BACKOFF_MS = 5_000;
@@ -631,13 +629,33 @@ public final class ReplicaConfig {
         return null;
     }
 
+    /**
+     * Null when valid, else the refusal text, checking only what is set (0 is unset): each set value in its range,
+     * and when both are set the unblock timeout above the liveness.
+     */
+    static String driverClientTimeoutsSetRefusal(final long livenessMs, final long unblockMs) {
+        if (livenessMs != 0 && unblockMs != 0) {
+            return driverClientTimeoutsRefusal(livenessMs, unblockMs);
+        }
+        if (livenessMs != 0 && (livenessMs < MIN_DRIVER_CLIENT_LIVENESS_MS
+                || livenessMs > MAX_DRIVER_CLIENT_LIVENESS_MS)) {
+            return DRIVER_CLIENT_LIVENESS_SETTING + " must be " + MIN_DRIVER_CLIENT_LIVENESS_MS + ".."
+                    + MAX_DRIVER_CLIENT_LIVENESS_MS + " ms: " + livenessMs;
+        }
+        if (unblockMs != 0 && (unblockMs < MIN_DRIVER_PUBLICATION_UNBLOCK_MS
+                || unblockMs > MAX_DRIVER_PUBLICATION_UNBLOCK_MS)) {
+            return DRIVER_PUBLICATION_UNBLOCK_SETTING + " must be " + MIN_DRIVER_PUBLICATION_UNBLOCK_MS + ".."
+                    + MAX_DRIVER_PUBLICATION_UNBLOCK_MS + " ms: " + unblockMs;
+        }
+        return null;
+    }
+
     /** Null when valid, else the refusal text. */
     public static String memberCadenceRefusal(final long v) {
         return v < 0 || v > MAX_MEMBER_CADENCE_MS ? "REPLICA_MEMBER_CADENCE_MS must be 0 (not checked) or 1.."
                 + MAX_MEMBER_CADENCE_MS + " ms: " + v : null;
     }
 
-    /** Defaults are the setting defaults; every value the host does not set keeps them. */
     /**
      * How every thread of the replica idles. {@code BACKOFF} is the default; {@code SLEEP} is for small hosts: every
      * agent sleeps 1 ms when idle, nothing spins or yields.
@@ -651,13 +669,15 @@ public final class ReplicaConfig {
     public static final class Builder {
         private List<String> memberHosts = List.of();
         private int portBase = 9300;
-        private int portStride;
+        /** {@code CLUSTER_PORT_STRIDE}, required: 0 is a valid stride, so null is unset. */
+        private Integer portStride;
         private int slot = 3;
         private String replicaAddress;
         private File baseDir;
         private int clusterId;
         private int engineId = -1;
-        private DriverMode driverMode = DriverMode.EMBEDDED;
+        /** {@code TRANSPORT_DRIVER_MODE}, required. */
+        private DriverMode driverMode;
         private String aeronDir;
         private long externalDriverTimeoutMs = DEFAULT_EXTERNAL_DRIVER_TIMEOUT_MS;
         private IdleMode idleMode = IdleMode.BACKOFF;
@@ -677,8 +697,9 @@ public final class ReplicaConfig {
         private int driverMtu = DEFAULT_DRIVER_MTU;
         private int driverTermLength = DEFAULT_DRIVER_TERM_LENGTH;
         private long driverDirActiveMs = DEFAULT_DRIVER_DIR_ACTIVE_MS;
-        private long driverClientLivenessMs = DEFAULT_DRIVER_CLIENT_LIVENESS_MS;
-        private long driverPublicationUnblockMs = DEFAULT_DRIVER_PUBLICATION_UNBLOCK_MS;
+        /** Required with the embedded driver, range-checked in any mode once set: 0 is unset. */
+        private long driverClientLivenessMs;
+        private long driverPublicationUnblockMs;
         private int socketBufferLength = DEFAULT_SOCKET_BUFFER;
         private int archiveSegmentLength = DEFAULT_ARCHIVE_SEGMENT_LENGTH;
         private int shadowBufferMb = DEFAULT_SHADOW_BUFFER_MB;
@@ -873,15 +894,16 @@ public final class ReplicaConfig {
             return this;
         }
 
-        /** {@code TRANSPORT_DRIVER_CLIENT_LIVENESS_MS} (embedded driver only; 1000..600000, default 5000). */
+        /** {@code TRANSPORT_DRIVER_CLIENT_LIVENESS_MS} (embedded driver only, required there; 1000..600000;
+         * a set value is range-checked in any mode). */
         public Builder driverClientLivenessMs(final long v) {
             this.driverClientLivenessMs = v;
             return this;
         }
 
         /**
-         * {@code TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS} (embedded driver only; 2000..1200000, default 10000, above
-         * the client liveness).
+         * {@code TRANSPORT_DRIVER_PUBLICATION_UNBLOCK_MS} (embedded driver only, required there; 2000..1200000,
+         * above the client liveness; a set value is range-checked in any mode).
          */
         public Builder driverPublicationUnblockMs(final long v) {
             this.driverPublicationUnblockMs = v;
@@ -1132,7 +1154,9 @@ public final class ReplicaConfig {
             }
             Objects.requireNonNull(baseDir, "BASE_DIR");
             Objects.requireNonNull(aeronDir, "AERON_DIR");
-            Objects.requireNonNull(driverMode, "TRANSPORT_DRIVER_MODE");
+            if (driverMode == null) {
+                throw refused("TRANSPORT_DRIVER_MODE", "is required (EMBEDDED or EXTERNAL); it has no default");
+            }
             Objects.requireNonNull(sourceType, "REPLICA_BACKUP_SOURCE");
             Objects.requireNonNull(floorMargin, "SHADOW_FLOOR_MARGIN");
             if (credentials == null) {
@@ -1140,6 +1164,10 @@ public final class ReplicaConfig {
             }
             if (engineId <= 0) {
                 throw refused("engineId", "must be > 0: " + engineId);
+            }
+            if (portStride == null) {
+                throw refused("CLUSTER_PORT_STRIDE", "is required: 0 when each member has its own host, the"
+                        + " co-located stride otherwise; it has no default");
             }
             if (slot < 0 || clusterId < 0 || portBase <= 0 || portStride < 0) {
                 throw refused("CLUSTER_REPLICA_SLOT/CLUSTER_PORT_BASE/CLUSTER_PORT_STRIDE",
@@ -1248,7 +1276,20 @@ public final class ReplicaConfig {
             if (dirActive != null) {
                 throw new IllegalArgumentException(dirActive);
             }
-            final String clientTimeouts = driverClientTimeoutsRefusal(driverClientLivenessMs,
+            if (driverMode == DriverMode.EMBEDDED) {
+                if (driverClientLivenessMs == 0) {
+                    throw new IllegalArgumentException(DRIVER_CLIENT_LIVENESS_SETTING + " is required with the embedded"
+                            + " driver (" + MIN_DRIVER_CLIENT_LIVENESS_MS + ".." + MAX_DRIVER_CLIENT_LIVENESS_MS
+                            + " ms)");
+                }
+                if (driverPublicationUnblockMs == 0) {
+                    throw new IllegalArgumentException(DRIVER_PUBLICATION_UNBLOCK_SETTING + " is required with the"
+                            + " embedded driver (" + MIN_DRIVER_PUBLICATION_UNBLOCK_MS + ".."
+                            + MAX_DRIVER_PUBLICATION_UNBLOCK_MS + " ms, above the client liveness)");
+                }
+            }
+            // a set value is checked in any mode: a set-but-invalid timeout is refused even where it is not used
+            final String clientTimeouts = driverClientTimeoutsSetRefusal(driverClientLivenessMs,
                     driverPublicationUnblockMs);
             if (clientTimeouts != null) {
                 throw new IllegalArgumentException(clientTimeouts);

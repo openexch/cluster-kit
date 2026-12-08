@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.48-runtime.20261208.watermarkstrict.g93cba42</version>
+    <version>0.1.49-runtime.20261208.strictlifecycle.g87765a1</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>
@@ -109,6 +109,22 @@
                         --add-opens java.base/sun.nio.ch=ALL-UNNAMED
                         --add-opens java.base/java.util.zip=ALL-UNNAMED
                     </argLine>
+                    <!-- No kit setting has a default: the in-JVM members of the cluster tests read these, set
+                         here at the values of src/test TestSettings. A test of the refusal passes its values to
+                         the parse function directly or runs a child JVM. -->
+                    <systemPropertyVariables>
+                        <cluster.port.stride>0</cluster.port.stride>
+                        <engine.rejoin.probe.term.length>65536</engine.rejoin.probe.term.length>
+                        <engine.rejoin.probe.stream.id>4306</engine.rejoin.probe.stream.id>
+                        <retention.floor>apply</retention.floor>
+                        <retention.member.wait.ms>1800000</retention.member.wait.ms>
+                        <retention.member.wait.bytes>2147483648</retention.member.wait.bytes>
+                        <retention.recheck.max.ms>60000</retention.recheck.max.ms>
+                        <retention.probe.timeout.ms>5000</retention.probe.timeout.ms>
+                        <retention.offbox>off</retention.offbox>
+                        <retention.offbox.alarm.bytes>2147483648</retention.offbox.alarm.bytes>
+                        <retention.offbox.stale.ms>3600000</retention.offbox.stale.ms>
+                    </systemPropertyVariables>
                 </configuration>
             </plugin>
         </plugins>

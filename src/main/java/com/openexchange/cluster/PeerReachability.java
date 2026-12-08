@@ -23,7 +23,7 @@ import java.util.function.LongSupplier;
  *
  * <p>Signal: a peer counts as reachable only once its consensus module has left startup recovery and its transport
  * answers. Every member opens one participation subscription on its own consensus endpoint, on a stream of its own
- * ({@link #PROBE_STREAM_ID_ENV}, default {@value #DEFAULT_PROBE_STREAM_ID}), once its consensus module state reads
+ * ({@link #PROBE_STREAM_ID_ENV}, required), once its consensus module state reads
  * running (ACTIVE, SUSPENDED or SNAPSHOT, {@link #isRunning}), and keeps it until this probe closes. Nothing ever
  * polls it: it exists so that this member's driver answers the peers' probes. This class also holds one publication of its own to every peer's consensus endpoint on that
  * participation stream. A publication is connected while the peer's driver answers it with status messages, which
@@ -70,7 +70,6 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
     /** Term length of the probe publications, bytes: a power of two in {@link #MIN_PROBE_TERM_LENGTH}..{@link #MAX_PROBE_TERM_LENGTH}. */
     static final String PROBE_TERM_LENGTH_ENV = "ENGINE_REJOIN_PROBE_TERM_LENGTH";
     static final String PROBE_TERM_LENGTH_PROP = "engine.rejoin.probe.term.length";
-    static final int DEFAULT_PROBE_TERM_LENGTH = 64 * 1024;
     static final int MIN_PROBE_TERM_LENGTH = LogBufferDescriptor.TERM_MIN_LENGTH;
     static final int MAX_PROBE_TERM_LENGTH = LogBufferDescriptor.TERM_MAX_LENGTH;
     /**
@@ -79,7 +78,6 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
      */
     static final String PROBE_STREAM_ID_ENV = "ENGINE_REJOIN_PROBE_STREAM_ID";
     static final String PROBE_STREAM_ID_PROP = "engine.rejoin.probe.stream.id";
-    static final int DEFAULT_PROBE_STREAM_ID = 4306;
 
     private final String aeronDirectoryName;
     private final String consensusChannel;
@@ -152,14 +150,14 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
                 || code == ConsensusModule.State.SNAPSHOT.code();
     }
 
-    /** {@link #PROBE_TERM_LENGTH_ENV}, else the default; a value that is not a power of two in range refuses boot. */
+    /** {@link #PROBE_TERM_LENGTH_ENV} (required); unset or a value that is not a power of two in range refuses boot. */
     static int probeTermLength() {
         return probeTermLength(System.getenv(PROBE_TERM_LENGTH_ENV), System.getProperty(PROBE_TERM_LENGTH_PROP));
     }
 
     static int probeTermLength(final String envValue, final String propValue) {
         final int value = (int) EngineLifecycle.parseRanged(PROBE_TERM_LENGTH_ENV, envValue, PROBE_TERM_LENGTH_PROP,
-                propValue, DEFAULT_PROBE_TERM_LENGTH, MIN_PROBE_TERM_LENGTH, MAX_PROBE_TERM_LENGTH);
+                propValue, MIN_PROBE_TERM_LENGTH, MAX_PROBE_TERM_LENGTH);
         if (Integer.bitCount(value) != 1) {
             throw new IllegalArgumentException(PROBE_TERM_LENGTH_ENV + " must be a power of two in "
                     + MIN_PROBE_TERM_LENGTH + ".." + MAX_PROBE_TERM_LENGTH + ", got " + value);
@@ -167,14 +165,14 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
         return value;
     }
 
-    /** {@link #PROBE_STREAM_ID_ENV}, else the default; a value that is not a whole number in range refuses boot. */
+    /** {@link #PROBE_STREAM_ID_ENV} (required); unset or a value that is not a whole number in range refuses boot. */
     static int probeStreamId() {
         return probeStreamId(System.getenv(PROBE_STREAM_ID_ENV), System.getProperty(PROBE_STREAM_ID_PROP));
     }
 
     static int probeStreamId(final String envValue, final String propValue) {
         return (int) EngineLifecycle.parseRanged(PROBE_STREAM_ID_ENV, envValue, PROBE_STREAM_ID_PROP, propValue,
-                DEFAULT_PROBE_STREAM_ID, 1, Integer.MAX_VALUE);
+                1, Integer.MAX_VALUE);
     }
 
     /**

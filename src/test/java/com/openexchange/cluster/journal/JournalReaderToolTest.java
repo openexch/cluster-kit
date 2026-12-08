@@ -94,6 +94,9 @@ public class JournalReaderToolTest {
             "--genesis-id", "17", "--journal", "order", "--reader", "oe-projector", "--source", "console"));
         assertTrue(err.toString(), err.toString().contains("missing flag --applied-journal-seq"));
         assertEquals("a flag without its value", 64, run("show", "--cluster-dir"));
+        assertEquals("a reader named none", JournalReaderTool.EXIT_REFUSED, set("order", "none", 5));
+        assertTrue(err.toString(), err.toString().contains("--reader must not be none in any case"));
+        assertEquals("a reader named NONE", JournalReaderTool.EXIT_REFUSED, set("order", "NONE", 5));
         assertEquals("release has no --allow-lower", 64, run("release", "--cluster-dir", dir, "--genesis-id", "17",
             "--journal", "order", "--reader", "oe-projector", "--up-to-journal-seq", "5", "--reason", "x",
             "--allow-lower"));

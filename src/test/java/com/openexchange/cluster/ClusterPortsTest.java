@@ -17,18 +17,39 @@ public class ClusterPortsTest {
 
     private static final String PROP = "cluster.port.stride";
 
+    /** The launcher's value (surefire sets it for the whole JVM): restored after each row. */
+    private static final String LAUNCHER_STRIDE = System.getProperty(PROP);
+
     @After
     public void tearDown() {
-        System.clearProperty(PROP);
+        if (LAUNCHER_STRIDE == null) {
+            System.clearProperty(PROP);
+        } else {
+            System.setProperty(PROP, LAUNCHER_STRIDE);
+        }
         ClusterPorts.resetStrideForTest();
     }
 
+    /** No default: an unset stride refuses, naming both layouts. */
+    @Test
+    public void anUnsetStrideIsRefused() {
+        System.clearProperty(PROP);
+        ClusterPorts.resetStrideForTest();
+        org.junit.Assume.assumeTrue("the environment sets the stride", System.getenv("CLUSTER_PORT_STRIDE") == null);
+        final IllegalArgumentException e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                ClusterPorts::stride);
+        assertEquals("CLUSTER_PORT_STRIDE (or -Dcluster.port.stride) is required: 0 when each member has its own"
+                + " address, 100 when members share a host", e.getMessage());
+    }
+
     /**
-     * The default is the distributed layout: every member on the same ports,
+     * Stride 0 is the distributed layout: every member on the same ports,
      * because every member has its own address.
      */
     @Test
-    public void byDefaultEveryMemberListensOnTheSamePorts() {
+    public void atStrideZeroEveryMemberListensOnTheSamePorts() {
+        System.setProperty(PROP, "0");
+        ClusterPorts.resetStrideForTest();
         assertEquals(0, ClusterPorts.stride());
         for (int nodeId = 0; nodeId < 3; nodeId++) {
             assertEquals(9002, ClusterPorts.port(nodeId, 9000, ClusterPorts.CLIENT_FACING_OFFSET));
@@ -100,7 +121,9 @@ public class ClusterPortsTest {
      * them different ports.
      */
     @Test
-    public void theNodeEndpointIsTheSamePortOnEveryHostByDefault() {
+    public void theNodeEndpointIsTheSamePortOnEveryHostAtStrideZero() {
+        System.setProperty(PROP, "0");
+        ClusterPorts.resetStrideForTest();
         assertEquals(0, ClusterPorts.stride());
         assertEquals(9306, ClusterPorts.nodeEndpointPort(0, 9300, "CORE_NODE_PORT", null));
         assertEquals(ClusterPorts.nodeEndpointPort(0, 9300, "CORE_NODE_PORT", null),

@@ -85,6 +85,20 @@ public final class JournalReaders {
      * with {@code .tmp}. The name is a file name on the member and a label value in the metrics, so nothing else is
      * accepted.
      */
+    /**
+     * The keyword {@code JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>} uses for "no required reader": never a reader's
+     * name, so the setting cannot be read two ways.
+     */
+    public static final String NO_READERS = "none";
+
+    /**
+     * A reader's name: a {@link #validName name}, and not the {@link #NO_READERS} keyword in any case (the settings
+     * refuse {@code NONE} and {@code None} as ambiguous, so no reader can carry them either).
+     */
+    public static boolean validReaderName(final String name) {
+        return validName(name) && !NO_READERS.equalsIgnoreCase(name);
+    }
+
     public static boolean validName(final String name) {
         if (name == null || name.isEmpty() || name.length() > MAX_NAME_LENGTH || name.endsWith(TEMP_SUFFIX)) {
             return false;
@@ -164,9 +178,9 @@ public final class JournalReaders {
             if (!validName(journal)) {
                 return "journal must be a name (1.." + MAX_NAME_LENGTH + " of A-Z a-z 0-9 . _ -), got '" + journal + "'";
             }
-            if (!validName(reader)) {
-                return "reader must be a name (1.." + MAX_NAME_LENGTH + " of A-Z a-z 0-9 . _ -, not ending with .tmp),"
-                    + " got '" + reader + "'";
+            if (!validReaderName(reader)) {
+                return "reader must be a name (1.." + MAX_NAME_LENGTH + " of A-Z a-z 0-9 . _ -, not ending with .tmp,"
+                    + " not " + NO_READERS + " in any case), got '" + reader + "'";
             }
             if (appliedJournalSeq < 0) {
                 return "applied_journal_seq must be 0 or above, got " + appliedJournalSeq;
@@ -261,8 +275,9 @@ public final class JournalReaders {
 
     /** Where the file of one reader of one journal lives. */
     public static Path file(final File clusterDir, final String journal, final String reader) {
-        if (!validName(journal) || !validName(reader)) {
-            throw new IllegalArgumentException("journal '" + journal + "' and reader '" + reader + "' must be names");
+        if (!validName(journal) || !validReaderName(reader)) {
+            throw new IllegalArgumentException("journal '" + journal + "' and reader '" + reader + "' must be names"
+                + " (a reader is never named " + NO_READERS + " in any case)");
         }
         return directory(clusterDir, journal).resolve(reader);
     }
@@ -306,7 +321,7 @@ public final class JournalReaders {
                 if (name.endsWith(TEMP_SUFFIX)) {
                     continue;
                 }
-                if (!validName(name)) {
+                if (!validReaderName(name)) {
                     entries.add(new Entry(name, Read.invalid("the file name is not a reader name")));
                 } else if (!Files.isRegularFile(p)) {
                     entries.add(new Entry(name, Read.invalid("not a regular file")));

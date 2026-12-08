@@ -116,7 +116,7 @@ public class MemberCompatTest {
     public void theLifecycleRefusalStopsWithExit78AndTheAeronFatalThatFollowsDoesNotTurnItInto1() {
         final List<String> log = new ArrayList<>();
         final int[] halted = {-1};
-        final EngineLifecycle lifecycle = new EngineLifecycle("Test node", log::add, s -> halted[0] = s, 5_000, 50);
+        final EngineLifecycle lifecycle = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
         final VersionValidator v = MemberCompat.validator(OWN,
                 MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")));
         assertFalse(v.isVersionCompatible(OWN.appVersion(), MemberCompat.of(1, 302).appVersion()));
@@ -264,7 +264,7 @@ public class MemberCompatTest {
         try {
             final List<String> log = new ArrayList<>();
             final int[] halted = {-1};
-            final EngineLifecycle lifecycle = new EngineLifecycle("Test node", log::add, s -> halted[0] = s, 5_000, 50);
+            final EngineLifecycle lifecycle = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
             final VersionValidator v = MemberCompat.validator(OWN,
                     MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")), dir);
             final boolean[] threw = {false};
@@ -307,7 +307,7 @@ public class MemberCompatTest {
         MemberCompat.writeSeen(dir, new MemberCompat.Seen(1, 300, 300, 300));
         final List<String> log = new ArrayList<>();
         final int[] halted = {-1};
-        final EngineLifecycle lifecycle = new EngineLifecycle("Test node", log::add, s -> halted[0] = s, 5_000, 50);
+        final EngineLifecycle lifecycle = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
         final IllegalStateException e = assertThrows(IllegalStateException.class, () -> MemberCompat.bootCheck(lifecycle,
                 dir, MemberCompat.of(1, 302), new BuildInfo("1.0", "abc1234")));
         assertTrue(e.getMessage(), e.getMessage().contains("this build is g1.302"));

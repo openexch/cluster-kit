@@ -199,7 +199,7 @@ public class MemberRetentionClusterTest {
         // the bound: one millisecond without progress writes a member off
         cluster.prunerSetup = p -> {
             RetentionTestSetup.fastPoll(p);
-            p.retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_BYTES);
+            p.retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, TestSettings.RETENTION_MEMBER_WAIT_BYTES);
         };
         final long[] downPosition = new long[1];
         final int down = downAcrossASnapshotAndPurge(downPosition);
@@ -236,8 +236,8 @@ public class MemberRetentionClusterTest {
     public void reportModeLeavesThePurgeAtTheSnapshot() {
         cluster.prunerSetup = p -> {
             RetentionTestSetup.fastPoll(p);
-            p.retentionFloor(SnapshotLogPruner.FloorMode.REPORT, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_MS,
-                    SnapshotLogPruner.DEFAULT_MEMBER_WAIT_BYTES);
+            p.retentionFloor(SnapshotLogPruner.FloorMode.REPORT, TestSettings.RETENTION_MEMBER_WAIT_MS,
+                    TestSettings.RETENTION_MEMBER_WAIT_BYTES);
         };
         final long[] downPosition = new long[1];
         final int down = downAcrossASnapshotAndPurge(downPosition);
@@ -276,7 +276,7 @@ public class MemberRetentionClusterTest {
     public void aWipedMemberBelowTheLeadersLogStartExitsLoudly() {
         cluster.prunerSetup = p -> {
             RetentionTestSetup.fastPoll(p);
-            p.retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, SnapshotLogPruner.DEFAULT_MEMBER_WAIT_BYTES);
+            p.retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, TestSettings.RETENTION_MEMBER_WAIT_BYTES);
         };
         final long[] downPosition = new long[1];
         final int down = downAcrossASnapshotAndPurge(downPosition);

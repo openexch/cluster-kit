@@ -58,7 +58,7 @@ public class CatchupWatchdogTest {
     };
 
     private EngineLifecycle lifecycle() {
-        return new EngineLifecycle("test-node", logs::add, halts::add, 1_000, 50);
+        return TestSettings.member("test-node", logs::add, halts::add, 1_000, 50);
     }
 
     private CatchupWatchdog watchdog(final EngineLifecycle lf) {
@@ -280,15 +280,12 @@ public class CatchupWatchdogTest {
     @Test
     public void theBoundsAreRangedSettings() {
         assertEquals("ENGINE_CATCHUP_REFUSALS", EngineLifecycle.CATCHUP_REFUSALS_ENV);
-        assertEquals(3L, EngineLifecycle.DEFAULT_CATCHUP_REFUSALS);
         assertEquals(1L, EngineLifecycle.MIN_CATCHUP_REFUSALS);
         assertEquals(1_000L, EngineLifecycle.MAX_CATCHUP_REFUSALS);
         assertEquals("ENGINE_CATCHUP_REFUSAL_WAIT_MS", EngineLifecycle.CATCHUP_REFUSAL_WAIT_ENV);
-        assertEquals(30_000L, EngineLifecycle.DEFAULT_CATCHUP_REFUSAL_WAIT_MS);
         assertEquals(1_000L, EngineLifecycle.MIN_CATCHUP_REFUSAL_WAIT_MS);
         assertEquals(3_600_000L, EngineLifecycle.MAX_CATCHUP_REFUSAL_WAIT_MS);
         assertEquals("RETENTION_PROBE_TIMEOUT_MS", LogExtent.PROBE_TIMEOUT_ENV);
-        assertEquals(5_000L, LogExtent.DEFAULT_PROBE_TIMEOUT_MS);
         assertEquals("10.0.0.7", LogExtent.hostOf("10.0.0.7:9005"));
         assertEquals("node-a", LogExtent.hostOf("node-a"));
     }

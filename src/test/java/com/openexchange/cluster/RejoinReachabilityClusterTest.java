@@ -51,7 +51,7 @@ public class RejoinReachabilityClusterTest {
 
     private EngineLifecycle lifecycle(final ThreeMemberCluster.Node n) {
         return RejoinTestSetup.leaderElectLifecycle("member" + n.id, n, REJOIN_WAIT_MS, PEER_WINDOW_MS,
-                EngineLifecycle.DEFAULT_LEADER_ELECT_WAIT_MS);
+                TestSettings.LEADER_ELECT_WAIT_MS);
     }
 
     /** The production probe behind a member's rejoin watchdog, as {@code watchQuorum(context)} wired it. */
@@ -199,9 +199,9 @@ public class RejoinReachabilityClusterTest {
                 .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
              Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(dir));
              Subscription peer1 = aeron.addSubscription("aeron:udp?endpoint=localhost:" + cluster.consensusPort(1),
-                     PeerReachability.DEFAULT_PROBE_STREAM_ID);
+                     TestSettings.PROBE_STREAM_ID);
              Subscription peer2 = aeron.addSubscription("aeron:udp?endpoint=localhost:" + cluster.consensusPort(2),
-                     PeerReachability.DEFAULT_PROBE_STREAM_ID)) {
+                     TestSettings.PROBE_STREAM_ID)) {
             ThreeMemberCluster.await("the rejoin watchdog to trip with both peers reachable", 30_000, () -> {
                 peer1.poll((buffer, offset, length, header) -> { }, 64);
                 peer2.poll((buffer, offset, length, header) -> { }, 64);

@@ -21,12 +21,58 @@ import static org.junit.Assert.assertTrue;
  */
 public class EngineLifecycleProcessTest {
 
+    /** The settings installMember requires, at the test fixture's values. */
+    private static final java.util.Map<String, String> MEMBER_SETTINGS = java.util.Map.ofEntries(
+            java.util.Map.entry(EngineLifecycle.SHUTDOWN_TIMEOUT_ENV, String.valueOf(TestSettings.SHUTDOWN_TIMEOUT_MS)),
+            java.util.Map.entry(EngineLifecycle.FATAL_EXIT_GRACE_ENV, String.valueOf(TestSettings.FATAL_EXIT_GRACE_MS)),
+            java.util.Map.entry(EngineLifecycle.DRIVER_WAIT_ENV, String.valueOf(TestSettings.DRIVER_WAIT_MS)),
+            java.util.Map.entry(EngineLifecycle.QUORUM_WAIT_ENV, String.valueOf(TestSettings.QUORUM_WAIT_MS)),
+            java.util.Map.entry(EngineLifecycle.REJOIN_WAIT_ENV, String.valueOf(TestSettings.REJOIN_WAIT_MS)),
+            java.util.Map.entry(EngineLifecycle.REJOIN_PEER_WINDOW_ENV,
+                    String.valueOf(TestSettings.REJOIN_PEER_WINDOW_MS)),
+            java.util.Map.entry(EngineLifecycle.LEADER_ELECT_WAIT_ENV, String.valueOf(TestSettings.LEADER_ELECT_WAIT_MS)),
+            java.util.Map.entry(EngineLifecycle.CATCHUP_REFUSALS_ENV, String.valueOf(TestSettings.CATCHUP_REFUSALS)),
+            java.util.Map.entry(EngineLifecycle.CATCHUP_REFUSAL_WAIT_ENV,
+                    String.valueOf(TestSettings.CATCHUP_REFUSAL_WAIT_MS)),
+            java.util.Map.entry(PeerReachability.PROBE_TERM_LENGTH_ENV, String.valueOf(TestSettings.PROBE_TERM_LENGTH)),
+            java.util.Map.entry(PeerReachability.PROBE_STREAM_ID_ENV, String.valueOf(TestSettings.PROBE_STREAM_ID)),
+            java.util.Map.entry("CLUSTER_PORT_STRIDE", String.valueOf(TestSettings.CLUSTER_PORT_STRIDE)),
+            java.util.Map.entry(SnapshotLogPruner.FLOOR_MODE_ENV, "apply"),
+            java.util.Map.entry(SnapshotLogPruner.MEMBER_WAIT_MS_ENV, String.valueOf(TestSettings.RETENTION_MEMBER_WAIT_MS)),
+            java.util.Map.entry(SnapshotLogPruner.MEMBER_WAIT_BYTES_ENV,
+                    String.valueOf(TestSettings.RETENTION_MEMBER_WAIT_BYTES)),
+            java.util.Map.entry(SnapshotLogPruner.RECHECK_MAX_MS_ENV, String.valueOf(TestSettings.RETENTION_RECHECK_MAX_MS)),
+            java.util.Map.entry(LogExtent.PROBE_TIMEOUT_ENV, String.valueOf(TestSettings.RETENTION_PROBE_TIMEOUT_MS)),
+            java.util.Map.entry(OffBoxWatermark.MODE_ENV, "off"),
+            java.util.Map.entry(OffBoxWatermark.ALARM_BYTES_ENV, String.valueOf(TestSettings.RETENTION_OFFBOX_ALARM_BYTES)),
+            java.util.Map.entry(OffBoxWatermark.STALE_MS_ENV, String.valueOf(TestSettings.RETENTION_OFFBOX_STALE_MS)));
+
+    /** The member-only settings: a process that is not a member (install) runs without any of them. */
+    private static String[] withoutMemberOnlySettings(final String... extra) {
+        final java.util.List<String> out = new java.util.ArrayList<>();
+        for (final String key : MEMBER_SETTINGS.keySet()) {
+            if (!key.equals(EngineLifecycle.SHUTDOWN_TIMEOUT_ENV) && !key.equals(EngineLifecycle.FATAL_EXIT_GRACE_ENV)
+                    && !key.equals(EngineLifecycle.DRIVER_WAIT_ENV)) {
+                out.add(key);
+                out.add(null);
+            }
+        }
+        out.addAll(java.util.Arrays.asList(extra));
+        return out.toArray(new String[0]);
+    }
+
     private static Process child(final Path log, final String mode, final String... env) throws Exception {
         final ProcessBuilder pb = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp", System.getProperty("java.class.path"), EngineLifecycleProcessTest.class.getName(), mode);
+        // every setting the member lifecycle requires, then the row's own (a null value unsets one)
+        pb.environment().putAll(MEMBER_SETTINGS);
         for (int i = 0; i < env.length; i += 2) {
-            pb.environment().put(env[i], env[i + 1]);
+            if (env[i + 1] == null) {
+                pb.environment().remove(env[i]);
+            } else {
+                pb.environment().put(env[i], env[i + 1]);
+            }
         }
         return pb.redirectErrorStream(true).redirectOutput(log.toFile()).start();
     }
@@ -118,14 +164,14 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedSettingRefusesTheStartWithOne() throws Exception {
+    public void malformedSettingExits78() throws Exception {
         final Path log = Files.createTempFile("lifecycle-badsetting-", ".log");
         final Process p = child(log, "close-fast", EngineLifecycle.SHUTDOWN_TIMEOUT_ENV, "soon");
         try {
             final long[] r = exitAfter(p, System.nanoTime(), 10_000);
             final String out = Files.readString(log);
-            assertEquals(out, 1, r[0]);
-            assertTrue(out, out.contains("ENGINE_SHUTDOWN_TIMEOUT_MS must be a positive number"));
+            assertEquals(out, 78, r[0]);
+            assertTrue(out, out.contains("[LIFECYCLE] REFUSED ENGINE_SHUTDOWN_TIMEOUT_MS must be a positive number"));
         } finally {
             p.destroyForcibly();
             Files.deleteIfExists(log);
@@ -133,15 +179,16 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedDriverWaitRefusesTheStartInEveryDriverMode() throws Exception {
+    public void malformedDriverWaitExits78InEveryDriverMode() throws Exception {
         // the child never waits for a driver (embedded shape): install() alone must refuse the value
         final Path log = Files.createTempFile("lifecycle-baddriverwait-", ".log");
         final Process p = child(log, "close-fast", EngineLifecycle.DRIVER_WAIT_ENV, "0");
         try {
             final long[] r = exitAfter(p, System.nanoTime(), 10_000);
             final String out = Files.readString(log);
-            assertEquals(out, 1, r[0]);
-            assertTrue(out, out.contains("TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS must be a positive number"));
+            assertEquals(out, 78, r[0]);
+            assertTrue(out, out.contains("[LIFECYCLE] REFUSED TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS must be a positive"
+                    + " number"));
         } finally {
             p.destroyForcibly();
             Files.deleteIfExists(log);
@@ -152,7 +199,7 @@ public class EngineLifecycleProcessTest {
     public void noQuorumWithinTheWaitExitsOne() throws Exception {
         // The watchdog started after the consensus module launch, on an election that never
         // leaves CANVASS, exits 1 within the wait plus the fatal grace
-        final String out = run("quorum-stuck", false, 1_000 + EngineLifecycle.DEFAULT_FATAL_EXIT_GRACE_MS + 2_000,
+        final String out = run("quorum-stuck", false, 1_000 + TestSettings.FATAL_EXIT_GRACE_MS + 2_000,
                 List.of(1), EngineLifecycle.QUORUM_WAIT_ENV, "1000");
         assertTrue(out, out.contains("FATAL (exit 1): no cluster quorum observed within 1000 ms since the consensus "
                 + "module launched (election state CANVASS, elections 0)"));
@@ -160,15 +207,16 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void malformedQuorumWaitRefusesTheStart() throws Exception {
+    public void malformedQuorumWaitExits78() throws Exception {
         for (final String bad : List.of("0", "x")) {
             final Path log = Files.createTempFile("lifecycle-badquorum-", ".log");
             final Process p = child(log, "close-fast", EngineLifecycle.QUORUM_WAIT_ENV, bad);
             try {
                 final long[] r = exitAfter(p, System.nanoTime(), 10_000);
                 final String out = Files.readString(log);
-                assertEquals(out, 1, r[0]);
-                assertTrue(out, out.contains("ENGINE_QUORUM_WAIT_MS must be a positive number of milliseconds, got '"
+                assertEquals(out, 78, r[0]);
+                assertTrue(out, out.contains("[LIFECYCLE] REFUSED ENGINE_QUORUM_WAIT_MS must be a positive number of"
+                        + " milliseconds, got '"
                         + bad + "'"));
             } finally {
                 p.destroyForcibly();
@@ -177,16 +225,54 @@ public class EngineLifecycleProcessTest {
         }
     }
 
-    /** Child: the engine-main shape. */
+    /** An unset setting refuses the start: what install reads, and what only installMember reads. */
+    @Test
+    public void anUnsetSettingExits78() throws Exception {
+        final java.util.Map<String, String> rows = new java.util.LinkedHashMap<>();
+        rows.put(EngineLifecycle.SHUTDOWN_TIMEOUT_ENV, "[LIFECYCLE] REFUSED ENGINE_SHUTDOWN_TIMEOUT_MS (or"
+                + " -Dengine.shutdown.timeout.ms) is required: a positive number of milliseconds");
+        rows.put(EngineLifecycle.QUORUM_WAIT_ENV, "[LIFECYCLE] REFUSED ENGINE_QUORUM_WAIT_MS (or"
+                + " -Dengine.quorum.wait.ms) is required: a positive number of milliseconds");
+        rows.put("CLUSTER_PORT_STRIDE", "[LIFECYCLE] REFUSED CLUSTER_PORT_STRIDE (or -Dcluster.port.stride) is"
+                + " required");
+        rows.put(SnapshotLogPruner.FLOOR_MODE_ENV, "[LIFECYCLE] REFUSED RETENTION_FLOOR (or -Dretention.floor) is"
+                + " required: apply or report");
+        rows.put(OffBoxWatermark.MODE_ENV, "[LIFECYCLE] REFUSED RETENTION_OFFBOX (or -Dretention.offbox) is required");
+        rows.put(PeerReachability.PROBE_STREAM_ID_ENV, "[LIFECYCLE] REFUSED ENGINE_REJOIN_PROBE_STREAM_ID (or"
+                + " -Dengine.rejoin.probe.stream.id) is required");
+        for (final java.util.Map.Entry<String, String> row : rows.entrySet()) {
+            final Path log = Files.createTempFile("lifecycle-unset-", ".log");
+            final Process p = child(log, "close-fast", row.getKey(), null);
+            try {
+                final long[] r = exitAfter(p, System.nanoTime(), 10_000);
+                final String out = Files.readString(log);
+                assertEquals(row.getKey() + ": " + out, 78, r[0]);
+                assertTrue(row.getKey() + ": " + out, out.contains(row.getValue()));
+            } finally {
+                p.destroyForcibly();
+                Files.deleteIfExists(log);
+            }
+        }
+    }
+
+    /** install (a process that is not a member) reads only its three settings: the member's may be unset. */
+    @Test
+    public void installRunsWithoutTheMemberSettings() throws Exception {
+        run("plain-cluster-terminated", false, 10_000, List.of(0), withoutMemberOnlySettings());
+    }
+
+    /** Child: the engine-main shape; a mode starting "plain-" installs a lifecycle that is not a member's. */
     public static void main(final String[] args) throws Exception {
-        final String mode = args[0];
+        final boolean plain = args[0].startsWith("plain-");
+        final String mode = plain ? args[0].substring("plain-".length()) : args[0];
         final EngineLifecycle lifecycle;
         try {
-            lifecycle = EngineLifecycle.install("child", System.out::println);
-        } catch (final IllegalArgumentException e) {
-            // The engines construct the lifecycle first; a refused setting is a refused start.
-            System.out.println(e.getMessage());
-            Runtime.getRuntime().halt(1);
+            lifecycle = plain ? EngineLifecycle.install("child", System.out::println)
+                    : EngineLifecycle.installMember("child", System.out::println, System.out::println);
+        } catch (final EngineLifecycle.Refused refused) {
+            // The engines construct the lifecycle first; a refused setting is a refused start, exit 78.
+            System.out.println(refused.getMessage());
+            Runtime.getRuntime().halt(refused.exitCode());
             return;
         }
         final Thread app = new Thread(() -> {

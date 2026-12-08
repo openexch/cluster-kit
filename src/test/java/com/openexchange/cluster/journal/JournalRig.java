@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.journal;
 
+import com.openexchange.cluster.TestSettings;
+
 import com.openexchange.cluster.shadow.ShadowReplay;
 import io.aeron.Aeron;
 import io.aeron.ExclusivePublication;
@@ -292,8 +294,8 @@ final class JournalRig implements AutoCloseable {
     }
 
     JournalRetention retention(final JournalProfile profile, final JournalRetention.Mode mode) {
-        return retention(profile, mode, Set.of(), JournalRetention.Settings.DEFAULT_ALARM_BYTES,
-            JournalRetention.Settings.DEFAULT_STALE_MS);
+        return retention(profile, mode, Set.of(), TestSettings.JOURNAL_RETENTION_ALARM_BYTES,
+            TestSettings.JOURNAL_RETENTION_STALE_MS);
     }
 
     JournalRetention retention(final JournalProfile profile, final JournalRetention.Mode mode,

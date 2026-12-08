@@ -70,10 +70,9 @@ import java.util.function.LongSupplier;
  * reachable and the setting, then records {@link EngineLifecycle#fatal} with {@link EngineLifecycle#EXIT_FATAL}
  * (exit 1): the supervisor restarts the member, which rejoins through its own log and the leader's catch-up.
  *
- * <p>The waits are process settings ({@link EngineLifecycle#REJOIN_WAIT_ENV}, default
- * {@link EngineLifecycle#DEFAULT_REJOIN_WAIT_MS}; {@link EngineLifecycle#LEADER_ELECT_WAIT_ENV}, default
- * {@link EngineLifecycle#DEFAULT_LEADER_ELECT_WAIT_MS}), never replicated state. The poller stops before the components
- * close, like the quorum watchdog's ({@link EngineLifecycle#awaitStop}).
+ * <p>The waits are process settings ({@link EngineLifecycle#REJOIN_WAIT_ENV} and
+ * {@link EngineLifecycle#LEADER_ELECT_WAIT_ENV}, both required), never replicated state. The poller stops before the
+ * components close, like the quorum watchdog's ({@link EngineLifecycle#awaitStop}).
  */
 public final class RejoinWatchdog {
     private final EngineLifecycle lifecycle;
@@ -104,21 +103,6 @@ public final class RejoinWatchdog {
     private long reachableSinceNs;
     private long lastEvidenceNs;
     private boolean quorumLossLogged;
-
-    /** No reachability gate: every poll counts as evidence (the rule before the gate; explicit-supplier hosts). */
-    RejoinWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
-                   final long waitMs) {
-        this(lifecycle, electionState, elections, waitMs, () -> true, EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS,
-                null);
-    }
-
-    /** The leader elect wait at its default ({@link EngineLifecycle#DEFAULT_LEADER_ELECT_WAIT_MS}). */
-    RejoinWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
-                   final long waitMs, final BooleanSupplier quorumReachable, final long windowMs,
-                   final AutoCloseable onStop) {
-        this(lifecycle, electionState, elections, waitMs, EngineLifecycle.DEFAULT_LEADER_ELECT_WAIT_MS,
-                quorumReachable, windowMs, onStop);
-    }
 
     /**
      * @param leaderElectWaitMs how long a leader elect may stay in LEADER_LOG_REPLICATION or LEADER_READY while a

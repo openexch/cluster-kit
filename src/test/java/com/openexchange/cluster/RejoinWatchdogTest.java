@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -31,11 +32,11 @@ public class RejoinWatchdogTest {
     private final AtomicLong elections = new AtomicLong(1);
 
     private EngineLifecycle lifecycle() {
-        return new EngineLifecycle("test-node", logs::add, halts::add, 1_000, 50);
+        return TestSettings.member("test-node", logs::add, halts::add, 1_000, 50);
     }
 
     private RejoinWatchdog watchdog(final EngineLifecycle lf) {
-        return new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS);
+        return new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, TestSettings.LEADER_ELECT_WAIT_MS, () -> true, TestSettings.REJOIN_PEER_WINDOW_MS, null);
     }
 
     private long criticalLines() {
@@ -83,7 +84,7 @@ public class RejoinWatchdogTest {
         final EngineLifecycle lf = lifecycle();
         final AtomicLong ticks = new AtomicLong();
         final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS,
-                EngineLifecycle.DEFAULT_LEADER_ELECT_WAIT_MS, () -> true, 500, null, () -> {
+                TestSettings.LEADER_ELECT_WAIT_MS, () -> true, 500, null, () -> {
                     if (ticks.incrementAndGet() == 3) {
                         throw new IllegalStateException("boom");
                     }
@@ -185,19 +186,18 @@ public class RejoinWatchdogTest {
     }
 
     @Test
-    public void theRejoinWaitIsAPositiveSettingWithTheProductionDefault() {
-        assertEquals(60_000L, EngineLifecycle.DEFAULT_REJOIN_WAIT_MS);
+    public void theRejoinWaitIsARequiredPositiveSetting() {
         assertEquals("ENGINE_REJOIN_WAIT_MS", EngineLifecycle.REJOIN_WAIT_ENV);
         assertEquals("engine.rejoin.wait.ms", EngineLifecycle.REJOIN_WAIT_PROP);
         final String env = EngineLifecycle.REJOIN_WAIT_ENV;
         final String prop = EngineLifecycle.REJOIN_WAIT_PROP;
-        final long def = EngineLifecycle.DEFAULT_REJOIN_WAIT_MS;
-        assertEquals(def, EngineLifecycle.parsePositive(env, null, prop, null, def));
-        assertEquals(1_500L, EngineLifecycle.parsePositive(env, "1500", prop, "9", def));
-        assertEquals(9L, EngineLifecycle.parsePositive(env, "", prop, "9", def));
+        final long def = TestSettings.REJOIN_WAIT_MS;
+        assertThrows(IllegalArgumentException.class, () -> EngineLifecycle.parsePositive(env, null, prop, null));
+        assertEquals(1_500L, EngineLifecycle.parsePositive(env, "1500", prop, "9"));
+        assertEquals(9L, EngineLifecycle.parsePositive(env, "", prop, "9"));
         for (final String bad : List.of("0", "-1", "60s", "x")) {
             try {
-                EngineLifecycle.parsePositive(env, bad, prop, null, def);
+                EngineLifecycle.parsePositive(env, bad, prop, null);
                 fail("accepted " + bad);
             } catch (final IllegalArgumentException e) {
                 assertTrue(e.getMessage(), e.getMessage().startsWith(
@@ -205,13 +205,13 @@ public class RejoinWatchdogTest {
             }
         }
         try {
-            new RejoinWatchdog(lifecycle(), state::get, elections::get, 0);
+            new RejoinWatchdog(lifecycle(), state::get, elections::get, 0, TestSettings.LEADER_ELECT_WAIT_MS, () -> true, TestSettings.REJOIN_PEER_WINDOW_MS, null);
             fail("accepted a zero wait");
         } catch (final IllegalArgumentException e) {
             assertEquals("rejoin wait must be positive", e.getMessage());
         }
         try {
-            new EngineLifecycle("n", logs::add, halts::add, 1_000, 50, 1_000, 0);
+            TestSettings.member("n", logs::add, halts::add, 1_000, 50, 1_000, 0);
             fail("accepted a zero rejoin wait");
         } catch (final IllegalArgumentException e) {
             assertEquals("lifecycle bounds must be positive", e.getMessage());
@@ -225,7 +225,7 @@ public class RejoinWatchdogTest {
      */
     @Test
     public void controlTheWedgeAfterALeaderEndsInExitOneThroughWatchQuorum() throws Exception {
-        final EngineLifecycle lf = new EngineLifecycle("test-node", logs::add, halts::add, 1_000, 50, 60_000, 200);
+        final EngineLifecycle lf = TestSettings.member("test-node", logs::add, halts::add, 1_000, 50, 60_000, 200);
         state.set(ElectionState.FOLLOWER_REPLAY.code());
         final QuorumWatchdog quorum = lf.watchQuorum(state::get, elections::get);
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -263,7 +263,7 @@ public class RejoinWatchdogTest {
     private static final long WINDOW_NS = TimeUnit.MILLISECONDS.toNanos(WINDOW_MS);
 
     private RejoinWatchdog gated(final EngineLifecycle lf) {
-        return new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, quorum::get, WINDOW_MS, null);
+        return new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, TestSettings.LEADER_ELECT_WAIT_MS, quorum::get, WINDOW_MS, null);
     }
 
     private RejoinWatchdog gatedInCanvass(final EngineLifecycle lf) {
@@ -369,7 +369,7 @@ public class RejoinWatchdogTest {
     public void aFailingCheckIsNoEvidenceAndStopClosesTheProbe() {
         final EngineLifecycle lf = lifecycle();
         final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
-        final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, () -> {
+        final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, TestSettings.LEADER_ELECT_WAIT_MS, () -> {
             throw new IllegalStateException("probe broken");
         }, WINDOW_MS, () -> closed.set(true));
         assertFalse(w.poll(0));
@@ -387,13 +387,13 @@ public class RejoinWatchdogTest {
     public void thePeerWindowIsARangedSetting() {
         assertEquals("ENGINE_REJOIN_PEER_WINDOW_MS", EngineLifecycle.REJOIN_PEER_WINDOW_ENV);
         assertEquals("engine.rejoin.peer.window.ms", EngineLifecycle.REJOIN_PEER_WINDOW_PROP);
-        assertEquals(10_000L, EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS);
-        assertEquals(10_000L, EngineLifecycle.parseRanged("E", null, "p", null, 10_000, 1_000, 600_000));
-        assertEquals(1_000L, EngineLifecycle.parseRanged("E", "1000", "p", null, 10_000, 1_000, 600_000));
-        assertEquals(600_000L, EngineLifecycle.parseRanged("E", "", "p", "600000", 10_000, 1_000, 600_000));
+        assertThrows(IllegalArgumentException.class,
+                () -> EngineLifecycle.parseRanged("E", null, "p", null, 1_000, 600_000));
+        assertEquals(1_000L, EngineLifecycle.parseRanged("E", "1000", "p", null, 1_000, 600_000));
+        assertEquals(600_000L, EngineLifecycle.parseRanged("E", "", "p", "600000", 1_000, 600_000));
         for (final String bad : new String[] {"999", "600001", "0", "-1", "abc"}) {
             try {
-                EngineLifecycle.parseRanged("ENGINE_REJOIN_PEER_WINDOW_MS", bad, "p", null, 10_000, 1_000, 600_000);
+                EngineLifecycle.parseRanged("ENGINE_REJOIN_PEER_WINDOW_MS", bad, "p", null, 1_000, 600_000);
                 fail("accepted " + bad);
             } catch (final IllegalArgumentException expected) {
                 assertTrue(expected.getMessage(), expected.getMessage().contains("ENGINE_REJOIN_PEER_WINDOW_MS")
@@ -410,8 +410,8 @@ public class RejoinWatchdogTest {
     @Test
     public void unconfirmedTimeInsideTheWindowDoesNotCountTowardTheTrip() {
         final EngineLifecycle lf = lifecycle();
-        final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, 5_000, quorum::get,
-                EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS, null);
+        final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, 5_000, TestSettings.LEADER_ELECT_WAIT_MS, quorum::get,
+                TestSettings.REJOIN_PEER_WINDOW_MS, null);
         assertFalse(w.poll(0));
         elections.set(2);
         state.set(ElectionState.CANVASS.code());
@@ -601,7 +601,7 @@ public class RejoinWatchdogTest {
     public void unconfirmedTimeDoesNotCountForALeaderElect() {
         final EngineLifecycle lf = lifecycle();
         final RejoinWatchdog w = new RejoinWatchdog(lf, state::get, elections::get, WAIT_MS, LE_WAIT_MS, quorum::get,
-                EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS, null);
+                TestSettings.REJOIN_PEER_WINDOW_MS, null);
         assertFalse(w.poll(0));
         elections.set(2);
         state.set(ElectionState.LEADER_LOG_REPLICATION.code());
@@ -634,12 +634,11 @@ public class RejoinWatchdogTest {
     public void theLeaderElectWaitIsARangedSettingThatMustExceedThePeerWindow() {
         assertEquals("ENGINE_LEADER_ELECT_WAIT_MS", EngineLifecycle.LEADER_ELECT_WAIT_ENV);
         assertEquals("engine.leader.elect.wait.ms", EngineLifecycle.LEADER_ELECT_WAIT_PROP);
-        assertEquals(300_000L, EngineLifecycle.DEFAULT_LEADER_ELECT_WAIT_MS);
         assertEquals(10_000L, EngineLifecycle.MIN_LEADER_ELECT_WAIT_MS);
         assertEquals(3_600_000L, EngineLifecycle.MAX_LEADER_ELECT_WAIT_MS);
         for (final String bad : new String[] {"9999", "3600001", "0", "-1", "5m"}) {
             try {
-                EngineLifecycle.parseRanged(EngineLifecycle.LEADER_ELECT_WAIT_ENV, bad, "p", null, 300_000,
+                EngineLifecycle.parseRanged(EngineLifecycle.LEADER_ELECT_WAIT_ENV, bad, "p", null,
                         EngineLifecycle.MIN_LEADER_ELECT_WAIT_MS, EngineLifecycle.MAX_LEADER_ELECT_WAIT_MS);
                 fail("accepted " + bad);
             } catch (final IllegalArgumentException expected) {
@@ -647,8 +646,8 @@ public class RejoinWatchdogTest {
                         && expected.getMessage().contains("10000..3600000"));
             }
         }
-        assertEquals(null, EngineLifecycle.leaderElectSettingsRefusal(EngineLifecycle.DEFAULT_LEADER_ELECT_WAIT_MS,
-                EngineLifecycle.DEFAULT_REJOIN_PEER_WINDOW_MS));
+        assertEquals(null, EngineLifecycle.leaderElectSettingsRefusal(TestSettings.LEADER_ELECT_WAIT_MS,
+                TestSettings.REJOIN_PEER_WINDOW_MS));
         assertEquals(null, EngineLifecycle.leaderElectSettingsRefusal(10_001, 10_000));
         for (final long wait : new long[] {10_000, 9_000}) {
             final String refusal = EngineLifecycle.leaderElectSettingsRefusal(wait, 10_000);
@@ -677,13 +676,13 @@ public class RejoinWatchdogTest {
         try {
             // equal to the default peer window (10000 ms): in range, refused by the rule
             System.setProperty(EngineLifecycle.LEADER_ELECT_WAIT_PROP, "10000");
-            IllegalArgumentException e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
-                    () -> EngineLifecycle.install("test-node", line -> { }));
-            assertTrue(e.getMessage(), e.getMessage().startsWith(
-                    "ENGINE_LEADER_ELECT_WAIT_MS (10000 ms) must exceed ENGINE_REJOIN_PEER_WINDOW_MS (10000 ms)"));
+            EngineLifecycle.Refused e = org.junit.Assert.assertThrows(EngineLifecycle.Refused.class,
+                    () -> TestSettings.installMember("test-node"));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("[LIFECYCLE] REFUSED "
+                    + "ENGINE_LEADER_ELECT_WAIT_MS (10000 ms) must exceed ENGINE_REJOIN_PEER_WINDOW_MS (10000 ms)"));
             System.setProperty(EngineLifecycle.LEADER_ELECT_WAIT_PROP, "3600001");
-            e = org.junit.Assert.assertThrows(IllegalArgumentException.class,
-                    () -> EngineLifecycle.install("test-node", line -> { }));
+            e = org.junit.Assert.assertThrows(EngineLifecycle.Refused.class,
+                    () -> TestSettings.installMember("test-node"));
             assertTrue(e.getMessage(), e.getMessage().contains(EngineLifecycle.LEADER_ELECT_WAIT_PROP)
                     && e.getMessage().contains("10000..3600000"));
         } finally {

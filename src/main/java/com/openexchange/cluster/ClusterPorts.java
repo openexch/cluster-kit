@@ -61,9 +61,6 @@ public final class ClusterPorts {
     /** Members share a host and need distinct ports: the historical layout. */
     public static final int SHARED_HOST_STRIDE = 100;
 
-    /** One member per address, which is what an orchestrator gives you. */
-    public static final int DEFAULT_STRIDE = 0;
-
     private static volatile int resolvedStride = -1;
 
     private ClusterPorts() {
@@ -71,7 +68,8 @@ public final class ClusterPorts {
 
     /**
      * The configured stride: {@code CLUSTER_PORT_STRIDE}, or
-     * {@code -Dcluster.port.stride}, default 0.
+     * {@code -Dcluster.port.stride}; required: 0 when each member has its own
+     * address, {@link #SHARED_HOST_STRIDE} when members share a host.
      *
      * <p>Resolved once. An unreadable value throws rather than falling back,
      * because a stride that silently reverts to 0 on one host is a member that
@@ -94,7 +92,8 @@ public final class ClusterPorts {
             source = "cluster.port.stride";
         }
         if (raw == null || raw.isBlank()) {
-            return DEFAULT_STRIDE;
+            throw new IllegalArgumentException("CLUSTER_PORT_STRIDE (or -Dcluster.port.stride) is required: 0 when"
+                    + " each member has its own address, " + SHARED_HOST_STRIDE + " when members share a host");
         }
         final int parsed;
         try {

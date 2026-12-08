@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import com.openexchange.cluster.auth.AuthPolicy;
 import com.openexchange.cluster.auth.ClusterSessionClass;
 import com.openexchange.cluster.testkit.RecordedLogFixture;
 import io.aeron.Aeron;
@@ -150,30 +151,29 @@ public class ArchiveClientCredentialsTest {
     }
 
     @Test
-    public void bundleCaptureRequiresAReplicaCredentialSetting() throws Exception {
-        final String property = ArchiveCredentialsRig.POLICY.credentialProperty();
-        final String env = ArchiveCredentialsRig.POLICY.credentialEnv();
-        if (System.getenv(env) != null) {
-            return; // the environment would win over the property
-        }
-        try {
-            System.clearProperty(property);
-            IllegalStateException e = assertThrows(IllegalStateException.class,
-                    () -> BundleCapture.sourceCredentials(ArchiveCredentialsRig.POLICY));
-            assertTrue(e.getMessage(), e.getMessage().contains(env) && e.getMessage().contains("is not set"));
+    public void bundleCaptureRequiresAReplicaCredentialInTheEnvironment() {
+        final AuthPolicy policy = ArchiveCredentialsRig.POLICY;
+        final String env = policy.credentialEnv();
+        final java.util.function.Function<String, String> noProps = name -> null;
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> BundleCapture.sourceCredentials(policy, name -> null, noProps));
+        assertEquals(env + " is not set; this client cannot authenticate to the kittest cluster", e.getMessage());
 
-            System.setProperty(property, "3:GATEWAY:" + "33".repeat(32));
-            e = assertThrows(IllegalStateException.class,
-                    () -> BundleCapture.sourceCredentials(ArchiveCredentialsRig.POLICY));
-            assertTrue(e.getMessage(), e.getMessage().contains("GATEWAY") && !e.getMessage().contains("3333"));
+        e = assertThrows(IllegalStateException.class, () -> BundleCapture.sourceCredentials(policy,
+                name -> name.equals(env) ? ArchiveCredentialsRig.GATEWAY_SPEC : null, noProps));
+        assertTrue(e.getMessage(), e.getMessage().startsWith(env + " claims class GATEWAY")
+                && !e.getMessage().contains("3333"));
 
-            System.setProperty(property, ArchiveCredentialsRig.PEER_SPEC);
-            assertEquals(ClusterSessionClass.REPLICA,
-                    BundleCapture.sourceCredentials(ArchiveCredentialsRig.POLICY).sessionClass());
-            assertEquals(7, BundleCapture.sourceCredentials(ArchiveCredentialsRig.POLICY).keyId());
-        } finally {
-            System.clearProperty(property);
-        }
+        final java.util.function.Function<String, String> peer =
+                name -> name.equals(env) ? ArchiveCredentialsRig.PEER_SPEC : null;
+        assertEquals(ClusterSessionClass.REPLICA, BundleCapture.sourceCredentials(policy, peer, noProps).sessionClass());
+        assertEquals(7, BundleCapture.sourceCredentials(policy, peer, noProps).keyId());
+
+        // the property is refused even beside a valid environment variable, and its value is never echoed
+        e = assertThrows(IllegalStateException.class, () -> BundleCapture.sourceCredentials(policy, peer,
+                name -> name.equals(policy.credentialProperty()) ? ArchiveCredentialsRig.PEER_SPEC : null));
+        assertTrue(e.getMessage(), e.getMessage().startsWith("-D" + policy.credentialProperty() + " is set")
+                && e.getMessage().contains(env) && !e.getMessage().contains("2222"));
     }
 
     @Test

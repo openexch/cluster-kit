@@ -873,10 +873,12 @@ public final class BundleCapture {
      * <cluster> <nodeId> [--watermark=N]}
      *
      * <p>The credential the staging archive presents to the node's archive is the
-     * engine's credential setting ({@code policy}: its env variable, else its
-     * property, for example {@code ME_AUTH_CREDENTIAL}), and it must claim class
-     * {@code REPLICA}, the reader class a member archive admits. It is required:
-     * unset, malformed or of another class, the run is refused with exit 78
+     * engine's credential environment variable ({@code policy}, for example
+     * {@code ME_AUTH_CREDENTIAL}; the environment is its only source), and it must
+     * claim class {@code REPLICA}, the reader class a member archive admits. It is
+     * required: unset, malformed or of another class, or with the engine's
+     * credential system property set at all (a property puts the secret in the
+     * process arguments), the run is refused with exit 78
      * ({@link EngineLifecycle#EXIT_CONFIG}) before anything is opened, and the
      * message never carries the secret.
      *
@@ -917,14 +919,22 @@ public final class BundleCapture {
     }
 
     /**
-     * The capture's credential for the node's archive: {@code policy}'s credential setting, required, class
-     * {@code REPLICA}.
+     * The capture's credential for the node's archive: {@code policy}'s credential environment variable,
+     * required, class {@code REPLICA}.
      *
-     * @throws IllegalStateException naming the setting (never its value) when it is unset, malformed or claims
-     *                               another class
+     * @throws IllegalStateException naming the variable (never its value) when it is unset, malformed or claims
+     *                               another class, or naming the property when the credential property is set
      */
     static ClusterCredentials sourceCredentials(final AuthPolicy policy) {
-        return ClusterCredentials.requireFromEnvironment(
-                java.util.Objects.requireNonNull(policy, "policy"), ClusterSessionClass.REPLICA);
+        return sourceCredentials(policy, System::getenv, System::getProperty);
+    }
+
+    /** As {@link #sourceCredentials(AuthPolicy)} on explicit lookups (tests). */
+    static ClusterCredentials sourceCredentials(final AuthPolicy policy,
+                                                final java.util.function.Function<String, String> env,
+                                                final java.util.function.Function<String, String> props) {
+        final AuthPolicy p = java.util.Objects.requireNonNull(policy, "policy");
+        return ClusterCredentials.requireFrom(env, props, p.credentialProperty(), p.credentialEnv(), p.engine(),
+                ClusterSessionClass.REPLICA);
     }
 }

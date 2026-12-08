@@ -8,7 +8,11 @@ import java.util.Arrays;
 import java.util.HexFormat;
 
 import static com.openexchange.cluster.auth.AuthTestPolicies.ME;
+import static com.openexchange.cluster.auth.AuthTestPolicies.NONE;
 import static com.openexchange.cluster.auth.AuthTestPolicies.SA;
+import static com.openexchange.cluster.auth.AuthTestPolicies.SB;
+import static com.openexchange.cluster.auth.AuthTestPolicies.meRequired;
+import static com.openexchange.cluster.auth.AuthTestPolicies.only;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -89,20 +93,66 @@ public class ClusterCredentialsTest {
     }
 
     @Test
-    public void environmentAndTheClientStartRule() {
-        assertNull(ClusterCredentials.fromEnvironment(ME));
+    public void theCredentialIsReadFromTheEnvironment() {
+        assertNull(ClusterCredentials.fromEnvironment(ME, NONE, NONE));
+        assertNull("blank is unset", ClusterCredentials.fromEnvironment(ME, only("ME_AUTH_CREDENTIAL", " "), NONE));
         final IllegalStateException unset = assertThrows(IllegalStateException.class,
-                () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
-        assertTrue(unset.getMessage(), unset.getMessage().contains("ME_AUTH_CREDENTIAL"));
-        System.setProperty(ME.credentialProperty(), "7:FORWARDER:" + SA);
-        assertEquals(ClusterSessionClass.FORWARDER, ClusterCredentials.fromEnvironment(ME).sessionClass());
+                () -> meRequired(null, ClusterSessionClass.REPLICA));
+        assertEquals("ME_AUTH_CREDENTIAL is not set; this client cannot authenticate to the match cluster",
+                unset.getMessage());
+        assertEquals(ClusterSessionClass.FORWARDER,
+                ClusterCredentials.fromEnvironment(ME, only("ME_AUTH_CREDENTIAL", "7:FORWARDER:" + SA), NONE)
+                        .sessionClass());
         final IllegalStateException wrong = assertThrows(IllegalStateException.class,
-                () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
-        assertTrue(wrong.getMessage(), wrong.getMessage().contains("FORWARDER"));
-        assertFalse(wrong.getMessage().contains(SA));
+                () -> meRequired("7:FORWARDER:" + SA, ClusterSessionClass.REPLICA));
+        assertEquals("ME_AUTH_CREDENTIAL claims class FORWARDER (keyId 7); this client must present [REPLICA]",
+                wrong.getMessage());
+        final ClusterCredentials c = meRequired("7:REPLICA:" + SA, ClusterSessionClass.REPLICA);
+        assertEquals(7, c.keyId());
+        assertArrayEquals(SECRET, c.secret());
+        final IllegalStateException malformed = assertThrows(IllegalStateException.class,
+                () -> meRequired("7:REPLICA:zz"));
+        assertTrue(malformed.getMessage(), malformed.getMessage().startsWith("ME_AUTH_CREDENTIAL is malformed: "));
+        assertFalse(malformed.getMessage(), malformed.getMessage().contains("-D"));
+    }
+
+    /** A system property puts the secret in the process arguments: set at all, it is refused, never read. */
+    @Test
+    public void aCredentialPropertyIsRefusedWithoutItsValue() {
+        final String refusal = "-Dmatch.auth.credential is set; the client credential is read only from the"
+                + " environment variable ME_AUTH_CREDENTIAL (a system property shows the secret in the process list):"
+                + " remove the property";
+        for (final String value : new String[] {"7:REPLICA:" + SA, "7:REPLICA:" + SB, "", " ", "x"}) {
+            // the property alone: refused, not read
+            IllegalStateException e = assertThrows(IllegalStateException.class,
+                    () -> ClusterCredentials.requireFrom(NONE, only("match.auth.credential", value),
+                            "match.auth.credential", "ME_AUTH_CREDENTIAL", "match", ClusterSessionClass.REPLICA));
+            assertEquals(refusal, e.getMessage());
+            assertNull("no cause to print", e.getCause());
+            // beside a valid environment variable: still refused
+            e = assertThrows(IllegalStateException.class,
+                    () -> ClusterCredentials.requireFrom(only("ME_AUTH_CREDENTIAL", "7:REPLICA:" + SA),
+                            only("match.auth.credential", value), "match.auth.credential", "ME_AUTH_CREDENTIAL",
+                            "match", ClusterSessionClass.REPLICA));
+            assertEquals(refusal, e.getMessage());
+            final IllegalArgumentException viaEnv = assertThrows(IllegalArgumentException.class,
+                    () -> ClusterCredentials.fromEnvironment(ME, NONE, only("match.auth.credential", value)));
+            assertEquals(refusal, viaEnv.getMessage());
+        }
+    }
+
+    /** The production entry points consult the real system properties: a set property refuses there too. */
+    @Test
+    public void theProductionReadRefusesASetProperty() {
         System.setProperty(ME.credentialProperty(), "7:REPLICA:" + SA);
-        assertEquals(7, ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA).keyId());
-        System.setProperty(ME.credentialProperty(), "7:REPLICA:zz");
-        assertThrows(IllegalStateException.class, () -> ClusterCredentials.requireFromEnvironment(ME));
+        final IllegalStateException required = assertThrows(IllegalStateException.class,
+                () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
+        assertTrue(required.getMessage(), required.getMessage().startsWith("-Dmatch.auth.credential is set"));
+        assertFalse(required.getMessage(), required.getMessage().contains(SA));
+        final IllegalStateException standalone = assertThrows(IllegalStateException.class,
+                () -> ClusterCredentials.requireFromEnvironment("match.auth.credential", "ME_AUTH_CREDENTIAL",
+                        "match"));
+        assertEquals(required.getMessage(), standalone.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> ClusterCredentials.fromEnvironment(ME));
     }
 }

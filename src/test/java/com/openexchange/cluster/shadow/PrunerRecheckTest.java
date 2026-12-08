@@ -62,6 +62,8 @@ public class PrunerRecheckTest {
                             + " log start " + follower.logStart() + ", leader's " + LEADER_START + ", passes "
                             + pruner.prunesRun());
                 }
+                // the pass counts its wake after its purge returns: the purge is visible first
+                await(() -> pruner.wakesByRecheck() >= 1, "the re-check pass to finish");
                 assertEquals(1, pruner.wakesByRecheck());
                 assertEquals(LEADER_START, pruner.lastAppliedFloor());
                 assertEquals(1, pruner.wakesByShadow());

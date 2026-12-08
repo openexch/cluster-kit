@@ -90,6 +90,13 @@ public class ArchiveClientCredentialsTest {
             assertTrue(LogExtent.describeFailure(refused).startsWith("authentication rejected"));
             final RuntimeException timeout = new io.aeron.exceptions.TimeoutException("connect timed out");
             assertFalse(LogExtent.isAuthenticationRejected(timeout));
+            assertFalse(LogExtent.isCredentialRefused(timeout));
+            assertTrue(LogExtent.isCredentialRefused(refused));
+            // an admitted session whose class may not send the request: the same configuration error
+            final io.aeron.archive.client.ArchiveException unauthorised = new io.aeron.archive.client.ArchiveException(
+                    "ERROR - unauthorised action", io.aeron.archive.client.ArchiveException.UNAUTHORISED_ACTION, 7);
+            assertTrue(LogExtent.isCredentialRefused(new IllegalStateException("wrapped", unauthorised)));
+            assertTrue(LogExtent.describeFailure(unauthorised).startsWith("unauthorised action"));
             assertEquals(String.valueOf(timeout), LogExtent.describeFailure(timeout));
             assertThrows("a session without a credential was admitted", RuntimeException.class,
                     () -> AeronArchive.connect(peerContext(src, new NullCredentialsSupplier(), errors)).close());

@@ -137,4 +137,89 @@ public class FollowerFloorCredentialTest {
         ShadowRig.green("follower floor: a refused credential held the whole log past the member wait ("
                 + "unknown floor control purged to " + givenUp[0] + ")");
     }
+
+    /**
+     * G1: the refusal is sticky. A refused read, then ONE pass with no leader (an election): the floor is unknown
+     * and the log grew past the 1-byte member wait, yet the follower still holds its whole log and names the earlier
+     * refusal. Then the credential is fixed: the next read succeeds and the follower purges to the leader's start.
+     * The control forgets the refusal after its own pass: the leaderless pass gives up and purges to the own
+     * snapshot.
+     */
+    private static long stickyRun(final boolean stickyOff, final String[] report) throws Exception {
+        final int leaderPort = PullRig.freeUdpPort();
+        try (FloorRig leader = new FloorRig(FloorRig.Service.STUB, leaderPort, true);
+             FloorRig follower = new FloorRig()) {
+            leader.archive().purgeSegments(leader.logRecordingId, LEADER_START);
+            final String leaderEp = "localhost:" + leaderPort;
+            final java.util.concurrent.atomic.AtomicReference<com.openexchange.cluster.ClusterMemberPositions.Snapshot>
+                    answer = new java.util.concurrent.atomic.AtomicReference<>(
+                    PrunerSeams.members(1, "localhost:1", 0, 0, leaderEp));
+            final java.util.concurrent.atomic.AtomicReference<CredentialsSupplier> credential =
+                    new java.util.concurrent.atomic.AtomicReference<>(ArchiveCredentialsRig.WRONG_SECRET.supplier());
+            final CredentialsSupplier switching = new CredentialsSupplier() {
+                @Override
+                public byte[] encodedCredentials() {
+                    return credential.get().encodedCredentials();
+                }
+
+                @Override
+                public byte[] onChallenge(final byte[] encodedChallenge) {
+                    return credential.get().onChallenge(encodedChallenge);
+                }
+            };
+            final java.util.concurrent.atomic.AtomicBoolean firstPass = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final SnapshotLogPruner pruner = PrunerSeams.followerQuery(new SnapshotLogPruner(follower.clusterDir,
+                    new AeronArchive.Context()
+                            .aeronDirectoryName(follower.rig.fixture.aeronDirectoryName())
+                            .controlRequestChannel("aeron:ipc")
+                            .controlResponseChannel("aeron:ipc"),
+                    follower.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    .wake(() -> firstPass.getAndSet(false)),
+                    timeoutMs -> answer.get(), switching, POLL_MS, RECHECK_MAX_MS, stickyOff);
+            pruner.start();
+            try {
+                await(() -> pruner.lastWatermarkReport() != null
+                        && pruner.lastWatermarkReport().startsWith("floor refused"), "the refused read");
+                assertEquals(0, follower.logStart());
+                // one election: the members query names no leader
+                answer.set(PrunerSeams.members(1, "localhost:1", -1, 0, leaderEp));
+                await(() -> {
+                    final String r = pruner.lastWatermarkReport();
+                    return r != null && (r.contains("; now: ") || r.startsWith("floor unknown"));
+                }, "a leaderless pass");
+                report[0] = pruner.lastWatermarkReport();
+                final long afterLeaderless = follower.logStart();
+                if (afterLeaderless == 0) {
+                    // the credential is fixed and the leader is back: the next read is the normal floor
+                    credential.set(ArchiveCredentialsRig.PEER.supplier());
+                    answer.set(PrunerSeams.members(1, "localhost:1", 0, 0, leaderEp));
+                    await(() -> follower.logStart() == LEADER_START, "the purge to the leader's start");
+                    assertTrue(pruner.lastWatermarkReport(),
+                            pruner.lastWatermarkReport().startsWith("follower floor=" + LEADER_START));
+                    assertTrue(String.valueOf(pruner.lastError()), pruner.lastError() == null
+                            || !pruner.lastError().contains("refused"));
+                } else {
+                    await(() -> follower.logStart() > 0, "the control's purge");
+                }
+                return afterLeaderless;
+            } finally {
+                pruner.stop();
+            }
+        }
+    }
+
+    @Test
+    public void aRefusalStaysStickyThroughALeaderlessPass() throws Exception {
+        final String[] report = {null};
+        final long held = stickyRun(false, report);
+        assertEquals("a leaderless pass after a refusal purged: " + report[0], 0, held);
+        assertTrue(report[0], report[0].startsWith("floor refused, holding:")
+                && report[0].contains("authentication rejected") && report[0].contains("; now: "));
+
+        final String[] control = {null};
+        final long purged = stickyRun(true, control);
+        assertTrue("control (refusal not sticky): the leaderless pass gave up and purged, report " + control[0],
+                purged > 0 && control[0].startsWith("floor unknown, bound passed"));
+        ShadowRig.green("follower floor: refusal sticky through a leaderless pass; control purged to " + purged);
+    }
 }

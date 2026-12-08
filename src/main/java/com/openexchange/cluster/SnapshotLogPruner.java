@@ -171,6 +171,10 @@ public final class SnapshotLogPruner {
     private boolean floorUnknownGivenUp;
     /** Why the floor is unknown right now, for {@link #lastError()}; null while it is known. */
     private String floorProblem;
+    /** The leader archive's refusal of this member's credential, until a floor is known again (pruner thread). */
+    private String refusedBy;
+    /** Test seam (the sticky refusal's negative control): a refusal is not remembered past its own pass. */
+    boolean refusalStickyOff;
     private volatile long lastAppliedFloor = Long.MAX_VALUE;
 
     // The off-box watermark. Null until offBoxWatermark() wires it; then read from its file on every wake.
@@ -773,7 +777,7 @@ public final class SnapshotLogPruner {
                 throw e; // stop() interrupted the read: a stop, not an unknown floor
             }
             reportDriverLoss(e);
-            if (LogExtent.isAuthenticationRejected(e)) {
+            if (LogExtent.isCredentialRefused(e)) {
                 return floorRefused("the archive of the leader (member " + leader.memberId + ") at "
                     + leader.archiveEndpoint + " refused this member's read of its log start: "
                     + LogExtent.describeFailure(e), snapshotPosition, ownStart);
@@ -841,15 +845,22 @@ public final class SnapshotLogPruner {
         floorUnknownSinceMs = -1;
         floorUnknownGivenUp = false;
         floorProblem = null;
+        refusedBy = null;
     }
 
     /**
      * The leader's archive refused this member's credential: a configuration error, not a leader that is away.
      * Hold the whole log (0) with NO time or byte bound (the member wait is for a peer that may come back by itself;
-     * a wrong credential never does), and say so on every pass. The unknown-floor clock restarts, so a later
-     * unknown floor gets its full wait.
+     * a wrong credential never does), and say so on every pass. The refusal is STICKY: a later pass whose floor is
+     * unknown (no leader during an election, a leader that does not answer) still holds and names it, because the log
+     * grew during the hold and the byte half of the member wait would otherwise fire at once. Only a floor that is
+     * known again ({@link #floorKnown}: a successful read of the leader's log start, or this node leading) clears
+     * it.
      */
     private long floorRefused(final String why, final long snapshotPosition, final long ownStart) {
+        if (!refusalStickyOff) {
+            refusedBy = why; // sticky: only a floor that is known again (floorKnown) clears it
+        }
         floorUnknownSinceMs = -1;
         floorUnknownGivenUp = false;
         floorProblem = "retention floor refused: " + why;
@@ -865,6 +876,16 @@ public final class SnapshotLogPruner {
      * node holds the byte bound of log below its own snapshot, say so and purge to the snapshot again.
      */
     private long floorUnknown(final String why, final long snapshotPosition, final long ownStart, final long nowMs) {
+        final String refused = refusedBy;
+        if (refused != null) {
+            floorProblem = "retention floor refused: " + refused + "; now: " + why;
+            lastWatermarkReport = "floor refused, holding: " + refused + "; now: " + why;
+            System.err.println("[RETENTION] CRITICAL: holding the whole log (start " + ownStart + ", "
+                + (snapshotPosition - ownStart) + " bytes below the snapshot) with no bound: the leader's archive"
+                + " refused this member's credential earlier (" + refused + ") and no read has succeeded since;"
+                + " now: " + why);
+            return 0;
+        }
         if (floorUnknownSinceMs < 0) {
             floorUnknownSinceMs = nowMs;
         }

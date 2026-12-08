@@ -185,10 +185,12 @@ wait, then logs a CRITICAL line and purges to its own snapshot again; while
 the floor is unknown the pruner's `lastError()` says so. The time half of
 the bound runs on the local clock and restarts when leadership moves; the byte
 half needs no clock. A leader archive that REFUSES the follower's credential
-(`authentication rejected`) is a configuration error, not an unknown floor:
-the follower holds its whole log with no time or byte bound and logs a
-CRITICAL line naming the leader's archive on every read until the credential
-is fixed.
+(`authentication rejected`, or `UNAUTHORISED_ACTION` for its class) is a
+configuration error, not an unknown floor: the follower holds its whole log
+with no time or byte bound and logs a CRITICAL line naming the leader's
+archive on every read. The refusal is sticky: a pass in between whose floor is
+unknown (no leader during an election) still holds and names it; only a floor
+that is known again (a successful read of the leader's log start) clears it.
 
 ### Log retention and a copy off the cluster's hosts
 

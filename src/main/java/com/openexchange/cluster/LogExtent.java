@@ -204,15 +204,39 @@ public final class LogExtent {
     }
 
     /**
-     * The log text of a failed read of a peer archive: an authentication rejection is named as one (with what to
-     * fix); anything else is the failure as it came. Aeron answers a refused credential with an explicit
-     * rejection, so a connect that only times out was not refused for its credential.
+     * Whether {@code failure} (or a cause of it) is a peer archive answering {@code UNAUTHORISED_ACTION}: the session
+     * was admitted, but its credential's class may not send that request.
+     */
+    public static boolean isUnauthorisedAction(final Throwable failure) {
+        Throwable t = failure;
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (t instanceof io.aeron.archive.client.ArchiveException a
+                    && a.errorCode() == io.aeron.archive.client.ArchiveException.UNAUTHORISED_ACTION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** An authentication rejection or an unauthorised action: the peer refused what this credential may do. */
+    public static boolean isCredentialRefused(final Throwable failure) {
+        return isAuthenticationRejected(failure) || isUnauthorisedAction(failure);
+    }
+
+    /**
+     * The log text of a failed read of a peer archive: an authentication rejection or an unauthorised action is
+     * named as one (with what to fix); anything else is the failure as it came. Aeron answers a refused credential
+     * with an explicit rejection, so a connect that only times out was not refused for its credential.
      */
     public static String describeFailure(final Throwable failure) {
         if (isAuthenticationRejected(failure)) {
             return "authentication rejected: the peer archive refused this member's credential (the host's peer"
                     + " credential is wrong, of a class the archive does not admit, or not in the peer's key table);"
                     + " a configuration error, not an unreachable peer";
+        }
+        if (isUnauthorisedAction(failure)) {
+            return "unauthorised action: the peer archive admitted this member's credential but refused the request"
+                    + " for its class (" + failure + "); a configuration error, not an unreachable peer";
         }
         return String.valueOf(failure);
     }

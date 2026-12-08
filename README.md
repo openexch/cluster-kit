@@ -315,6 +315,7 @@ java -cp <engine jar> com.openexchange.cluster.journal.JournalReaderTool
   set     --cluster-dir <dir> --engine core|match --cluster-id <n> --genesis-id <g> --journal <j>
           --reader <r> --applied-journal-seq <s> --source <name> [--allow-lower]
   release --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --up-to-journal-seq <s> --reason <text>
+  clear-release --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --reason <text>
   remove  --cluster-dir <dir> --genesis-id <g> --journal <j> --reader <r> --reason <text>
   show    --cluster-dir <dir>
 ```
@@ -349,13 +350,33 @@ are at that moment; nothing is remembered between passes. The states
 | `FOREIGN` (6) | a reader file names another engine, cluster, genesis, journal or reader | hold, CRITICAL |
 | `TAIL_UNKNOWN` (7) | the member's own journal tail cannot be read | hold |
 | `AHEAD` (8) | a reader's bound is above the member's own journal tail | hold; it clears when the member catches up |
-| `MISSING` (9) | a required reader has no file | hold, CRITICAL |
+| `MISSING` (9) | a required or release-forbidden reader has no file | hold, CRITICAL |
 | `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required` and the off-box watermark is not VALID | hold |
+| `RELEASE_FORBIDDEN` (11) | the file of a release-forbidden reader carries any release | hold, CRITICAL |
 
 A reader that stops moving holds the journal; nothing gives up for it. The
 disk grows and two alarms are printed (`JOURNAL_RETENTION_ALARM_BYTES`,
 `JOURNAL_RETENTION_STALE_MS`). The way past it is an operator's `release`
 (said on every pass until a `set` reaches it) or `remove`, per member.
+
+Release-forbidden readers. The engine declares, in code and per journal, the
+readers whose unapplied records must never be purged on an operator's word
+(`JournalRetention.Settings.releaseForbidden(journal, readers)`, `Set.of()` for
+none; every journal must be declared before the agent is built, there is no
+default and no environment setting). For such a reader the bound is
+`applied` alone, and a file of it that carries any release (from the tool or
+edited by hand with its digest recomputed) is `RELEASE_FORBIDDEN`: nothing of
+the journal is purged until `JournalReaderTool clear-release` drops the
+release (the reader's applied journalSeq is kept exactly, never raised), or the
+reader's applied journalSeq reaches the release. A release-forbidden reader is
+also required whatever `JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>` says: a
+missing file of it is `MISSING`. Each pass writes the declaration to
+`<clusterDir>/retention/journal-release-forbidden/<journal>` (format
+`journal-release-forbidden/1`, `journal`, `readers`, `sha256`), and
+`JournalReaderTool release` and `remove` refuse such a reader with exit 65; an
+invalid declaration refuses every release and removal in its journal. Before
+the member's first pass there is no declaration: the tool says it cannot tell
+and goes on, and the member's pass holds the journal.
 
 A purge removes whole segments. The first record at a segment base is read
 through a bounded replay, and the base qualifies when that record is a whole

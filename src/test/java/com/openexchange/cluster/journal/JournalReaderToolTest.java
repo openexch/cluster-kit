@@ -246,6 +246,90 @@ public class JournalReaderToolTest {
         assertEquals(1, file("order", "oe-projector").seq);
     }
 
+    /** A reader the member declared release-forbidden: release refuses (65) and the file is not touched. */
+    @Test
+    public void releaseRefusesAReleaseForbiddenReader() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, set("order", "audit", 100));
+        final byte[] before = Files.readAllBytes(JournalReaders.file(clusterDir, "order", "oe-projector"));
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of("oe-projector"));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, release(500, "projector is down"));
+        assertTrue(err.toString(), err.toString().contains("refused: reader oe-projector of the order journal is"
+            + " release-forbidden on this member"));
+        assertTrue("the file is not touched", java.util.Arrays.equals(before,
+            Files.readAllBytes(JournalReaders.file(clusterDir, "order", "oe-projector"))));
+        // a reader the declaration does not name is released as before
+        assertEquals(err.toString(), 0, run("release", "--cluster-dir", dir, "--genesis-id", "17", "--journal",
+            "order", "--reader", "audit", "--up-to-journal-seq", "500", "--reason", "audit retired"));
+        assertEquals(500, file("order", "audit").releasedUpToJournalSeq);
+        // the declaration of another journal says nothing about this one
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of());
+        JournalReaders.writeReleaseForbidden(clusterDir, "money", java.util.Set.of("oe-projector"));
+        assertEquals(err.toString(), 0, release(500, "projector is down"));
+    }
+
+    /** remove refuses a release-forbidden reader (65) and leaves the file; other readers are removed as before. */
+    @Test
+    public void removeRefusesAReleaseForbiddenReader() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, set("order", "audit", 100));
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of("oe-projector"));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, run("remove", "--cluster-dir", dir, "--genesis-id", "17",
+            "--journal", "order", "--reader", "oe-projector", "--reason", "gone"));
+        assertTrue(err.toString(), err.toString().contains("is release-forbidden on this member"));
+        assertEquals(100, file("order", "oe-projector").appliedJournalSeq);
+        assertEquals(err.toString(), 0, run("remove", "--cluster-dir", dir, "--genesis-id", "17", "--journal",
+            "order", "--reader", "audit", "--reason", "audit retired"));
+        assertTrue(JournalReaders.read(clusterDir, "order", "audit").absent());
+    }
+
+    /** clear-release drops the release and keeps applied exactly, for any reader; it refuses when there is none. */
+    @Test
+    public void clearReleaseKeepsAppliedExactly() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, release(500, "projector is down"));
+        final long seq = file("order", "oe-projector").seq;
+        // works on a release-forbidden reader too: it is the way out of the hold
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of("oe-projector"));
+        final String[] clear = {"clear-release", "--cluster-dir", dir, "--genesis-id", "17", "--journal", "order",
+            "--reader", "oe-projector", "--reason", "projector is back"};
+        assertEquals(err.toString(), 0, run(clear));
+        assertTrue(err.toString(), err.toString().contains("release of reader oe-projector of the order journal"
+            + " cleared by operator (was up to journalSeq 500, applied 100 kept)"));
+        final JournalReaders.Record r = file("order", "oe-projector");
+        assertEquals(100, r.appliedJournalSeq);
+        assertEquals(JournalReaders.NO_RELEASE, r.releasedUpToJournalSeq);
+        assertEquals("", r.releaseReason);
+        assertEquals(seq + 1, r.seq);
+        assertEquals("nothing to clear", JournalReaderTool.EXIT_REFUSED, run(clear));
+        assertEquals("a reason is required", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir",
+            dir, "--genesis-id", "17", "--journal", "order", "--reader", "oe-projector", "--reason", ""));
+        assertEquals("a genesis mismatch", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir", dir,
+            "--genesis-id", "18", "--journal", "order", "--reader", "oe-projector", "--reason", "x"));
+        assertEquals("no file", JournalReaderTool.EXIT_REFUSED, run("clear-release", "--cluster-dir", dir,
+            "--genesis-id", "17", "--journal", "order", "--reader", "nobody", "--reason", "x"));
+    }
+
+    /** An invalid declaration refuses every release of its journal; no declaration is said and not refused. */
+    @Test
+    public void releaseWithAnInvalidOrNoDeclaration() throws Exception {
+        assertEquals(0, set("order", "oe-projector", 100));
+        assertEquals(0, release(500, "projector is down"));
+        assertTrue(err.toString(), err.toString().contains("no release-forbidden declaration at "
+            + JournalReaders.releaseForbiddenFile(clusterDir, "order") + " (the member writes it on its first retention"
+            + " pass): this tool cannot tell whether reader oe-projector is release-forbidden"));
+        assertEquals(0, set("order", "oe-projector", 500));
+        JournalReaders.writeReleaseForbidden(clusterDir, "order", java.util.Set.of());
+        final java.nio.file.Path declaration = JournalReaders.releaseForbiddenFile(clusterDir, "order");
+        final String text = new String(Files.readAllBytes(declaration), StandardCharsets.US_ASCII);
+        assertTrue(text, text.startsWith("format=journal-release-forbidden/1\njournal=order\nreaders=none\nsha256="));
+        // one changed byte, the digest not recomputed: invalid
+        Files.write(declaration, text.replace("readers=none", "readers=nonf").getBytes(StandardCharsets.US_ASCII));
+        assertEquals(JournalReaderTool.EXIT_REFUSED, release(900, "projector is down"));
+        assertTrue(err.toString(), err.toString().contains("sha256 does not match"));
+        assertEquals(JournalReaders.NO_RELEASE, file("order", "oe-projector").releasedUpToJournalSeq);
+    }
+
     @Test
     public void showPrintsEveryReaderOfEveryJournal() {
         assertEquals(0, run("show", "--cluster-dir", dir));

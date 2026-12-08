@@ -154,9 +154,18 @@ public final class JournalReaders {
             this.source = source;
         }
 
-        /** The sequence the member may purge up to for this reader: what it applied, or the operator's release. */
+        /**
+         * The sequence the member may purge up to for this reader: what it applied, or the operator's release. For a
+         * reader its engine declared release-forbidden the member uses {@link #appliedJournalSeq} alone
+         * ({@link JournalRetention#evaluate}).
+         */
         public long bound() {
             return Math.max(appliedJournalSeq, releasedUpToJournalSeq);
+        }
+
+        /** Whether the file carries a release at all (in force or not). */
+        public boolean carriesRelease() {
+            return releasedUpToJournalSeq != NO_RELEASE;
         }
 
         /** Whether an operator's release is in force (above what the reader applied). */
@@ -471,6 +480,137 @@ public final class JournalReaders {
         if (Files.isDirectory(file.getParent())) {
             syncDirectory(file.getParent());
         }
+    }
+
+    // ------------------------------------------------------------------ the release-forbidden declaration
+
+    /**
+     * The directory of the release-forbidden declarations: one file per journal,
+     * {@code <clusterDir>/retention/journal-release-forbidden/<journal>}, written by the member's
+     * {@link JournalRetention} on every pass from what its engine declared in code
+     * ({@link JournalRetention.Settings#releaseForbidden}). {@link JournalReaderTool} reads it to refuse a release of
+     * such a reader. It is a copy for the tool; the member never reads it back to decide anything.
+     *
+     * <pre>
+     * format=journal-release-forbidden/1
+     * journal=settlement
+     * readers=ct-bridge
+     * sha256=...
+     * </pre>
+     *
+     * <p>{@code readers} is the sorted names separated by commas, or {@link #NO_READERS}.</p>
+     */
+    public static final String RELEASE_FORBIDDEN_DIRECTORY = "journal-release-forbidden";
+    public static final String RELEASE_FORBIDDEN_FORMAT = "journal-release-forbidden/1";
+    private static final String[] DECLARATION_KEYS = {"format", "journal", "readers", "sha256"};
+
+    /** One read of a declaration: absent, invalid (with the reason), or the declared readers. */
+    public record Declaration(java.util.Set<String> readers, String invalid) {
+        public boolean absent() {
+            return readers == null && invalid == null;
+        }
+
+        public boolean valid() {
+            return readers != null;
+        }
+    }
+
+    /** Where the declaration of one journal lives. */
+    public static Path releaseForbiddenFile(final File clusterDir, final String journal) {
+        if (!validName(journal)) {
+            throw new IllegalArgumentException("journal '" + journal + "' must be a name");
+        }
+        return clusterDir.toPath().resolve(DIRECTORY).resolve(RELEASE_FORBIDDEN_DIRECTORY).resolve(journal);
+    }
+
+    static byte[] encodeDeclaration(final String journal, final java.util.Set<String> readers) {
+        final String body = "format=" + RELEASE_FORBIDDEN_FORMAT + "\n"
+            + "journal=" + journal + "\n"
+            + "readers=" + (readers.isEmpty() ? NO_READERS : String.join(",", new java.util.TreeSet<>(readers)))
+            + "\n";
+        final byte[] covered = body.getBytes(StandardCharsets.US_ASCII);
+        return (body + "sha256=" + sha256Hex(covered, covered.length) + "\n").getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** Read the declaration of one journal. Never throws for a file that is missing or malformed. */
+    public static Declaration readReleaseForbidden(final File clusterDir, final String journal) {
+        final Path file = releaseForbiddenFile(clusterDir, journal);
+        final byte[] bytes;
+        try {
+            if (Files.size(file) > MAX_FILE_BYTES) {
+                return new Declaration(null, "the file is larger than " + MAX_FILE_BYTES + " bytes");
+            }
+            bytes = Files.readAllBytes(file);
+        } catch (final NoSuchFileException absent) {
+            return new Declaration(null, null);
+        } catch (final IOException e) {
+            return new Declaration(null, "the file could not be read: " + e);
+        }
+        for (final byte b : bytes) {
+            if (b != '\n' && (b < 0x20 || b > 0x7e)) {
+                return new Declaration(null, "a byte outside printable ASCII");
+            }
+        }
+        if (bytes.length == 0 || bytes[bytes.length - 1] != '\n') {
+            return new Declaration(null, "the file does not end with a line end");
+        }
+        final String text = new String(bytes, StandardCharsets.US_ASCII);
+        final String[] lines = text.substring(0, text.length() - 1).split("\n", -1);
+        if (lines.length != DECLARATION_KEYS.length) {
+            return new Declaration(null, "expected " + DECLARATION_KEYS.length + " lines, found " + lines.length);
+        }
+        final String[] values = new String[DECLARATION_KEYS.length];
+        for (int i = 0; i < DECLARATION_KEYS.length; i++) {
+            final String prefix = DECLARATION_KEYS[i] + "=";
+            if (!lines[i].startsWith(prefix)) {
+                return new Declaration(null, "line " + (i + 1) + " must be the key " + DECLARATION_KEYS[i]);
+            }
+            values[i] = lines[i].substring(prefix.length());
+        }
+        if (!RELEASE_FORBIDDEN_FORMAT.equals(values[0])) {
+            return new Declaration(null, "format must be " + RELEASE_FORBIDDEN_FORMAT + ", got '" + values[0] + "'");
+        }
+        if (!sha256Hex(bytes, text.lastIndexOf("sha256=")).equals(values[3])) {
+            return new Declaration(null, "sha256 does not match the content");
+        }
+        if (!journal.equals(values[1])) {
+            return new Declaration(null, "the file is for journal '" + values[1] + "'");
+        }
+        if (NO_READERS.equals(values[2])) {
+            return new Declaration(java.util.Set.of(), null);
+        }
+        final java.util.Set<String> readers = new java.util.TreeSet<>();
+        for (final String name : values[2].split(",", -1)) {
+            if (!validReaderName(name) || !readers.add(name)) {
+                return new Declaration(null, "readers must be distinct reader names separated by commas, or "
+                    + NO_READERS + ", got '" + values[2] + "'");
+            }
+        }
+        return new Declaration(java.util.Collections.unmodifiableSet(readers), null);
+    }
+
+    /** Replace the declaration of one journal (temp file, fsync, atomic rename, fsync of the directory). */
+    static void writeReleaseForbidden(final File clusterDir, final String journal, final java.util.Set<String> readers)
+        throws IOException {
+        for (final String reader : readers) {
+            if (!validReaderName(reader)) {
+                throw new IllegalArgumentException("reader '" + reader + "' must be a reader name");
+            }
+        }
+        final Path file = releaseForbiddenFile(clusterDir, journal);
+        final Path dir = file.getParent();
+        Files.createDirectories(dir);
+        final Path temp = dir.resolve(journal + TEMP_SUFFIX);
+        try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING)) {
+            final ByteBuffer bytes = ByteBuffer.wrap(encodeDeclaration(journal, readers));
+            while (bytes.hasRemaining()) {
+                channel.write(bytes);
+            }
+            channel.force(true);
+        }
+        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        syncDirectory(dir);
     }
 
     private static void syncDirectory(final Path dir) throws IOException {

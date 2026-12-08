@@ -40,6 +40,8 @@ public class JournalRetentionEvaluateTest {
     private final List<String> out = new ArrayList<>();
     private final List<String> err = new ArrayList<>();
     private long now = 1_764_000_000_000L;
+    /** The release-forbidden readers of the retention a test builds. */
+    private Set<String> releaseForbidden = Set.of();
 
     @Before
     public void setUp() throws Exception {
@@ -54,8 +56,8 @@ public class JournalRetentionEvaluateTest {
     }
 
     private JournalRetention retention(final JournalProfile profile, final Mode mode, final String... required) {
-        return new JournalRetention(profile, clusterDir, "core", 0, mode, Set.of(required), 1L << 30, 3_600_000,
-            SystemNanoClock.INSTANCE, out::add, err::add);
+        return new JournalRetention(profile, clusterDir, "core", 0, mode, Set.of(required), releaseForbidden, 1L << 30,
+            3_600_000, SystemNanoClock.INSTANCE, out::add, err::add);
     }
 
     private Report pass(final JournalProfile profile, final Mode mode, final long genesis, final String... required) {
@@ -285,6 +287,174 @@ public class JournalRetentionEvaluateTest {
         }
     }
 
+    private int toolExit(final String... args) {
+        return JournalReaderTool.run(args, new PrintStream(new ByteArrayOutputStream()),
+            new PrintStream(new ByteArrayOutputStream()), () -> now);
+    }
+
+    private int release(final JournalProfile p, final String reader, final long upTo) {
+        return toolExit("release", "--cluster-dir", clusterDir.getAbsolutePath(), "--genesis-id",
+            String.valueOf(GENESIS), "--journal", p.journal(), "--reader", reader, "--up-to-journal-seq",
+            String.valueOf(upTo), "--reason", "bridge is down");
+    }
+
+    /**
+     * A release on a release-forbidden reader holds the journal and purges nothing, in both active modes; the tool
+     * refuses the next one once the member declared the reader; a set at or above the release clears the hold.
+     */
+    @Test
+    public void aReleaseOnAForbiddenReaderHoldsAndPurgesNothing() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final JournalProfile p : PROFILES) {
+            for (final Mode mode : ACTIVE_MODES) {
+                final String what = p.journal() + "/" + mode.text();
+                fresh();
+                set(p, "bridge", 10);
+                set(p, "other", 150);
+                // no pass yet: the tool cannot know the reader is forbidden and writes the release
+                assertEquals(what, 0, release(p, "bridge", 120));
+                final Report r = pass(p, mode, GENESIS);
+                assertHolds(what, r, State.RELEASE_FORBIDDEN);
+                assertEquals("bridge", r.evaluation.subject);
+                assertTrue(what + ": " + err, critical(p.journal() + " journal RELEASE_FORBIDDEN: reader bridge of the "
+                    + p.journal() + " journal is release-forbidden and its file carries a release up to journalSeq 120"));
+                assertFalse("no line says the records may be purged: " + err,
+                    critical("hold of reader bridge of the " + p.journal() + " journal released by operator"));
+                if (mode == Mode.READERS) {
+                    assertTrue(r.problem, r.problem.contains("RELEASE_FORBIDDEN"));
+                }
+                // the pass declared the reader: the tool now refuses, and the file keeps its release
+                assertEquals(new JournalReaders.Declaration(Set.of("bridge"), null),
+                    JournalReaders.readReleaseForbidden(clusterDir, p.journal()));
+                assertEquals(what, JournalReaderTool.EXIT_REFUSED, release(p, "bridge", 130));
+                assertEquals(120, JournalReaders.read(clusterDir, p.journal(), "bridge").record.releasedUpToJournalSeq);
+                // clear-release drops it and keeps what the reader applied: the bound is applied
+                assertEquals(what, 0, toolExit("clear-release", "--cluster-dir", clusterDir.getAbsolutePath(),
+                    "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason",
+                    "release was a mistake"));
+                final JournalReaders.Record kept = JournalReaders.read(clusterDir, p.journal(), "bridge").record;
+                assertEquals(what, 10, kept.appliedJournalSeq);
+                assertEquals(what, JournalReaders.NO_RELEASE, kept.releasedUpToJournalSeq);
+                final Report cleared = pass(p, mode, GENESIS);
+                assertEquals(what, State.VALID, cleared.evaluation.state);
+                assertEquals(what, 10, cleared.evaluation.safeSeq);
+            }
+        }
+    }
+
+    /**
+     * A release-forbidden reader is required: removed while another reader has a file, the journal holds (MISSING)
+     * and nothing is purged, whatever the required readers say; the tool refuses the removal once declared.
+     */
+    @Test
+    public void aRemovedForbiddenReaderHoldsAndPurgesNothing() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final JournalProfile p : PROFILES) {
+            fresh();
+            set(p, "bridge", 10);
+            set(p, "other", 150);
+            // before the first pass the tool cannot know, and removes
+            assertEquals(0, toolExit("remove", "--cluster-dir", clusterDir.getAbsolutePath(), "--genesis-id",
+                String.valueOf(GENESIS), "--journal", p.journal(), "--reader", "bridge", "--reason", "gone"));
+            Report r = pass(p, Mode.READERS, GENESIS);
+            assertHolds(p.journal() + " removed", r, State.MISSING);
+            assertEquals("bridge", r.evaluation.subject);
+            assertTrue(r.evaluation.detail, r.evaluation.detail.contains("the release-forbidden reader bridge has no"
+                + " file"));
+            // set again; now declared, the tool refuses the removal and the file stays
+            set(p, "bridge", 10);
+            assertEquals(State.VALID, pass(p, Mode.REPORT, GENESIS).evaluation.state);
+            assertEquals(JournalReaderTool.EXIT_REFUSED, toolExit("remove", "--cluster-dir",
+                clusterDir.getAbsolutePath(), "--genesis-id", String.valueOf(GENESIS), "--journal", p.journal(),
+                "--reader", "bridge", "--reason", "gone"));
+            assertTrue(JournalReaders.read(clusterDir, p.journal(), "bridge").valid());
+            // a file deleted by hand holds the same way
+            Files.delete(JournalReaders.file(clusterDir, p.journal(), "bridge"));
+            r = pass(p, Mode.READERS, GENESIS);
+            assertHolds(p.journal() + " deleted by hand", r, State.MISSING);
+            assertEquals("bridge", r.evaluation.subject);
+        }
+    }
+
+    /** The control: with the rule off the same release purges records the forbidden reader never applied. */
+    @Test
+    public void releaseForbiddenControl() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        set(JournalRig.ORDER, "bridge", 10);
+        assertEquals(0, release(JournalRig.ORDER, "bridge", 120));
+        JournalRetention.Seams.releaseForbiddenOff = true;
+        try {
+            JournalAudit.nc("release-forbidden", "purged past a release-forbidden reader", () -> {
+                final Report x = pass(JournalRig.ORDER, Mode.READERS, GENESIS);
+                if (x.purges > 0) {
+                    throw new AssertionError("purged past a release-forbidden reader: " + x);
+                }
+            });
+        } finally {
+            JournalRetention.Seams.reset();
+        }
+    }
+
+    /** A file edited by hand to carry a release, its digest recomputed, holds the journal as the tool's does. */
+    @Test
+    public void aHandEditedReleaseOnAForbiddenReaderHolds() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        for (final long upTo : new long[] {120, 5}) {
+            fresh();
+            set(JournalRig.ORDER, "bridge", 10);
+            final java.nio.file.Path file = JournalReaders.file(clusterDir, "order", "bridge");
+            final String text = new String(Files.readAllBytes(file), StandardCharsets.US_ASCII);
+            final String body = text.substring(0, text.lastIndexOf("sha256="))
+                .replace("released_up_to_journal_seq=-1\n", "released_up_to_journal_seq=" + upTo + "\n")
+                .replace("release_reason=\n", "release_reason=edited by hand\n");
+            final byte[] covered = body.getBytes(StandardCharsets.US_ASCII);
+            Files.write(file, (body + "sha256=" + JournalReaders.sha256Hex(covered, covered.length) + "\n")
+                .getBytes(StandardCharsets.US_ASCII));
+            final JournalReaders.Read read = JournalReaders.read(clusterDir, "order", "bridge");
+            assertTrue("the edited file is valid: " + read.invalid, read.valid());
+            assertEquals(upTo, read.record.releasedUpToJournalSeq);
+            final Report r = pass(JournalRig.ORDER, Mode.READERS, GENESIS);
+            // a release below what the reader applied is no release in force, and still holds: any release does
+            assertHolds("hand-edited release up to " + upTo, r, State.RELEASE_FORBIDDEN);
+            assertEquals("bridge", r.evaluation.subject);
+        }
+    }
+
+    /** A release on a reader that is not forbidden still works next to a forbidden one, tool and bound. */
+    @Test
+    public void aReleaseOnANormalReaderStillWorks() throws Exception {
+        releaseForbidden = Set.of("bridge");
+        set(JournalRig.ORDER, "bridge", 150);
+        set(JournalRig.ORDER, "dead", 10);
+        assertEquals(State.VALID, pass(JournalRig.ORDER, Mode.REPORT, GENESIS).evaluation.state);
+        // the member declared bridge; dead is not on the list
+        assertEquals(0, release(JournalRig.ORDER, "dead", 120));
+        final Report r = pass(JournalRig.ORDER, Mode.READERS, GENESIS);
+        assertEquals(State.VALID, r.evaluation.state);
+        assertEquals("min(150, max(10, 120))", 120, r.evaluation.safeSeq);
+        assertTrue(critical("hold of reader dead of the order journal released by operator up to journalSeq 120"));
+        assertFalse(archive.purges.isEmpty());
+    }
+
+    /** The pure function: a forbidden reader's release holds before the tail is looked at; its bound is applied. */
+    @Test
+    public void theForbiddenRowInTheTable() {
+        final JournalRetention.OffBox noOffBox = JournalRetention.OffBox.NONE;
+        final JournalReaders.Entry released = new JournalReaders.Entry("bridge", JournalReaders.Read.of(
+            new JournalReaders.Record("core", 0, GENESIS, "order", "bridge", 100, 150, "why", 2, 1, "t")));
+        final JournalReaders.Entry plain = new JournalReaders.Entry("bridge", JournalReaders.Read.of(
+            new JournalReaders.Record("core", 0, GENESIS, "order", "bridge", 100, -1, "", 2, 1, "t")));
+        assertEquals("forbidden comes before an unreadable tail", State.RELEASE_FORBIDDEN, JournalRetention.evaluate(
+            Mode.READERS, "order", "core", 0, GENESIS, List.of(released), Set.of(), Set.of("bridge"), true,
+            new JournalRetention.TailUnknown("x"), noOffBox).state);
+        assertEquals("not forbidden: the release is the bound", 150, JournalRetention.evaluate(Mode.READERS, "order",
+            "core", 0, GENESIS, List.of(released), Set.of(), Set.of(), true, new JournalRetention.TailKnown(160),
+            noOffBox).safeSeq);
+        assertEquals("forbidden without a release: applied is the bound", 100, JournalRetention.evaluate(Mode.READERS,
+            "order", "core", 0, GENESIS, List.of(plain), Set.of(), Set.of("bridge"), true,
+            new JournalRetention.TailKnown(160), noOffBox).safeSeq);
+    }
+
     /** C5: a hold that is repaired is followed by a start position that advances. */
     @Test
     public void aRepairedHoldPurgesOnTheNextPass() throws Exception {
@@ -336,32 +506,33 @@ public class JournalRetentionEvaluateTest {
         final List<JournalReaders.Entry> none = List.of();
         final JournalRetention.Tail tail = new JournalRetention.TailKnown(160);
         final JournalRetention.OffBox noOffBox = JournalRetention.OffBox.NONE;
-        assertEquals(State.OFF, JournalRetention.evaluate(Mode.OFF, "order", "core", 0, 0, none, Set.of("x"), false,
-            new JournalRetention.TailUnknown("x"), noOffBox).state);
+        assertEquals(State.OFF, JournalRetention.evaluate(Mode.OFF, "order", "core", 0, 0, none, Set.of("x"), Set.of(),
+            false, new JournalRetention.TailUnknown("x"), noOffBox).state);
         assertEquals("no journal comes before unbound", State.NO_JOURNAL, JournalRetention.evaluate(Mode.READERS,
-            "order", "core", 0, 0, none, Set.of(), false, tail, noOffBox).state);
+            "order", "core", 0, 0, none, Set.of(), Set.of(), false, tail, noOffBox).state);
         assertEquals("unbound comes before the readers", State.UNBOUND, JournalRetention.evaluate(Mode.READERS,
-            "order", "core", 0, 0, none, Set.of(), true, tail, noOffBox).state);
+            "order", "core", 0, 0, none, Set.of(), Set.of(), true, tail, noOffBox).state);
         final JournalReaders.Entry ok = new JournalReaders.Entry("r", JournalReaders.Read.of(
             new JournalReaders.Record("core", 0, GENESIS, "order", "r", 100, -1, "", 1, 1, "t")));
         final JournalReaders.Entry bad = new JournalReaders.Entry("b", JournalReaders.Read.invalid("no"));
         assertEquals("an invalid file comes before an unreadable tail", State.INVALID, JournalRetention.evaluate(
-            Mode.READERS, "order", "core", 0, GENESIS, List.of(bad, ok), Set.of(), true,
+            Mode.READERS, "order", "core", 0, GENESIS, List.of(bad, ok), Set.of(), Set.of(), true,
             new JournalRetention.TailUnknown("x"), noOffBox).state);
         assertEquals(State.TAIL_UNKNOWN, JournalRetention.evaluate(Mode.READERS, "order", "core", 0, GENESIS,
-            List.of(ok), Set.of(), true, new JournalRetention.TailUnknown("x"), noOffBox).state);
+            List.of(ok), Set.of(), Set.of(), true, new JournalRetention.TailUnknown("x"), noOffBox).state);
         final JournalRetention.Evaluation valid = JournalRetention.evaluate(Mode.READERS, "order", "core", 0, GENESIS,
-            List.of(ok), Set.of("r"), true, tail, noOffBox);
+            List.of(ok), Set.of("r"), Set.of(), true, tail, noOffBox);
         assertEquals(State.VALID, valid.state);
         assertEquals(100, valid.safeSeq);
         assertEquals(OffBoxWatermark.NO_CONSTRAINT, valid.logFloor);
         assertTrue(valid.purges());
         assertFalse("report never purges", JournalRetention.evaluate(Mode.REPORT, "order", "core", 0, GENESIS,
-            List.of(ok), Set.of(), true, tail, noOffBox).purges());
+            List.of(ok), Set.of(), Set.of(), true, tail, noOffBox).purges());
         assertEquals("a reader at the tail is not ahead", State.VALID, JournalRetention.evaluate(Mode.READERS, "order",
-            "core", 0, GENESIS, List.of(ok), Set.of(), true, new JournalRetention.TailKnown(100), noOffBox).state);
+            "core", 0, GENESIS, List.of(ok), Set.of(), Set.of(), true, new JournalRetention.TailKnown(100),
+            noOffBox).state);
         assertEquals(State.AHEAD, JournalRetention.evaluate(Mode.READERS, "order", "core", 0, GENESIS, List.of(ok),
-            Set.of(), true, new JournalRetention.TailKnown(99), noOffBox).state);
+            Set.of(), Set.of(), true, new JournalRetention.TailKnown(99), noOffBox).state);
     }
 
     // ------------------------------------------------------------------ negative controls (T6)
@@ -442,7 +613,7 @@ public class JournalRetentionEvaluateTest {
     public void retainedBytesAndAStaleReaderAreAlarmsNotLimits() throws Exception {
         set(JournalRig.ORDER, "reader", 40);
         JournalRetention r = new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS, Set.of(),
-            8L * SEG - 1, 1_000, SystemNanoClock.INSTANCE, out::add, err::add);
+            Set.of(), 8L * SEG - 1, 1_000, SystemNanoClock.INSTANCE, out::add, err::add);
         now += 5_000; // the reader file is five seconds old, the stale bound is one
         final Report report = r.pass(archive, GENESIS, JournalRetention.OffBox.NONE, now,
             System.nanoTime() + 10_000_000_000L);
@@ -588,7 +759,7 @@ public class JournalRetentionEvaluateTest {
             }
         };
         final JournalRetention retention = new JournalRetention(JournalRig.ORDER, clusterDir, "core", 0, Mode.READERS,
-            Set.of(), 1L << 30, 3_600_000, () -> clock[0], out::add, err::add);
+            Set.of(), Set.of(), 1L << 30, 3_600_000, () -> clock[0], out::add, err::add);
         out.clear();
         err.clear();
         Report r = retention.pass(slow, GENESIS, JournalRetention.OffBox.NONE, now, deadline);

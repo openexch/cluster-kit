@@ -44,15 +44,24 @@ import java.util.function.Consumer;
  *   <tr><td>no recording of this genesis with bytes</td><td>NO_JOURNAL</td><td>none, nothing to do</td></tr>
  *   <tr><td>the member has no recorded genesis yet</td><td>UNBOUND</td><td>hold</td></tr>
  *   <tr><td>no reader file</td><td>NO_READERS</td><td>hold</td></tr>
- *   <tr><td>a required reader has no file</td><td>MISSING</td><td>hold</td></tr>
+ *   <tr><td>a required or release-forbidden reader has no file</td><td>MISSING</td><td>hold</td></tr>
  *   <tr><td>a reader file is invalid</td><td>INVALID</td><td>hold</td></tr>
  *   <tr><td>a reader file names another engine, cluster, genesis, journal or reader</td><td>FOREIGN</td><td>hold</td></tr>
+ *   <tr><td>the file of a reader the engine declared release-forbidden carries a release</td><td>RELEASE_FORBIDDEN</td>
+ *       <td>hold</td></tr>
  *   <tr><td>the member's own journal tail cannot be read</td><td>TAIL_UNKNOWN</td><td>hold</td></tr>
  *   <tr><td>a reader's bound is above the member's own tail</td><td>AHEAD</td><td>hold</td></tr>
  *   <tr><td>the off-box watermark is required and not VALID</td><td>OFFBOX_HOLD</td><td>hold</td></tr>
  *   <tr><td>otherwise</td><td>VALID</td><td>{@code safeSeq} = the minimum over the readers of
- *       {@code max(applied, released)}</td></tr>
+ *       {@code max(applied, released)}, and of {@code applied} alone for a release-forbidden reader</td></tr>
  * </table>
+ *
+ * <p>A release-forbidden reader ({@link Settings#releaseForbidden}) is one whose unapplied records must never be
+ * purged by an operator's word: the matching engine's settlement reader, whose unapplied records are unsettled fills.
+ * The engine declares it in code; no setting and no file can take it off the list. A file of such a reader that
+ * carries any release, however it got there, holds the journal, and so does a missing file of it (it is required
+ * whatever the setting says). {@link JournalReaderTool} {@code clear-release} drops the release and keeps the
+ * reader's applied sequence.</p>
  *
  * <h2>From {@code journalSeq} to bytes</h2>
  *
@@ -108,7 +117,7 @@ public final class JournalRetention {
     /** What one pass found. The code is the value of the state gauge. */
     public enum State {
         VALID(0), OFF(1), NO_JOURNAL(2), UNBOUND(3), NO_READERS(4), INVALID(5), FOREIGN(6), TAIL_UNKNOWN(7), AHEAD(8),
-        MISSING(9), OFFBOX_HOLD(10);
+        MISSING(9), OFFBOX_HOLD(10), RELEASE_FORBIDDEN(11);
 
         private final int code;
 
@@ -143,6 +152,8 @@ public final class JournalRetention {
         public static volatile boolean offBoxBoundOff;
         /** A reader file of another engine, cluster, genesis, journal or reader is taken as this member's. */
         public static volatile boolean foreignCheckOff;
+        /** A release-forbidden reader is treated as any other: its release holds nothing and counts in the bound. */
+        public static volatile boolean releaseForbiddenOff;
 
         private Seams() {
         }
@@ -156,6 +167,7 @@ public final class JournalRetention {
             tailCoverOff = false;
             offBoxBoundOff = false;
             foreignCheckOff = false;
+            releaseForbiddenOff = false;
         }
     }
 
@@ -199,6 +211,8 @@ public final class JournalRetention {
 
         private final Map<String, Mode> modes;
         private final Map<String, Set<String>> requiredReaders;
+        /** Declared in code by the engine ({@link #releaseForbidden}); a journal with no entry is not declared. */
+        private final Map<String, Set<String>> releaseForbidden;
         private final long pollMs;
         private final long passTimeoutMs;
         private final long alarmBytes;
@@ -222,6 +236,62 @@ public final class JournalRetention {
             this.alarmBytes = ranged(source, ALARM_BYTES_ENV, ALARM_BYTES_PROP, MIN_ALARM_BYTES,
                 MAX_ALARM_BYTES);
             this.staleMs = ranged(source, STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS, MAX_STALE_MS);
+            this.releaseForbidden = Map.of();
+        }
+
+        private Settings(final Settings from, final Map<String, Set<String>> releaseForbidden) {
+            this.modes = from.modes;
+            this.requiredReaders = from.requiredReaders;
+            this.pollMs = from.pollMs;
+            this.passTimeoutMs = from.passTimeoutMs;
+            this.alarmBytes = from.alarmBytes;
+            this.staleMs = from.staleMs;
+            this.releaseForbidden = Collections.unmodifiableMap(releaseForbidden);
+        }
+
+        /**
+         * These settings with the release-forbidden readers of one journal, as the engine declares them in code: a
+         * reader whose unapplied records must never be purged on an operator's word (the matching engine's settlement
+         * reader). For such a reader the member's bound is what it applied, and a file of it that carries any release
+         * holds the journal ({@link State#RELEASE_FORBIDDEN}). Every journal of the settings must be declared before
+         * a {@link JournalRetentionAgent} is built, {@code Set.of()} for none: there is no default.
+         *
+         * @throws IllegalArgumentException the journal was not read, was declared already, or a name is not a reader
+         */
+        public Settings releaseForbidden(final String journal, final Set<String> readers) {
+            if (!modes.containsKey(journal)) {
+                throw new IllegalArgumentException("no settings were read for journal '" + journal + "'");
+            }
+            if (releaseForbidden.containsKey(journal)) {
+                throw new IllegalArgumentException("the release-forbidden readers of journal '" + journal
+                    + "' are declared already: " + releaseForbidden.get(journal));
+            }
+            final Set<String> names = new TreeSet<>();
+            for (final String reader : Objects.requireNonNull(readers, "readers")) {
+                if (!JournalReaders.validReaderName(reader)) {
+                    throw new IllegalArgumentException("release-forbidden reader '" + reader + "' of journal '"
+                        + journal + "' is not a reader name");
+                }
+                names.add(reader);
+            }
+            final Map<String, Set<String>> next = new LinkedHashMap<>(releaseForbidden);
+            next.put(journal, Collections.unmodifiableSet(names));
+            return new Settings(this, next);
+        }
+
+        /**
+         * The release-forbidden readers the engine declared for a journal.
+         *
+         * @throws IllegalArgumentException the engine declared none for it (not even {@code Set.of()})
+         */
+        public Set<String> releaseForbiddenReaders(final String journal) {
+            mode(journal);
+            final Set<String> r = releaseForbidden.get(journal);
+            if (r == null) {
+                throw new IllegalArgumentException("the engine declared no release-forbidden readers for journal '"
+                    + journal + "': Settings.releaseForbidden(journal, readers) is required, Set.of() for none");
+            }
+            return r;
         }
 
         /**
@@ -343,6 +413,9 @@ public final class JournalRetention {
                     .append(REQUIRED_ENV_PREFIX).append(upper).append('=')
                     .append(requiredReaders.get(e.getKey()).isEmpty() ? NO_READERS
                         : String.join(",", requiredReaders.get(e.getKey()))).append(' ');
+                final Set<String> forbidden = releaseForbidden.get(e.getKey());
+                sb.append("release-forbidden ").append(e.getKey()).append('=').append(forbidden == null ? "(undeclared)"
+                    : forbidden.isEmpty() ? NO_READERS : String.join(",", forbidden)).append(' ');
             }
             return sb.append(POLL_MS_ENV).append('=').append(pollMs).append(' ').append(PASS_TIMEOUT_MS_ENV)
                 .append('=').append(passTimeoutMs).append(' ').append(ALARM_BYTES_ENV).append('=').append(alarmBytes)
@@ -611,14 +684,15 @@ public final class JournalRetention {
      * @param genesisId       the genesis id this member has recorded, 0 while it has none
      * @param readers         the files of the journal's reader directory
      * @param requiredReaders reader names that must have a valid file
+     * @param releaseForbidden reader names whose bound is what they applied, and whose release holds the journal
      * @param anyBytes        whether any recording on the journal's stream holds bytes
      * @param tail            the member's own journal tail of this genesis
      * @param offBox          the off-box watermark of this pass
      */
     public static Evaluation evaluate(final Mode mode, final String journal, final String engine, final int clusterId,
                                       final long genesisId, final List<JournalReaders.Entry> readers,
-                                      final Set<String> requiredReaders, final boolean anyBytes, final Tail tail,
-                                      final OffBox offBox) {
+                                      final Set<String> requiredReaders, final Set<String> releaseForbidden,
+                                      final boolean anyBytes, final Tail tail, final OffBox offBox) {
         if (mode == Mode.OFF) {
             return Evaluation.hold(mode, State.OFF, null, null);
         }
@@ -641,10 +715,17 @@ public final class JournalRetention {
         for (final JournalReaders.Entry e : readers) {
             present.add(e.name());
         }
-        for (final String required : new TreeSet<>(requiredReaders)) {
+        final boolean forbidOn = !Seams.releaseForbiddenOff;
+        // a release-forbidden reader is required whatever JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL> says: without
+        // its file the other readers' cursors would decide alone
+        final Set<String> mustHaveFile = new TreeSet<>(requiredReaders);
+        if (forbidOn) {
+            mustHaveFile.addAll(releaseForbidden);
+        }
+        for (final String required : mustHaveFile) {
             if (!present.contains(required) && !unconstrained) {
-                return Evaluation.hold(mode, State.MISSING, required, "the required reader " + required
-                    + " has no file");
+                return Evaluation.hold(mode, State.MISSING, required, (requiredReaders.contains(required)
+                    ? "the required reader " : "the release-forbidden reader ") + required + " has no file");
             }
         }
         for (final JournalReaders.Entry e : readers) {
@@ -663,6 +744,15 @@ public final class JournalRetention {
                     + " cluster_id=" + clusterId + " genesis_id=" + genesisId + " journal=" + journal);
             }
         }
+        for (final JournalReaders.Entry e : readers) {
+            final JournalReaders.Record r = e.read().record;
+            if (forbidOn && releaseForbidden.contains(e.name()) && r.carriesRelease()) {
+                return Evaluation.hold(mode, State.RELEASE_FORBIDDEN, e.name(), "reader " + e.name() + " of the "
+                    + journal + " journal is release-forbidden and its file carries a release up to journalSeq "
+                    + r.releasedUpToJournalSeq + " (applied " + r.appliedJournalSeq + ", reason: " + r.releaseReason
+                    + "): only what it applied may be purged");
+            }
+        }
         if (tail instanceof TailUnknown unknown) {
             return Evaluation.hold(mode, State.TAIL_UNKNOWN, null, "this member's own journal tail could not be read: "
                 + unknown.reason());
@@ -671,12 +761,16 @@ public final class JournalRetention {
         long safeSeq = unconstrained ? tailSeq : Seams.minIsMax ? Long.MIN_VALUE : Long.MAX_VALUE;
         for (final JournalReaders.Entry e : readers) {
             final JournalReaders.Record r = e.read().record;
-            if (!Seams.aheadCheckOff && r.bound() > tailSeq) {
+            // a second layer behind the RELEASE_FORBIDDEN hold above: a forbidden reader that reaches this line carries
+            // no release, so its bound is its applied journalSeq either way; if that hold were ever lost, the
+            // forbidden reader's release still would not move the bound
+            final long bound = forbidOn && releaseForbidden.contains(e.name()) ? r.appliedJournalSeq : r.bound();
+            if (!Seams.aheadCheckOff && bound > tailSeq) {
                 return Evaluation.hold(mode, State.AHEAD, e.name(), "reader " + e.name() + " is at journalSeq "
-                    + r.bound() + ", above this member's own journal tail " + tailSeq
+                    + bound + ", above this member's own journal tail " + tailSeq
                     + " (wrong unit, wrong genesis, or this member is behind)");
             }
-            safeSeq = Seams.minIsMax ? Math.max(safeSeq, r.bound()) : Math.min(safeSeq, r.bound());
+            safeSeq = Seams.minIsMax ? Math.max(safeSeq, bound) : Math.min(safeSeq, bound);
         }
         long logFloor = OffBoxWatermark.NO_CONSTRAINT;
         if (offBox != null && offBox.mode() == OffBoxWatermark.Mode.REQUIRED) {
@@ -763,6 +857,7 @@ public final class JournalRetention {
     private final int clusterId;
     private final Mode mode;
     private final Set<String> requiredReaders;
+    private final Set<String> releaseForbidden;
     private final long alarmBytes;
     private final long staleMs;
     private final NanoClock clock;
@@ -776,6 +871,7 @@ public final class JournalRetention {
      * @param clusterId       this member's cluster id
      * @param mode            this member's mode for the journal
      * @param requiredReaders reader names that must have a valid file
+     * @param releaseForbidden reader names the engine declared release-forbidden ({@link Settings#releaseForbidden})
      * @param alarmBytes      retained bytes above which a CRITICAL line is printed
      * @param staleMs         reader file age above which a CRITICAL line is printed
      * @param clock           the clock of the pass deadline
@@ -784,8 +880,8 @@ public final class JournalRetention {
      */
     public JournalRetention(final JournalProfile profile, final File clusterDir, final String engine,
                             final int clusterId, final Mode mode, final Set<String> requiredReaders,
-                            final long alarmBytes, final long staleMs, final NanoClock clock,
-                            final Consumer<String> out, final Consumer<String> err) {
+                            final Set<String> releaseForbidden, final long alarmBytes, final long staleMs,
+                            final NanoClock clock, final Consumer<String> out, final Consumer<String> err) {
         this.profile = Objects.requireNonNull(profile, "profile");
         this.clusterDir = Objects.requireNonNull(clusterDir, "clusterDir");
         if (!JournalReaders.ENGINE_CORE.equals(engine) && !JournalReaders.ENGINE_MATCH.equals(engine)) {
@@ -795,6 +891,12 @@ public final class JournalRetention {
         this.clusterId = clusterId;
         this.mode = Objects.requireNonNull(mode, "mode");
         this.requiredReaders = Set.copyOf(requiredReaders);
+        this.releaseForbidden = Set.copyOf(releaseForbidden);
+        for (final String reader : this.releaseForbidden) {
+            if (!JournalReaders.validReaderName(reader)) {
+                throw new IllegalArgumentException("release-forbidden reader '" + reader + "' is not a reader name");
+            }
+        }
         this.alarmBytes = alarmBytes;
         this.staleMs = staleMs;
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -808,6 +910,30 @@ public final class JournalRetention {
 
     public Mode mode() {
         return mode;
+    }
+
+    public Set<String> releaseForbidden() {
+        return releaseForbidden;
+    }
+
+    /**
+     * Write what the engine declared release-forbidden for this journal where {@link JournalReaderTool} reads it,
+     * when the file does not already say it. A failure is a CRITICAL line and nothing more: the tool then cannot
+     * refuse such a release, and the evaluation still holds the journal on one.
+     */
+    private void declareReleaseForbidden() {
+        final String journal = profile.journal();
+        try {
+            final JournalReaders.Declaration now = JournalReaders.readReleaseForbidden(clusterDir, journal);
+            if (!now.valid() || !now.readers().equals(releaseForbidden)) {
+                JournalReaders.writeReleaseForbidden(clusterDir, journal, releaseForbidden);
+            }
+        } catch (final IOException | RuntimeException failed) {
+            err.accept(LOG + "CRITICAL: the release-forbidden readers " + new TreeSet<>(releaseForbidden) + " of the "
+                + journal + " journal could not be written to "
+                + JournalReaders.releaseForbiddenFile(clusterDir, journal) + " (" + failed + "): JournalReaderTool"
+                + " cannot refuse a release of one of them; this member still holds the journal on such a release.");
+        }
     }
 
     /** The largest last sequence over the recordings of this genesis (the member's own durable journal tail). */
@@ -865,6 +991,7 @@ public final class JournalRetention {
      */
     public Report pass(final Archive archive, final long genesisId, final OffBox offBox, final long nowMs,
                        final long deadlineNs) {
+        declareReleaseForbidden();
         final List<Recording> listed = archive.list();
         final Set<Long> listedIds = new HashSet<>();
         long retained = 0;
@@ -878,7 +1005,7 @@ public final class JournalRetention {
         }
         if (mode == Mode.OFF) {
             final Evaluation off = evaluate(mode, profile.journal(), engine, clusterId, genesisId, List.of(), Set.of(),
-                withBytes > 0, new TailNone(), offBox);
+                releaseForbidden, withBytes > 0, new TailNone(), offBox);
             return new Report(profile.journal(), off, -1, retained, withBytes, 0, List.of(), -1, List.of(), 0, 0, 0,
                 false, null);
         }
@@ -909,7 +1036,8 @@ public final class JournalRetention {
         final Evaluation evaluation = listFailure != null && withBytes > 0 && genesisId != 0
             ? Evaluation.hold(mode, State.INVALID, "(directory)", "the reader directory could not be listed: "
                 + listFailure)
-            : evaluate(mode, profile.journal(), engine, clusterId, genesisId, entries, requiredReaders, withBytes > 0,
+            : evaluate(mode, profile.journal(), engine, clusterId, genesisId, entries, requiredReaders,
+                releaseForbidden, withBytes > 0,
                 // an unbound member's tail is not read: the table answers UNBOUND before it looks at the tail
                 survey == null && withBytes > 0 ? new TailUnknown("not read") : tail, offBox);
 
@@ -1231,11 +1359,25 @@ public final class JournalRetention {
                 err.accept(LOG + "CRITICAL: " + journal + " journal reader file FOREIGN: " + e.detail + ". "
                     + consequence + " Remove it (JournalReaderTool remove), then set it for this member.");
                 break;
+            case RELEASE_FORBIDDEN:
+                err.accept(LOG + "CRITICAL: " + journal + " journal RELEASE_FORBIDDEN: " + e.detail + ". "
+                    + consequence + " A release of this reader is never honoured: clear it with JournalReaderTool"
+                    + " clear-release (the reader's applied journalSeq is kept), or it clears once the reader's"
+                    + " applied journalSeq reaches it.");
+                break;
             default:
                 break;
         }
         for (final JournalReaders.Entry entry : entries) {
-            if (entry.read().valid() && entry.read().record.released()) {
+            final boolean forbidden = !Seams.releaseForbiddenOff && releaseForbidden.contains(entry.name());
+            if (forbidden && entry.read().valid() && entry.read().record.carriesRelease()
+                && !(e.state == State.RELEASE_FORBIDDEN && entry.name().equals(e.subject))) {
+                // another hold came first in the table: the release on a forbidden reader is still said
+                err.accept(LOG + "CRITICAL: " + journal + " journal RELEASE_FORBIDDEN: reader " + entry.name()
+                    + " is release-forbidden and its file carries a release up to journalSeq "
+                    + entry.read().record.releasedUpToJournalSeq + ". " + consequence);
+            }
+            if (!forbidden && entry.read().valid() && entry.read().record.released()) {
                 final JournalReaders.Record r = entry.read().record;
                 err.accept(LOG + "CRITICAL: hold of reader " + r.reader + " of the " + journal + " journal released by"
                     + " operator up to journalSeq " + r.releasedUpToJournalSeq + " (applied " + r.appliedJournalSeq

@@ -63,7 +63,8 @@ public class JournalRetentionAgentTest {
     private static Settings settings(final Map<String, String> env) {
         final Map<String, String> all = new java.util.HashMap<>(REQUIRED);
         all.putAll(env);
-        return Settings.parse((e, p) -> all.get(e), "money", "order");
+        return Settings.parse((e, p) -> all.get(e), "money", "order").releaseForbidden("money", Set.of())
+            .releaseForbidden("order", Set.of());
     }
 
     private JournalRetentionAgent agent(final Map<String, String> env) {
@@ -301,6 +302,32 @@ public class JournalRetentionAgentTest {
         assertTrue(metrics, metrics.contains("core_journal_retention_retained_bytes{journal=\"money\"} 0\n"));
         assertNull(agent.lastError());
         assertTrue("off prints no alarm: " + err, err.isEmpty());
+    }
+
+    /** The release-forbidden readers are declared in code for every journal; there is no default and no env. */
+    @Test
+    public void releaseForbiddenIsDeclaredPerJournalInCode() {
+        final Map<String, String> all = new java.util.HashMap<>(REQUIRED);
+        final Settings bare = Settings.parse((e, p) -> all.get(e), "money", "order");
+        String message = assertThrows(IllegalArgumentException.class, () -> bare.releaseForbiddenReaders("order"))
+            .getMessage();
+        assertTrue(message, message.contains("the engine declared no release-forbidden readers for journal 'order'"));
+        // an agent is not built on undeclared settings: nothing is retained without the declaration
+        message = assertThrows(IllegalArgumentException.class, () -> new JournalRetentionAgent(rig.clusterDir,
+            rig.archiveContext(), "core", 0, () -> genesis, bare.releaseForbidden("money", Set.of()),
+            List.of(JournalRig.MONEY, JournalRig.ORDER))).getMessage();
+        assertTrue(message, message.contains("journal 'order'"));
+        final Settings s = bare.releaseForbidden("money", Set.of()).releaseForbidden("order", Set.of("ct-bridge"));
+        assertEquals(Set.of(), s.releaseForbiddenReaders("money"));
+        assertEquals(Set.of("ct-bridge"), s.releaseForbiddenReaders("order"));
+        assertTrue(s.toString(), s.toString().contains("release-forbidden order=ct-bridge "));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> s.releaseForbidden("order", Set.of()))
+            .getMessage().contains("declared already"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> bare.releaseForbidden("other", Set.of()))
+            .getMessage().contains("no settings were read for journal 'other'"));
+        for (final String bad : new String[] {"none", "NONE", "a b", "x.tmp", ""}) {
+            assertThrows(bad, IllegalArgumentException.class, () -> bare.releaseForbidden("order", Set.of(bad)));
+        }
     }
 
     @Test

@@ -926,15 +926,17 @@ public final class BundleCapture {
      *                               another class, or naming the property when the credential property is set
      */
     static ClusterCredentials sourceCredentials(final AuthPolicy policy) {
-        return sourceCredentials(policy, System::getenv, System::getProperty);
+        return sourceCredentials(policy, System::getenv);
     }
 
-    /** As {@link #sourceCredentials(AuthPolicy)} on explicit lookups (tests). */
+    /**
+     * As {@link #sourceCredentials(AuthPolicy)} with the environment from {@code env} (tests); the credential
+     * property is always checked against the real system properties.
+     */
     static ClusterCredentials sourceCredentials(final AuthPolicy policy,
-                                                final java.util.function.Function<String, String> env,
-                                                final java.util.function.Function<String, String> props) {
+                                                final java.util.function.Function<String, String> env) {
         final AuthPolicy p = java.util.Objects.requireNonNull(policy, "policy");
-        return ClusterCredentials.requireFrom(env, props, p.credentialProperty(), p.credentialEnv(), p.engine(),
+        return ClusterCredentials.requireFrom(env, p.credentialProperty(), p.credentialEnv(), p.engine(),
                 ClusterSessionClass.REPLICA);
     }
 }

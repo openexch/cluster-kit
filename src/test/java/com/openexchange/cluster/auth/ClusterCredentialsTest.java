@@ -153,6 +153,11 @@ public class ClusterCredentialsTest {
                 () -> ClusterCredentials.requireFromEnvironment("match.auth.credential", "ME_AUTH_CREDENTIAL",
                         "match"));
         assertEquals(required.getMessage(), standalone.getMessage());
+        // the public environment seam cannot switch the property check off: it reads the real system properties
+        final IllegalStateException seam = assertThrows(IllegalStateException.class,
+                () -> ClusterCredentials.requireFrom(only("ME_AUTH_CREDENTIAL", "7:REPLICA:" + SA),
+                        "match.auth.credential", "ME_AUTH_CREDENTIAL", "match", ClusterSessionClass.REPLICA));
+        assertEquals(required.getMessage(), seam.getMessage());
         assertThrows(IllegalArgumentException.class, () -> ClusterCredentials.fromEnvironment(ME));
     }
 }

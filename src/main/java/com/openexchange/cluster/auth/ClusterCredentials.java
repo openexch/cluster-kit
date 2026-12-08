@@ -123,8 +123,8 @@ public final class ClusterCredentials {
         return fromEnvironment(policy, System::getenv, System::getProperty);
     }
 
-    /** As {@link #fromEnvironment(AuthPolicy)} on explicit lookups (tests). */
-    public static ClusterCredentials fromEnvironment(final AuthPolicy policy, final Function<String, String> env,
+    /** As {@link #fromEnvironment(AuthPolicy)} on explicit lookups (this package's tests). */
+    static ClusterCredentials fromEnvironment(final AuthPolicy policy, final Function<String, String> env,
                                                      final Function<String, String> props) {
         return read(policy.credentialProperty(), policy.credentialEnv(), env, props);
     }
@@ -147,11 +147,23 @@ public final class ClusterCredentials {
     public static ClusterCredentials requireFromEnvironment(final String property, final String env,
                                                             final String engine,
                                                             final ClusterSessionClass... expected) {
-        return requireFrom(System::getenv, System::getProperty, property, env, engine, expected);
+        return requireFrom(System::getenv, property, env, engine, expected);
     }
 
-    /** As {@link #requireFromEnvironment(String, String, String, ClusterSessionClass...)} on explicit lookups (tests). */
-    public static ClusterCredentials requireFrom(final Function<String, String> envLookup,
+    /**
+     * As {@link #requireFromEnvironment(String, String, String, ClusterSessionClass...)} with the environment from
+     * {@code envLookup} (a test seam: a JVM cannot set its own environment). The property check is not injectable:
+     * it always reads {@link System#getProperty}, so no caller can switch the refusal of a set property off.
+     */
+    public static ClusterCredentials requireFrom(final Function<String, String> envLookup, final String property,
+                                                 final String env, final String engine,
+                                                 final ClusterSessionClass... expected) {
+        return requireFrom(java.util.Objects.requireNonNull(envLookup, "envLookup"), System::getProperty, property,
+                env, engine, expected);
+    }
+
+    /** As {@link #requireFrom(Function, String, String, String, ClusterSessionClass...)} on both lookups (this package's tests). */
+    static ClusterCredentials requireFrom(final Function<String, String> envLookup,
                                                  final Function<String, String> propLookup,
                                                  final String property, final String env, final String engine,
                                                  final ClusterSessionClass... expected) {

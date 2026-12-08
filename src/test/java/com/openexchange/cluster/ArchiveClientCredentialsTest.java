@@ -154,26 +154,43 @@ public class ArchiveClientCredentialsTest {
     public void bundleCaptureRequiresAReplicaCredentialInTheEnvironment() {
         final AuthPolicy policy = ArchiveCredentialsRig.POLICY;
         final String env = policy.credentialEnv();
-        final java.util.function.Function<String, String> noProps = name -> null;
+        System.clearProperty(policy.credentialProperty());
         IllegalStateException e = assertThrows(IllegalStateException.class,
-                () -> BundleCapture.sourceCredentials(policy, name -> null, noProps));
+                () -> BundleCapture.sourceCredentials(policy, name -> null));
         assertEquals(env + " is not set; this client cannot authenticate to the kittest cluster", e.getMessage());
 
         e = assertThrows(IllegalStateException.class, () -> BundleCapture.sourceCredentials(policy,
-                name -> name.equals(env) ? ArchiveCredentialsRig.GATEWAY_SPEC : null, noProps));
+                name -> name.equals(env) ? ArchiveCredentialsRig.GATEWAY_SPEC : null));
         assertTrue(e.getMessage(), e.getMessage().startsWith(env + " claims class GATEWAY")
                 && !e.getMessage().contains("3333"));
 
         final java.util.function.Function<String, String> peer =
                 name -> name.equals(env) ? ArchiveCredentialsRig.PEER_SPEC : null;
-        assertEquals(ClusterSessionClass.REPLICA, BundleCapture.sourceCredentials(policy, peer, noProps).sessionClass());
-        assertEquals(7, BundleCapture.sourceCredentials(policy, peer, noProps).keyId());
+        assertEquals(ClusterSessionClass.REPLICA, BundleCapture.sourceCredentials(policy, peer).sessionClass());
+        assertEquals(7, BundleCapture.sourceCredentials(policy, peer).keyId());
+    }
 
-        // the property is refused even beside a valid environment variable, and its value is never echoed
-        e = assertThrows(IllegalStateException.class, () -> BundleCapture.sourceCredentials(policy, peer,
-                name -> name.equals(policy.credentialProperty()) ? ArchiveCredentialsRig.PEER_SPEC : null));
-        assertTrue(e.getMessage(), e.getMessage().startsWith("-D" + policy.credentialProperty() + " is set")
-                && e.getMessage().contains(env) && !e.getMessage().contains("2222"));
+    /**
+     * The production entry point ({@code BundleCapture.run} calls the one-argument form) checks the real system
+     * properties: a set credential property is refused even beside a valid environment variable, without its value.
+     */
+    @Test
+    public void bundleCaptureRefusesASetCredentialProperty() {
+        final AuthPolicy policy = ArchiveCredentialsRig.POLICY;
+        final String env = policy.credentialEnv();
+        try {
+            System.setProperty(policy.credentialProperty(), ArchiveCredentialsRig.PEER_SPEC);
+            IllegalStateException e = assertThrows(IllegalStateException.class,
+                    () -> BundleCapture.sourceCredentials(policy));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("-D" + policy.credentialProperty() + " is set")
+                    && e.getMessage().contains(env) && !e.getMessage().contains("2222"));
+            e = assertThrows(IllegalStateException.class, () -> BundleCapture.sourceCredentials(policy,
+                    name -> name.equals(env) ? ArchiveCredentialsRig.PEER_SPEC : null));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("-D" + policy.credentialProperty() + " is set")
+                    && !e.getMessage().contains("2222"));
+        } finally {
+            System.clearProperty(policy.credentialProperty());
+        }
     }
 
     @Test

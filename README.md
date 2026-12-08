@@ -290,8 +290,10 @@ other members' attestations) and `ShadowPuller` (its listing clients and every
 replication, through `ReplicationParams.encodedCredentials`) take the same
 required credential in their constructors; the replica passes its `REPLICA`
 credential to its puller. `BundleCapture.run(args, schema, policy)` reads the
-engine's credential setting (`policy`, for example `ME_AUTH_CREDENTIAL`), which
-must claim class `REPLICA`, and exits 78 without it; its staging archive
+engine's credential environment variable (`policy`, for example
+`ME_AUTH_CREDENTIAL`; the environment is its only source), which must claim
+class `REPLICA`, and exits 78 without it or when the engine's credential system
+property is set at all; its staging archive
 presents it to the source archive when it replicates
 (`StagingArchive.launch(root, sourceCredentials)`).
 

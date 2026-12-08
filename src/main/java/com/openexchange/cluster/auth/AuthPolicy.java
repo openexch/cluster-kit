@@ -7,7 +7,7 @@ import java.util.Set;
 
 /**
  * What one engine allows of the shared K6 v1 authority: where its key table and its clients' credential
- * are read from, which session classes a key may carry, and whether a key may be scoped to explicit users.
+ * are read from (the credential from its environment variable only), which session classes a key may carry, and whether a key may be scoped to explicit users.
  * Immutable. The key table is node-local input; only the principal it mints is replicated.
  */
 public final class AuthPolicy {
@@ -36,8 +36,9 @@ public final class AuthPolicy {
      * @param engine             a short name for messages, e.g. "core" or "match"
      * @param keysProperty       system property holding the key table (wins over the env variable)
      * @param keysEnv            environment variable holding the key table
-     * @param credentialProperty system property holding a client credential (wins over the env variable)
-     * @param credentialEnv      environment variable holding a client credential
+     * @param credentialProperty system property that must NOT be set: a client refuses to start when it is
+     *                           (a property puts the secret in the process arguments)
+     * @param credentialEnv      environment variable holding a client credential, its only source
      * @param userScopeAllowed   false: every key must be {@code users=*}; an explicit id list fails the load
      * @param allowedClasses     the classes a key may carry; never UNSET
      */
@@ -90,7 +91,10 @@ public final class AuthPolicy {
         return userScopeAllowed;
     }
 
-    /** The system property when set and not blank, else the environment variable; null when neither is set. */
+    /**
+     * The system property when set and not blank, else the environment variable; null when neither is set. The key
+     * table's read; the client credential is read by {@link ClusterCredentials} from the environment only.
+     */
     static String read(final String property, final String env) {
         String spec = System.getProperty(property);
         if (spec == null || spec.isBlank()) {
@@ -102,6 +106,6 @@ public final class AuthPolicy {
     @Override
     public String toString() {
         return "AuthPolicy{" + engine + " keys=" + keysEnv + "/-D" + keysProperty + " credential=" + credentialEnv
-                + "/-D" + credentialProperty + " classes=" + allowedClasses + " userScope=" + userScopeAllowed + "}";
+                + " classes=" + allowedClasses + " userScope=" + userScopeAllowed + "}";
     }
 }

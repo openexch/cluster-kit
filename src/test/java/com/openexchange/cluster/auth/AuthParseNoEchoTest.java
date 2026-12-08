@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.auth;
 
-import org.junit.After;
 import org.junit.Test;
 
 import java.io.PrintWriter;
@@ -16,6 +15,9 @@ import static com.openexchange.cluster.auth.AuthTestPolicies.CORE;
 import static com.openexchange.cluster.auth.AuthTestPolicies.ME;
 import static com.openexchange.cluster.auth.AuthTestPolicies.SA;
 import static com.openexchange.cluster.auth.AuthTestPolicies.SB;
+import static com.openexchange.cluster.auth.AuthTestPolicies.NONE;
+import static com.openexchange.cluster.auth.AuthTestPolicies.meRequired;
+import static com.openexchange.cluster.auth.AuthTestPolicies.only;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -36,12 +38,6 @@ public class AuthParseNoEchoTest {
     static final String SC = "3141592653589793238462643383279502884197" + "abcdef0123456789abcdef01";
 
     private static final String[] SECRETS = {SA, SB, SC};
-
-    @After
-    public void clear() {
-        System.clearProperty(ME.credentialProperty());
-        System.clearProperty(CORE.credentialProperty());
-    }
 
     /**
      * Message, toString and stack trace of the whole chain hold neither the secret nor any 16 chars of it, nor
@@ -103,11 +99,10 @@ public class AuthParseNoEchoTest {
                 "credential is malformed: field 2 (session class) is not a known class");
         assertFalse(cred.getMessage(), cred.getMessage().contains(keyId));
         credRefusal(keyId + ":ADMIN:" + rest, SC, "credential is malformed: field 3 (secret)");
-        System.setProperty(ME.credentialProperty(), keyId + ":" + rest + ":ADMIN");
         final IllegalStateException required = assertThrows(IllegalStateException.class,
-                () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
+                () -> meRequired(keyId + ":" + rest + ":ADMIN", ClusterSessionClass.REPLICA));
         assertNoEcho(required, SC);
-        assertEquals("ME_AUTH_CREDENTIAL (-Dmatch.auth.credential) is malformed: field 2 (session class) is not a"
+        assertEquals("ME_AUTH_CREDENTIAL is malformed: field 2 (session class) is not a"
                 + " known class; expected a name or code of one of " + ClusterSessionClass.KNOWN,
                 required.getMessage());
         // beside a 64-hex secret field the keyId cannot be a piece of it, and is named
@@ -259,33 +254,33 @@ public class AuthParseNoEchoTest {
         for (String s : SECRETS) {
             for (String[] row : CRED_PERMUTED) {
                 final String spec = row[0].replace("S", s);
-                final String expected = row[1].replace("credential", "ME_AUTH_CREDENTIAL (-Dmatch.auth.credential)");
-                System.setProperty(ME.credentialProperty(), spec);
+                final String expected = row[1].replace("credential", "ME_AUTH_CREDENTIAL");
                 final IllegalArgumentException viaEnv = assertThrows(IllegalArgumentException.class,
-                        () -> ClusterCredentials.fromEnvironment(ME));
+                        () -> ClusterCredentials.fromEnvironment(ME, only("ME_AUTH_CREDENTIAL", spec), NONE));
                 assertNoEcho(viaEnv, s);
                 assertTrue(viaEnv.getMessage(), viaEnv.getMessage().contains(expected));
+                assertFalse("names the variable only: " + viaEnv.getMessage(), viaEnv.getMessage().contains("-D"));
                 final IllegalStateException required = assertThrows(IllegalStateException.class,
-                        () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
+                        () -> meRequired(spec, ClusterSessionClass.REPLICA));
                 assertNoEcho(required, s);
                 assertTrue(required.getMessage(), required.getMessage().contains(expected));
-                final IllegalStateException standalone = assertThrows(IllegalStateException.class,
-                        () -> ClusterCredentials.requireFromEnvironment("match.auth.credential", "ME_AUTH_CREDENTIAL",
-                                "match"));
-                assertNoEcho(standalone, s);
-                assertTrue(standalone.getMessage(), standalone.getMessage().contains(expected));
+                assertFalse("names the variable only: " + required.getMessage(), required.getMessage().contains("-D"));
+                // the same value as a system property is refused for being a property, before it is parsed
+                final IllegalStateException asProperty = assertThrows(IllegalStateException.class,
+                        () -> ClusterCredentials.requireFrom(NONE, only("match.auth.credential", spec),
+                                "match.auth.credential", "ME_AUTH_CREDENTIAL", "match"));
+                assertNoEcho(asProperty, s);
+                assertTrue(asProperty.getMessage(), asProperty.getMessage().startsWith("-Dmatch.auth.credential is set"));
             }
             // a host that reads the value from its own settings names it the same way
             final IllegalArgumentException named = assertThrows(IllegalArgumentException.class,
-                    () -> ClusterCredentials.fromSpec("1:" + s + ":ADMIN",
-                            "CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"));
+                    () -> ClusterCredentials.fromSpec("1:" + s + ":ADMIN", "CORE_AUTH_CREDENTIAL"));
             assertNoEcho(named, s);
-            assertTrue(named.getMessage(), named.getMessage().startsWith("CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"
+            assertTrue(named.getMessage(), named.getMessage().startsWith("CORE_AUTH_CREDENTIAL"
                     + " is malformed: field 2 (session class) is not a known class"));
             // a well-formed credential of the wrong class: the refusal names the class and keyId, never the secret
-            System.setProperty(ME.credentialProperty(), "7:FORWARDER:" + s);
             final IllegalStateException wrong = assertThrows(IllegalStateException.class,
-                    () -> ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA));
+                    () -> meRequired("7:FORWARDER:" + s, ClusterSessionClass.REPLICA));
             assertNoEcho(wrong, s);
             assertEquals("ME_AUTH_CREDENTIAL claims class FORWARDER (keyId 7); this client must present [REPLICA]",
                     wrong.getMessage());
@@ -318,8 +313,7 @@ public class AuthParseNoEchoTest {
             assertEquals(ClusterSessionClass.REPLICA,
                     t.authenticate(ClusterCredentials.fromSpec("3:replica:" + s)).sessionClass());
             assertEquals(HexFormat.of().formatHex(ClusterCredentials.fromSpec("-2:ADMIN:" + s).secret()), s);
-            System.setProperty(ME.credentialProperty(), "7:REPLICA:" + s);
-            assertEquals(7, ClusterCredentials.requireFromEnvironment(ME, ClusterSessionClass.REPLICA).keyId());
+            assertEquals(7, meRequired("7:REPLICA:" + s, ClusterSessionClass.REPLICA).keyId());
             final AuthKeyTable.Key key = new AuthKeyTable.Key(1, ClusterSessionClass.ADMIN,
                     HexFormat.of().parseHex(s), ClusterPrincipal.anyUser(ClusterSessionClass.ADMIN, 1));
             assertFalse(key.toString(), key.toString().contains(s));

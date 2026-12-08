@@ -92,13 +92,18 @@ session timeout plus 1 s.
 
 ## Engine policies
 
-Each setting is read from the system property when set and not blank, else
-from the environment variable (`AuthPolicy.read`).
+The key table is read from the system property when set and not blank, else
+from the environment variable (`AuthPolicy.read`). The client credential is
+read from the environment variable only: a system property would put the
+secret in the process arguments, visible in `ps`. A client whose credential
+property (`-Dcore.auth.credential`, `-Dmatch.auth.credential`) is set at all
+refuses to start (`ClusterCredentials.requireFromEnvironment`; `BundleCapture.run`
+exits 78), and the refusal never carries a value.
 
 | | core | match |
 |---|---|---|
 | Key table | `-Dcore.auth.keys` / `CORE_AUTH_KEYS` | `-Dmatch.auth.keys` / `ME_AUTH_KEYS` |
-| Client credential | `-Dcore.auth.credential` / `CORE_AUTH_CREDENTIAL` | `-Dmatch.auth.credential` / `ME_AUTH_CREDENTIAL` |
+| Client credential | `CORE_AUTH_CREDENTIAL` (environment only) | `ME_AUTH_CREDENTIAL` (environment only) |
 | Classes | 1..7 | GATEWAY, FORWARDER, ADMIN, REPLICA |
 | User scope | `users=*` or an id list | `users=*` only |
 | Consensus-module authorisation | Aeron default | `ClassAuthorisationService`: REPLICA may send BackupQuery; every other class and action is denied |

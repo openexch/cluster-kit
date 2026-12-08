@@ -2,6 +2,7 @@
 package com.openexchange.cluster.auth;
 
 import java.util.HexFormat;
+import java.util.function.Function;
 
 /** The two engine policies as the engines declare them (contract 2.7), rebuilt here so the kit tests need no engine. */
 final class AuthTestPolicies {
@@ -32,6 +33,20 @@ final class AuthTestPolicies {
         }
         SA = HexFormat.of().formatHex(a);
         SB = HexFormat.of().formatHex(b);
+    }
+
+    /** A lookup that knows nothing (an empty environment or no system properties). */
+    static final Function<String, String> NONE = name -> null;
+
+    /** A lookup holding exactly {@code name=value}. */
+    static Function<String, String> only(final String name, final String value) {
+        return n -> n.equals(name) ? value : null;
+    }
+
+    /** The match credential in the environment, no system property. */
+    static ClusterCredentials meRequired(final String envValue, final ClusterSessionClass... expected) {
+        return ClusterCredentials.requireFrom(only(ME.credentialEnv(), envValue), NONE, ME.credentialProperty(),
+                ME.credentialEnv(), ME.engine(), expected);
     }
 
     private AuthTestPolicies() {

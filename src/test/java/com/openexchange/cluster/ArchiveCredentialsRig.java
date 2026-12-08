@@ -17,7 +17,7 @@ import io.aeron.security.AuthenticatorSupplier;
  */
 public final class ArchiveCredentialsRig {
 
-    /** A test engine policy; its credential setting is what {@code BundleCapture.run} reads. */
+    /** A test engine policy; its credential setting is what {@code BundleCapture.run} reads (from the environment only). */
     public static final AuthPolicy POLICY = AuthPolicy.of("kittest", "kittest.auth.keys", "KITTEST_AUTH_KEYS",
             "kittest.auth.credential", "KITTEST_AUTH_CREDENTIAL", false,
             ClusterSessionClass.ADMIN, ClusterSessionClass.GATEWAY, ClusterSessionClass.REPLICA);

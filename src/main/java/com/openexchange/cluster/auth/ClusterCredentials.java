@@ -6,6 +6,7 @@ import io.aeron.security.CredentialsSupplier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HexFormat;
+import java.util.function.Function;
 
 /**
  * What a client presents on connect (K6 v1, static shared secret):
@@ -72,7 +73,7 @@ public final class ClusterCredentials {
 
     /**
      * {@link #fromSpec(String)} with {@code setting} naming the value in a refusal (for example
-     * {@code "CORE_AUTH_CREDENTIAL (-Dcore.auth.credential)"}):
+     * {@code "CORE_AUTH_CREDENTIAL"}):
      * {@code <setting> [(keyId K)] is malformed: field N (name) ...; expected ...}. The message is complete as it
      * stands; a caller rethrows it without adding the value or chaining this exception.
      */
@@ -111,16 +112,27 @@ public final class ClusterCredentials {
         return new ClusterCredentials(sessionClass, keyId, secret);
     }
 
-    /** From the policy's credential property, else its env variable; null when neither is set. */
+    /**
+     * From the policy's credential environment variable; null when it is unset or blank.
+     *
+     * @throws IllegalArgumentException when the policy's credential system property is set at all (a property puts
+     *                                  the secret in the process arguments), or when the variable is malformed;
+     *                                  the message names the setting, never its value
+     */
     public static ClusterCredentials fromEnvironment(final AuthPolicy policy) {
-        final String spec = AuthPolicy.read(policy.credentialProperty(), policy.credentialEnv());
-        return spec == null ? null
-                : fromSpec(spec, policy.credentialEnv() + " (-D" + policy.credentialProperty() + ")");
+        return fromEnvironment(policy, System::getenv, System::getProperty);
+    }
+
+    /** As {@link #fromEnvironment(AuthPolicy)} on explicit lookups (this package's tests). */
+    static ClusterCredentials fromEnvironment(final AuthPolicy policy, final Function<String, String> env,
+                                                     final Function<String, String> props) {
+        return read(policy.credentialProperty(), policy.credentialEnv(), env, props);
     }
 
     /**
-     * A client's start-up rule: the credential must be configured and must claim one of {@code expected}.
-     * Throws {@link IllegalStateException} naming the env and property otherwise, never the secret.
+     * A client's start-up rule: the credential must be set in the policy's environment variable and must claim one
+     * of {@code expected}. Throws {@link IllegalStateException} otherwise, naming the variable, never the secret;
+     * a set credential system property is refused the same way.
      */
     public static ClusterCredentials requireFromEnvironment(final AuthPolicy policy,
                                                             final ClusterSessionClass... expected) {
@@ -129,22 +141,42 @@ public final class ClusterCredentials {
 
     /**
      * The same start-up rule for a client process that does not carry the engine's {@link AuthPolicy} (a
-     * standalone gateway or tool): the credential is read from {@code property}, else {@code env}.
+     * standalone gateway or tool): the credential is read from the environment variable {@code env} only;
+     * {@code property} names the system property that must not be set.
      */
     public static ClusterCredentials requireFromEnvironment(final String property, final String env,
                                                             final String engine,
                                                             final ClusterSessionClass... expected) {
+        return requireFrom(System::getenv, property, env, engine, expected);
+    }
+
+    /**
+     * As {@link #requireFromEnvironment(String, String, String, ClusterSessionClass...)} with the environment from
+     * {@code envLookup} (a test seam: a JVM cannot set its own environment). The property check is not injectable:
+     * it always reads {@link System#getProperty}, so no caller can switch the refusal of a set property off.
+     */
+    public static ClusterCredentials requireFrom(final Function<String, String> envLookup, final String property,
+                                                 final String env, final String engine,
+                                                 final ClusterSessionClass... expected) {
+        return requireFrom(java.util.Objects.requireNonNull(envLookup, "envLookup"), System::getProperty, property,
+                env, engine, expected);
+    }
+
+    /** As {@link #requireFrom(Function, String, String, String, ClusterSessionClass...)} on both lookups (this package's tests). */
+    static ClusterCredentials requireFrom(final Function<String, String> envLookup,
+                                                 final Function<String, String> propLookup,
+                                                 final String property, final String env, final String engine,
+                                                 final ClusterSessionClass... expected) {
         final ClusterCredentials c;
         try {
-            final String spec = AuthPolicy.read(property, env);
-            c = spec == null ? null : fromSpec(spec, env + " (-D" + property + ")");
+            c = read(property, env, envLookup, propLookup);
         } catch (final IllegalArgumentException e) {
-            // no cause; the message is fromSpec's own fixed text, which never carries the value
+            // no cause; the message is this class's own fixed text, which never carries the value
             throw new IllegalStateException(e.getMessage());
         }
         if (c == null) {
-            throw new IllegalStateException(env + " (-D" + property
-                    + ") is not set; this client cannot authenticate to the " + engine + " cluster");
+            throw new IllegalStateException(env + " is not set; this client cannot authenticate to the " + engine
+                    + " cluster");
         }
         if (expected.length > 0) {
             for (final ClusterSessionClass e : expected) {
@@ -157,6 +189,23 @@ public final class ClusterCredentials {
                     + " (keyId " + c.keyId + "); this client must present " + java.util.Arrays.toString(expected));
         }
         return c;
+    }
+
+    /**
+     * The credential from {@code env} only. A set {@code property} (any value, blank included) is refused: a
+     * system property puts the secret in the process arguments, visible to every local user. Null when the
+     * variable is unset or blank.
+     */
+    private static ClusterCredentials read(final String property, final String env,
+                                           final Function<String, String> envLookup,
+                                           final Function<String, String> propLookup) {
+        if (propLookup.apply(property) != null) {
+            throw new IllegalArgumentException("-D" + property + " is set; the client credential is read only from"
+                    + " the environment variable " + env + " (a system property shows the secret in the process"
+                    + " list): remove the property");
+        }
+        final String spec = envLookup.apply(env);
+        return spec == null || spec.isBlank() ? null : fromSpec(spec, env);
     }
 
     public byte[] encode() {

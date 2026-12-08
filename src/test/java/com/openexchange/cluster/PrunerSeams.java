@@ -25,6 +25,7 @@ public final class PrunerSeams {
         pruner.membersQuery(timeoutMs -> answer, () -> false)
             .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, TestSettings.RETENTION_MEMBER_WAIT_MS,
                 TestSettings.RETENTION_MEMBER_WAIT_BYTES)
+            .probeTimeoutMs(TestSettings.RETENTION_PROBE_TIMEOUT_MS)
             .pollIntervalMs(pollIntervalMs)
             .recheckMaxMs(recheckMaxMs);
         pruner.recheckOff = recheckOff;

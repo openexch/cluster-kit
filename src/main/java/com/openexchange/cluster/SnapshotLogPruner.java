@@ -243,6 +243,11 @@ public final class SnapshotLogPruner {
      */
     public SnapshotLogPruner offBoxWatermark(final OffBoxWatermark offBox) {
         this.offBox = java.util.Objects.requireNonNull(offBox, "offBox");
+        if (recheckMaxMs == 0) {
+            // a pass the watermark limited is re-checked on the same backoff: its bound is required, never 0
+            this.recheckMaxMs = EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
+                MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
+        }
         return this;
     }
 
@@ -346,6 +351,15 @@ public final class SnapshotLogPruner {
                                    final java.util.function.BooleanSupplier isLeader) {
         this.positions = java.util.Objects.requireNonNull(query, "query");
         this.isLeader = java.util.Objects.requireNonNull(isLeader, "isLeader");
+        return this;
+    }
+
+    /** The bound of one read of a peer archive's log start, set directly (tests that do not call reportWatermark). */
+    SnapshotLogPruner probeTimeoutMs(final long probeTimeoutMs) {
+        if (probeTimeoutMs <= 0) {
+            throw new IllegalArgumentException("probe timeout must be positive");
+        }
+        this.probeTimeoutMs = probeTimeoutMs;
         return this;
     }
 

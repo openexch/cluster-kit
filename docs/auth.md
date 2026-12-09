@@ -92,17 +92,18 @@ session timeout plus 1 s.
 
 ## Engine policies
 
-The key table is read from the system property when set and not blank, else
-from the environment variable (`AuthPolicy.read`). The client credential is
-read from the environment variable only: a system property would put the
-secret in the process arguments, visible in `ps`. A client whose credential
-property (`-Dcore.auth.credential`, `-Dmatch.auth.credential`) is set at all
-refuses to start (`ClusterCredentials.requireFromEnvironment`; `BundleCapture.run`
-exits 78), and the refusal never carries a value.
+The key table and the client credential are read from their environment
+variables only: a system property would put the secrets in the process
+arguments, visible in `ps`. A set key-table property (`-Dcore.auth.keys`,
+`-Dmatch.auth.keys`) is refused by `AuthKeyTable.fromEnvironment`, a set
+credential property (`-Dcore.auth.credential`, `-Dmatch.auth.credential`) by
+`ClusterCredentials.requireFromEnvironment` (`BundleCapture.run` exits 78);
+both refusals are an `IllegalStateException` that names the property and the
+variable, never a value, and the engines turn either into exit 78.
 
 | | core | match |
 |---|---|---|
-| Key table | `-Dcore.auth.keys` / `CORE_AUTH_KEYS` | `-Dmatch.auth.keys` / `ME_AUTH_KEYS` |
+| Key table | `CORE_AUTH_KEYS` (environment only) | `ME_AUTH_KEYS` (environment only) |
 | Client credential | `CORE_AUTH_CREDENTIAL` (environment only) | `ME_AUTH_CREDENTIAL` (environment only) |
 | Classes | 1..7 | GATEWAY, FORWARDER, ADMIN, REPLICA |
 | User scope | `users=*` or an id list | `users=*` only |

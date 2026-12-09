@@ -132,8 +132,8 @@ public final class ClusterAuthenticator implements Authenticator {
         if (keys.size() == 0 && !warnedEmptyTable) {
             warnedEmptyTable = true;
             final AuthPolicy p = keys.policy();
-            System.err.println("AUTH: the " + p.engine() + " key table is EMPTY (" + p.keysEnv() + " / -D"
-                    + p.keysProperty() + " not set); every session is rejected until it is configured");
+            System.err.println("AUTH: the " + p.engine() + " key table is EMPTY (" + p.keysEnv()
+                    + " not set); every session is rejected until it is configured");
         }
     }
 

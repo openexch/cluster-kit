@@ -34,7 +34,7 @@ public final class AuthPolicy {
 
     /**
      * @param engine             a short name for messages, e.g. "core" or "match"
-     * @param keysProperty       system property holding the key table (wins over the env variable)
+     * @param keysProperty       system property that must not be set: the key table is read only from {@code keysEnv}
      * @param keysEnv            environment variable holding the key table
      * @param credentialProperty system property that must NOT be set: a client refuses to start when it is
      *                           (a property puts the secret in the process arguments)
@@ -89,18 +89,6 @@ public final class AuthPolicy {
 
     public boolean userScopeAllowed() {
         return userScopeAllowed;
-    }
-
-    /**
-     * The system property when set and not blank, else the environment variable; null when neither is set. The key
-     * table's read; the client credential is read by {@link ClusterCredentials} from the environment only.
-     */
-    static String read(final String property, final String env) {
-        String spec = System.getProperty(property);
-        if (spec == null || spec.isBlank()) {
-            spec = System.getenv(env);
-        }
-        return spec == null || spec.isBlank() ? null : spec;
     }
 
     @Override

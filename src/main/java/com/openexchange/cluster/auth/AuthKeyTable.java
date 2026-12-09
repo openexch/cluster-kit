@@ -47,9 +47,30 @@ public final class AuthKeyTable {
         return new AuthKeyTable(policy);
     }
 
-    /** From the policy's key-table property, else its env variable; empty when neither is set. */
+    /**
+     * From the policy's environment variable only; empty when it is unset or blank. A set key-table system property
+     * (any value, blank included) is refused with {@link IllegalStateException}, the same refusal as a set client
+     * credential property: a system property puts every secret of the table in the process arguments, visible to
+     * every local user. The message names the property and the variable, never a value.
+     */
     public static AuthKeyTable fromEnvironment(final AuthPolicy policy) {
-        return fromSpec(AuthPolicy.read(policy.keysProperty(), policy.keysEnv()), policy);
+        return fromEnvironment(policy, System::getenv);
+    }
+
+    /**
+     * As {@link #fromEnvironment(AuthPolicy)} with the environment from {@code envLookup} (a test seam: a JVM cannot
+     * set its own environment). The property check is not injectable: it always reads {@link System#getProperty}, so
+     * no caller can switch the refusal of a set property off.
+     */
+    public static AuthKeyTable fromEnvironment(final AuthPolicy policy,
+                                               final java.util.function.Function<String, String> envLookup) {
+        java.util.Objects.requireNonNull(envLookup, "envLookup");
+        if (System.getProperty(policy.keysProperty()) != null) {
+            throw new IllegalStateException("-D" + policy.keysProperty() + " is set; the " + policy.engine()
+                    + " key table is read only from the environment variable " + policy.keysEnv()
+                    + " (a system property shows the secrets in the process list): remove the property");
+        }
+        return fromSpec(envLookup.apply(policy.keysEnv()), policy);
     }
 
     public static AuthKeyTable fromSpec(final String spec, final AuthPolicy policy) {

@@ -137,9 +137,49 @@ public class AuthKeyTableTest {
     public void anAbsentTableIsEmptyAndAuthenticatesNobody() {
         assertEquals(0, AuthKeyTable.fromSpec(null, ME).size());
         assertEquals(0, AuthKeyTable.fromSpec("  ", ME).size());
-        assertEquals(0, AuthKeyTable.fromEnvironment(ME).size());
+        assertEquals(0, AuthKeyTable.fromEnvironment(ME, java.util.Map.<String, String>of()::get).size());
         assertNull(AuthKeyTable.empty(ME).authenticate(ClusterCredentials.fromSpec("1:ADMIN:" + SA)));
-        System.setProperty(ME.keysProperty(), "4:ADMIN:" + SA + "::users=*");
-        assertEquals(1, AuthKeyTable.fromEnvironment(ME).size());
+    }
+
+    /** The environment variable is the table's only source. */
+    @Test
+    public void theTableComesFromTheEnvironment() {
+        final AuthKeyTable t = AuthKeyTable.fromEnvironment(ME,
+                java.util.Map.of("ME_AUTH_KEYS", "4:ADMIN:" + SA + "::users=*")::get);
+        assertEquals(1, t.size());
+        assertNotNull(t.authenticate(ClusterCredentials.fromSpec("4:ADMIN:" + SA)));
+    }
+
+    /**
+     * A set key-table property is refused even beside a valid environment value, whatever its value (blank
+     * included); the refusal names the property and the variable and carries no secret, neither the property's nor
+     * the environment's.
+     */
+    @Test
+    public void aSetKeysPropertyIsRefusedBesideAValidEnvironmentAndNamesNoSecret() {
+        final java.util.Map<String, String> env = java.util.Map.of("ME_AUTH_KEYS", "4:ADMIN:" + SA + "::users=*");
+        for (final String value : new String[] {"5:ADMIN:" + SB + "::users=*", "", " ", "garbage"}) {
+            System.setProperty(ME.keysProperty(), value);
+            try {
+                final IllegalStateException e = assertThrows(IllegalStateException.class,
+                        () -> AuthKeyTable.fromEnvironment(ME, env::get));
+                assertEquals("-Dmatch.auth.keys is set; the match key table is read only from the environment"
+                        + " variable ME_AUTH_KEYS (a system property shows the secrets in the process list): remove"
+                        + " the property", e.getMessage());
+                assertNull(e.getCause());
+                assertFalse(e.getMessage().contains(SA));
+                assertFalse(e.getMessage().contains(SB));
+            } finally {
+                System.clearProperty(ME.keysProperty());
+            }
+        }
+        assertThrows(IllegalStateException.class, () -> {
+            System.setProperty(ME.keysProperty(), "x");
+            try {
+                AuthKeyTable.fromEnvironment(ME);
+            } finally {
+                System.clearProperty(ME.keysProperty());
+            }
+        });
     }
 }

@@ -127,7 +127,7 @@ public class ClusterAuthenticatorTest {
             System.setErr(prior);
         }
         final String log = err.toString(StandardCharsets.UTF_8);
-        assertTrue(log, log.contains("ME_AUTH_KEYS") && log.contains("match.auth.keys"));
+        assertTrue(log, log.contains("ME_AUTH_KEYS"));
         assertEquals("logged once", log.indexOf("EMPTY"), log.lastIndexOf("EMPTY"));
     }
 

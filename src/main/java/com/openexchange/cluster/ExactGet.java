@@ -14,8 +14,9 @@ import java.util.Objects;
 
 /**
  * The request shape every node HTTP route takes: exactly its path, {@code GET}, no request body, and (unless the
- * route reads parameters) no query at all. Anything else is refused before the route's handler runs: a method other
- * than GET is 405 with {@code Allow: GET}, another path is 404, a query or a body is 400. The JDK server matches a
+ * route reads parameters) no query at all, and never a fragment. Anything else is refused before the route's handler
+ * runs: a method other than GET (HEAD included) is 405 with {@code Allow: GET}, another path is 404, a fragment, a
+ * query or a body is 400. The JDK server matches a
  * context by path PREFIX ({@code /health} also matched {@code /healthz} and {@code /health/x}), so without this gate a
  * mistyped probe got an answer meant for another path.
  *
@@ -52,6 +53,9 @@ public final class ExactGet {
         final String rawPath = uri.getRawPath();
         if (!path.equals(rawPath)) {
             return new Refusal(404, "no route " + rawPath);
+        }
+        if (uri.getRawFragment() != null) {
+            return new Refusal(400, "a fragment is refused: " + path + " takes the path only");
         }
         if (!takesQuery && uri.getRawQuery() != null) {
             return new Refusal(400, "a query string is refused: " + path + " takes no parameters");

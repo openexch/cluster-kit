@@ -92,6 +92,23 @@ public class ExactGetTest {
         assertEquals(0, scrapes.get());
     }
 
+    /** A request target with a fragment is refused on every route, the query-taking one too; HEAD stays 405. */
+    @Test
+    public void aFragmentIsRefused() throws Exception {
+        for (final String target : new String[] {"/health#x", "/ready#", "/metrics#a", "/activity#x",
+                "/activity?after=3#x"}) {
+            assertEquals(target, "HTTP/1.1 400 Bad Request", rawStatusLine("GET " + target + " HTTP/1.1"));
+        }
+        assertEquals("HTTP/1.1 405 Method Not Allowed", rawStatusLine("HEAD /health#x HTTP/1.1"));
+        assertEquals(0, probes.get());
+        assertEquals(0, scrapes.get());
+        assertEquals(0, activity.get());
+        assertEquals("a fragment is refused: /health takes the path only",
+                ExactGet.refusal("GET", URI.create("/health#x"), null, "/health", false).reason());
+        assertEquals(400, ExactGet.refusal("GET", URI.create("/a?x=1#f"), null, "/a", true).status());
+        assertEquals(405, ExactGet.refusal("HEAD", URI.create("/health#x"), null, "/health", false).status());
+    }
+
     private String rawStatusLine(final String requestLine) throws Exception {
         try (java.net.Socket socket = new java.net.Socket("127.0.0.1", endpoint.port())) {
             socket.setSoTimeout(3000);

@@ -3,17 +3,21 @@ name: CI
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '51 1 * * *'
+  workflow_dispatch:
   pull_request:
 
 # The publish below is check-then-deploy; two quick merges to main can race it.
 # One at a time, the next one queues.
 concurrency:
-  group: publish-${{ github.repository }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'push' && 'publish' || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && 5 || 30 }}
     permissions:
       contents: read
       packages: write
@@ -63,7 +67,14 @@ jobs:
       # run at any other Aeron version would test a different jar from the one
       # published below.
       - name: Tests and verify (Aeron and Agrona as pinned in pom.xml)
-        run: mvn -B clean verify
+        env:
+          QUICK: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          if [ "$QUICK" = true ]; then
+            time make test MVN_FLAGS=-B
+          else
+            mvn -B clean verify
+          fi
 
       # Publish only from main. Both engines consume this artifact, so a
       # version published from a branch would put one engine on code the other

@@ -8,6 +8,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -24,17 +27,21 @@ import java.util.function.Supplier;
  * health from outside meant reading another process's Aeron counters and
  * guessing, and guessing is how a dead node kept being reported as running.</p>
  *
- * <p>The JDK's own HTTP server on a daemon thread: no dependency, and nothing
+ * <p>The JDK's own HTTP server uses a bounded pool of daemon workers. Nothing is
  * shared with the cluster agent thread except the reads the suppliers do. The
  * probes must never take a lock the duty cycle can hold, or a busy node would
  * fail its own liveness check and be killed for being busy.</p>
  */
 public final class NodeEndpoint {
 
+    private static final int HTTP_WORKERS = 4;
+    private static final int HTTP_QUEUE_CAPACITY = 16;
+
     private final Supplier<NodeReadiness.Probe> probe;
     private final Runnable onStop;
     private final Supplier<String> metricsBody;
     private HttpServer server;
+    private ThreadPoolExecutor workers;
     /** The {@code " version=<v> build=<sha>"} suffix, built once; the HTTP thread only reads the reference. */
     private volatile String buildTokens = BuildInfo.unknown().tokens();
     /** The capability tokens after {@code build=} ({@link #capabilities}); empty by default. */
@@ -102,7 +109,7 @@ public final class NodeEndpoint {
      *
      * @return this endpoint, for chaining at construction
      */
-    public NodeEndpoint jsonRoute(final String path, final Function<String, JsonReply> handler) {
+    public synchronized NodeEndpoint jsonRoute(final String path, final Function<String, JsonReply> handler) {
         java.util.Objects.requireNonNull(path, "path");
         java.util.Objects.requireNonNull(handler, "handler");
         if (server != null) {
@@ -120,9 +127,44 @@ public final class NodeEndpoint {
         return buildTokens + capabilities.get();
     }
 
-    public void start(final int port) throws IOException {
-        server = HttpServer.create(new InetSocketAddress(port), 0);
+    public synchronized void start(final int port) throws IOException {
+        if (workers != null) {
+            throw new IllegalStateException("node endpoint already started");
+        }
+        final String cpus = System.getenv().getOrDefault("NODE_HTTP_CPU_SET", System.getProperty("node.http.cpu.set"));
+        if (cpus == null || cpus.isBlank()) {
+            throw new IOException("NODE_HTTP_CPU_SET or -Dnode.http.cpu.set is required for a separate HTTP core");
+        }
+        NodeHttpAffinity.start(cpus, () -> startServer(port));
+    }
 
+    private void startServer(final int port) throws IOException {
+        // Reject before dispatch. The JDK closes the rejected connection. Running a handler on
+        // the dispatcher instead would block every route behind one slow client.
+        final ThreadPoolExecutor pool = new ThreadPoolExecutor(HTTP_WORKERS, HTTP_WORKERS, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(HTTP_QUEUE_CAPACITY),
+                Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false)
+                        .name("node-endpoint-http-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
+        final HttpServer http = HttpServer.create(new InetSocketAddress(port), 0);
+        try {
+            registerRoutes(http);
+            http.setExecutor(pool);
+            // Start all workers on the pinned starter before accepting requests.
+            pool.prestartAllCoreThreads();
+            http.start();
+        } catch (final RuntimeException | Error failure) {
+            pool.shutdownNow();
+            http.stop(0);
+            throw failure;
+        }
+        server = http;
+        workers = pool;
+        System.out.println("NODE: /health /ready" + (metricsBody != null ? " /metrics" : "")
+            + (jsonRoutes.isEmpty() ? "" : " " + String.join(" ", jsonRoutes.keySet())) + " on port " + port);
+    }
+
+    private void registerRoutes(final HttpServer server) {
         // Every route takes exactly its path, GET, no query and no body (ExactGet); anything else is refused before
         // a probe is read.
 
@@ -182,26 +224,19 @@ public final class NodeEndpoint {
                 }
             });
         }
-
-        server.setExecutor(runnable -> {
-            final Thread t = new Thread(runnable, "node-endpoint-http");
-            t.setDaemon(true);
-            t.start();
-        });
-        server.start();
-        System.out.println("NODE: /health /ready" + (metricsBody != null ? " /metrics" : "")
-            + (jsonRoutes.isEmpty() ? "" : " " + String.join(" ", jsonRoutes.keySet())) + " on port " + port);
     }
 
     /** The bound port (the one {@link #start} was given, or the ephemeral one for 0); -1 before start. */
-    public int port() {
+    public synchronized int port() {
         return server == null ? -1 : server.getAddress().getPort();
     }
 
-    public void stop() {
+    public synchronized void stop() {
         onStop.run();
-        if (server != null) {
+        if (workers != null) {
+            workers.shutdownNow();
             server.stop(0);
+            workers = null;
         }
     }
 

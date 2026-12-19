@@ -38,7 +38,11 @@ Readiness semantics are in [docs/readiness.md](docs/readiness.md); the replica's
 
 ## Build and test
 
-Requires JDK 21 and Maven.
+Requires JDK 21 and Maven. The HTTP isolation tests use Linux with
+`/usr/bin/taskset`, procfs, sysfs and at least two physical cores. The test
+launcher reserves the first available core for HTTP in the forked test JVM.
+To supply your own split, set `NODE_HTTP_CPU_SET` and launch Maven on
+separate cores as described in [CPU placement](docs/readiness.md#http-workers-and-cpu-placement).
 
 ```
 mvn -B clean verify                          # compile and test against Aeron 1.54.3, Agrona 2.7.2
@@ -91,6 +95,7 @@ the kit's tests set, not a fallback.
 
 | Setting | Read by | Required by, and the value |
 |---|---|---|
+| `NODE_HTTP_CPU_SET` / `-Dnode.http.cpu.set` | `NodeEndpoint` | Required for every member and replica endpoint. Linux CPU list on physical cores separate from the engine. [Deployment details](docs/readiness.md#http-workers-and-cpu-placement). |
 | `CLUSTER_PORT_STRIDE` / `-Dcluster.port.stride` | `ClusterPorts` | Required by a member (`installMember`); every other process that derives ports reads it at that point. `0` when each member has its own address (one member per host), `100` when several members share a host. |
 | `TRANSPORT_CONSENSUS_TERM_LENGTH` / `-Dtransport.consensus.term.length` | `ConsensusChannel` (both engines, the replica) | `1m`. The consensus channel's term; a power of two in [64k, 1g], anything else refuses the boot. Without it the channel took the driver's term (16m): 192 MB of `/dev/shm` per member of a three-member cluster. |
 | `ENGINE_SHUTDOWN_TIMEOUT_MS` / `-Dengine.shutdown.timeout.ms` | `EngineLifecycle` | Required by every process (`install` and `installMember`). deploy value `4000` |

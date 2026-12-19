@@ -9,6 +9,64 @@ that path with no query and no body. Another method is 405 (`Allow: GET`),
 another path (`/healthz`, `/health/x`) is 404, a query (`/ready?verbose=1`, a
 bare `?` included) or a body is 400, and none of them reads the probe.
 
+## HTTP workers and CPU placement
+
+Each `NodeEndpoint` shares four daemon workers and 16 queue slots across all
+routes, including the replica's `/activity`. When both are full, the JDK server
+closes the excess connection before a handler runs. A probe can therefore see
+a connection failure even when the node is live.
+
+Before upgrading a member or replica, reserve separate physical cores for HTTP
+on the host. Set `CPU_SET` for the Match or Core launcher and `NODE_HTTP_CPU_SET`
+for the endpoint in the host environment. For example, on a machine where
+logical CPUs 0 and 1 share a core and CPUs 2 through 7 use other cores:
+
+```text
+CPU_SET=2-7
+NODE_HTTP_CPU_SET=0-1
+```
+
+Check the host topology with `lscpu -e=CPU,CORE,SOCKET` first. Keep the HTTP
+set off every engine and external media driver on that host. Include both
+sets in the unit or container's allowed CPUs, then use the launcher's
+`taskset` to narrow the JVM to the engine set. The environment variable
+takes precedence over `-Dnode.http.cpu.set`. Use comma-separated CPU numbers
+and inclusive ranges.
+
+At startup a temporary platform thread checks the inherited mask and the
+process leader's mask against the HTTP CPUs and their SMT siblings. Only that
+temporary thread changes its affinity, using `/usr/bin/taskset` on its own
+Linux thread ID. It checks the effective mask before creating the server.
+The JDK dispatcher, timers and four workers inherit the HTTP mask. The kit
+does no affinity work per request and never changes an engine thread's mask.
+
+All idle modes require this setting. Without it, or if isolation cannot be
+verified, `NodeEndpoint.start` throws before binding. This makes the health
+and readiness probes unavailable. Members log the failure and replica startup
+propagates it. Verify Linux procfs, sysfs CPU topology, permission to run
+`taskset` and probe availability before rolling out. Keep the CPU assignments
+stable while running. The JVM heap, GC and supplier data are still shared.
+
+These routes are unauthenticated. Restrict the listener to trusted probes,
+scrapers and operators with a firewall or network policy. Slow clients can
+still occupy all four workers. Limit connections and request and response
+times at the proxy or use the [JDK 21 HTTP server settings](https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/module-summary.html)
+at JVM startup. For example, these options cap connections at 64, limit the
+request line and headers to 16 KiB, and allow five seconds to receive headers
+and body and ten seconds to send the response.
+
+```text
+-Djdk.httpserver.maxConnections=64
+-Dsun.net.httpserver.maxReqHeaderSize=16384
+-Dsun.net.httpserver.maxReqTime=5000
+-Dsun.net.httpserver.maxRspTime=10000
+```
+
+The options affect every JDK HTTP server in the process. Size them for the
+largest expected scrape. The kit leaves them to the launcher.
+
+## Consensus evidence
+
 `ConsensusReadiness` reads the already-open `ConsensusModule.Context`. In Aeron
 1.53.0, ordinary background work follows log application, but `idle()` can also
 reenter background work before a callback returns. Engines must suppress consensus

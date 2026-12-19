@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.57-runtime.20261209.keysenv.geb1e34b</version>
+    <version>0.1.58-runtime.20261219.httpbounds.gad02bfb</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>
@@ -95,6 +95,11 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.6.0</version>
                 <configuration>
+                    <!-- Give the forked tests separate engine and HTTP masks on the CPUs available to CI. -->
+                    <jvm>${project.basedir}/src/test/jvm/bin/java</jvm>
+                    <environmentVariables>
+                        <KIT_TEST_JAVA>${java.home}/bin/java</KIT_TEST_JAVA>
+                    </environmentVariables>
                     <!-- Agrona reaches jdk.internal.misc.Unsafe for every buffer it
                          touches, so any test that builds a real Aeron counter needs
                          these opens. The engines already pass them at runtime (and in

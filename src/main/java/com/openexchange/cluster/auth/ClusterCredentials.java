@@ -233,6 +233,11 @@ public final class ClusterCredentials {
         return new ClusterCredentials(c, keyId, secret);
     }
 
+    /** Challenge-only supplier for normal AeronCluster sessions. Never sends the secret. */
+    public CredentialsSupplier sessionSupplier() {
+        return SessionChallenge.supplier(this);
+    }
+
     /** The Aeron client-side supplier: presents these bytes, answers a challenge with nothing (v1). */
     public CredentialsSupplier supplier() {
         final byte[] encoded = encode();

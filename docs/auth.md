@@ -16,12 +16,32 @@ authenticator at assets commit 462b98d.
 
 Codes equal the money-schema `SessionClass` values. A code above 7 is UNSET.
 
-## Credential (what a client presents, 38 bytes)
+## Normal cluster sessions (v2)
 
-`[u8 version=1][u8 class][i32 keyId LE][32 B secret]`. Text form
-`keyId:CLASS:secretHex`, CLASS by name (uppercased with `Locale.ROOT`) or by
-decimal code, secret 64 hex digits. A challenge is answered with empty bytes;
-the authenticator never challenges.
+Use `ClusterAuthenticator.forSessions` on the consensus module and
+`ClusterCredentials.sessionSupplier()` on the Java client. The C++ client
+uses the same frames. Multi-byte integers are little-endian.
+
+1. The client sends a six-byte hello containing version 2 (u8), class (u8)
+   and key id (i32). The server checks the class against its key table.
+2. The server sends the eight ASCII bytes `OE-AUTH2`, the six hello bytes,
+   the Aeron session id (i64) and 32 fresh random bytes.
+3. The client returns the 32-byte HMAC-SHA256 of those 54 bytes using the
+   configured secret. The server verifies the proof for that pending
+   session before authenticating the original principal.
+
+The session path rejects v1 and has no automatic downgrade. Deploy compatible
+clients and members together. Session establishment authenticates the client.
+It does not encrypt traffic or authenticate the server. The existing principal,
+session registration and order formats are unchanged.
+
+## Local configuration and archive credentials (v1)
+
+The text form is `keyId:CLASS:secretHex`, with CLASS by name (uppercased
+with `Locale.ROOT`) or decimal code and a 64-digit hex secret. The 38-byte
+encoding `[u8 version=1][u8 class][i32 keyId LE][32 B secret]` remains in
+use for archive and backup operations. Keep `supplier()` for those callers.
+These connections still require separate transport protection.
 
 ## Principal (what the authenticator mints; rides SessionOpen)
 

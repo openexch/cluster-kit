@@ -13,10 +13,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * The consensus module's authenticator (K6 v1), one copy for both engines: it looks the presented
+ * The consensus module's authenticator, one copy for both engines: it looks the presented
  * credentials up in the node-local {@link AuthKeyTable} and mints the session's {@link ClusterPrincipal},
  * which Aeron appends to the SessionOpen log event so every member derives the same session authority.
- * Node-local input, replicated output. No challenge in v1: a challenged session is rejected. An empty key
+ * Node-local input, replicated output. Use forSessions for consensus and the legacy constructors for archives. An empty key
  * table rejects everyone, loudly, instead of degrading to an unauthenticated mode.
  *
  * <p>Client sessions have unique ids. A repeated connect request for the same id replaces its pending entry,
@@ -60,6 +60,8 @@ public final class ClusterAuthenticator implements Authenticator {
         }
     }
 
+    private final java.security.SecureRandom random;
+    private final LinkedHashMap<Long, SessionChallenge.Pending> challenges = new LinkedHashMap<>();
     private final AuthKeyTable keys;
     private final int maxPending;
     private final LongSupplier backupWindowMs;
@@ -85,6 +87,17 @@ public final class ClusterAuthenticator implements Authenticator {
      *                       module's session timeout (a supplier, so it can read the context once it is concluded)
      */
     public ClusterAuthenticator(final AuthKeyTable keys, final int maxPending, final LongSupplier backupWindowMs) {
+        this(keys, maxPending, backupWindowMs, null);
+    }
+
+    /** Challenge every normal session. Backup requests retain their separate NULL_VALUE protocol. */
+    public static ClusterAuthenticator forSessions(AuthKeyTable keys, int maxPending, LongSupplier windowMs) {
+        return new ClusterAuthenticator(keys, maxPending, windowMs, new java.security.SecureRandom());
+    }
+
+    private ClusterAuthenticator(AuthKeyTable keys, int maxPending, LongSupplier backupWindowMs,
+                                 java.security.SecureRandom random) {
+        this.random = random;
         if (keys == null) {
             throw new IllegalArgumentException("a key table is required (an empty one rejects everyone)");
         }
@@ -103,6 +116,21 @@ public final class ClusterAuthenticator implements Authenticator {
 
     @Override
     public void onConnectRequest(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
+        if (random != null && sessionId != BACKUP_SESSION_ID) {
+            challenges.remove(sessionId);
+            final SessionChallenge.Pending entry =
+                    SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs, random);
+            if (entry != null) {
+                if (challenges.size() >= maxPending) {
+                    challenges.pollFirstEntry();
+                    pendingDropped.incrementAndGet();
+                }
+                challenges.put(sessionId, entry);
+            } else {
+                warnIfEmpty();
+            }
+            return;
+        }
         final ClusterPrincipal principal = keys.authenticate(ClusterCredentials.decode(encodedCredentials));
         if (principal == null) {
             warnIfEmpty();
@@ -147,7 +175,14 @@ public final class ClusterAuthenticator implements Authenticator {
     @Override
     public void onChallengeResponse(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
         if (sessionId != BACKUP_SESSION_ID) {
-            pending.remove(sessionId); // v1 never challenges, so a response is foreign input
+            final SessionChallenge.Pending entry = challenges.get(sessionId);
+            if (entry != null) {
+                entry.answer(encodedCredentials);
+                if (!entry.verified) {
+                    challenges.remove(sessionId);
+                }
+            }
+            pending.remove(sessionId);
         }
     }
 
@@ -155,6 +190,10 @@ public final class ClusterAuthenticator implements Authenticator {
     public void onConnectedSession(final SessionProxy sessionProxy, final long nowMs) {
         if (sessionProxy.sessionId() == BACKUP_SESSION_ID) {
             onConnectedBackupSession(sessionProxy, nowMs);
+            return;
+        }
+        if (random != null) {
+            advance(sessionProxy, nowMs, false);
             return;
         }
         final byte[] principal = pending.remove(sessionProxy.sessionId());
@@ -190,8 +229,23 @@ public final class ClusterAuthenticator implements Authenticator {
 
     @Override
     public void onChallengedSession(final SessionProxy sessionProxy, final long nowMs) {
-        rejected.incrementAndGet();
-        sessionProxy.reject();
+        advance(sessionProxy, nowMs, true);
+    }
+
+    private void advance(SessionProxy proxy, long nowMs, boolean challenged) {
+        final long id = proxy.sessionId();
+        final SessionChallenge.Pending entry = challenges.get(id);
+        if (entry == null || nowMs - entry.started > backupWindowMs.getAsLong() ||
+                nowMs < entry.started || entry.sent != challenged) {
+            challenges.remove(id);
+            rejected.incrementAndGet();
+            proxy.reject();
+        } else if (!entry.sent) {
+            entry.sent = proxy.challenge(entry.challenge);
+        } else if (entry.verified && proxy.authenticate(entry.principal)) {
+            challenges.remove(id);
+            accepted.incrementAndGet();
+        }
     }
 
     public AuthKeyTable keys() {
@@ -218,7 +272,7 @@ public final class ClusterAuthenticator implements Authenticator {
 
     /** Current pending client-session entries; for tests. */
     public int pendingCount() {
-        return pending.size();
+        return pending.size() + challenges.size();
     }
 
     /** Backup-style requests inside the window; for tests. */

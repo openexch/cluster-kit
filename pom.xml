@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.58-runtime.20261219.httpbounds.gad02bfb</version>
+    <version>0.1.59-runtime.20261220.sessionauth</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

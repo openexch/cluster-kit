@@ -210,6 +210,11 @@ public final class AuthKeyTable {
         return keys.size();
     }
 
+    Key sessionKey(int keyId, int role) {
+        final Key key = keys.get(keyId);
+        return key != null && key.sessionClass().code() == role ? key : null;
+    }
+
     /** The minted principal of a key, or null; for tests and diagnostics. */
     public ClusterPrincipal principalOf(final int keyId) {
         final Key k = keys.get(keyId);

@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.60-runtime.20261221.archiveauth</version>
+    <version>0.1.61-runtime.20261221.archivecapture</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

@@ -892,7 +892,7 @@ public final class BundleCapture {
         }
         final CredentialsSupplier sourceCredentials;
         try {
-            sourceCredentials = sourceCredentials(policy).supplier();
+            sourceCredentials = sourceCredentials(policy).archiveSupplier();
         } catch (final IllegalStateException refused) {
             System.err.println("[BUNDLE] REFUSED " + refused.getMessage());
             System.exit(EngineLifecycle.EXIT_CONFIG);

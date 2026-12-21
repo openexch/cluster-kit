@@ -31,10 +31,12 @@ public final class LogExtent {
     public static final String PROBE_TIMEOUT_PROP = "retention.probe.timeout.ms";
     public static final long MIN_PROBE_TIMEOUT_MS = 100;
     public static final long MAX_PROBE_TIMEOUT_MS = 60_000;
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(PROBE_TIMEOUT_ENV);
 
     /** The setting, range checked: a value outside the range refuses the start. */
     public static long probeTimeoutMs() {
-        return EngineLifecycle.rangedSetting(PROBE_TIMEOUT_ENV, PROBE_TIMEOUT_PROP,
+        return EngineLifecycle.rangedSetting(ACCEPTED_ENV, PROBE_TIMEOUT_ENV, PROBE_TIMEOUT_PROP,
                 MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
     }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.KitEnv;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -65,6 +67,9 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
     public static final String WINDOW_BUDGET_PCT = "SHADOW_PRODUCER_WINDOW_BUDGET_PCT";
     public static final String SERIALIZE_ESTIMATE_MS = "SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS";
     public static final String RATE_WINDOW_MS = "SHADOW_PRODUCER_RATE_WINDOW_MS";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final List<String> ACCEPTED_ENV = List.of(PRODUCER, TERM_LENGTH, BUFFER_MB, CONNECT_TIMEOUT_MS,
+            OFFER_TIMEOUT_MS, RECORD_TIMEOUT_MS, WINDOW_BUDGET_PCT, SERIALIZE_ESTIMATE_MS, RATE_WINDOW_MS);
 
     public static final String DEFAULT_TERM_LENGTH = "4m";
     public static final int DEFAULT_BUFFER_MB = 512;
@@ -142,8 +147,8 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
      *
      * @throws IllegalArgumentException with the refusal text (no host prefix)
      */
-    public static ShadowProducerSettings parse(final Function<String, String> env) {
-        Objects.requireNonNull(env, "env");
+    public static ShadowProducerSettings parse(final Function<String, String> hostEnv) {
+        final Function<String, String> env = KitEnv.guard(ACCEPTED_ENV, Objects.requireNonNull(hostEnv, "env"));
         final String mode = blankToNull(env.apply(PRODUCER));
         final String term = blankToNull(env.apply(TERM_LENGTH));
         final long buffer = longSetting(env, BUFFER_MB, DEFAULT_BUFFER_MB);

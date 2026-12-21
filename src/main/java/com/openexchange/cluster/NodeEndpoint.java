@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,12 @@ import java.util.function.Supplier;
  * fail its own liveness check and be killed for being busy.</p>
  */
 public final class NodeEndpoint {
+
+    /** The CPUs of the HTTP threads, required: a core apart from the engine's. */
+    public static final String HTTP_CPU_SET_ENV = "NODE_HTTP_CPU_SET";
+    public static final String HTTP_CPU_SET_PROP = "node.http.cpu.set";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final List<String> ACCEPTED_ENV = List.of(HTTP_CPU_SET_ENV);
 
     private static final int HTTP_WORKERS = 4;
     private static final int HTTP_QUEUE_CAPACITY = 16;
@@ -131,11 +138,18 @@ public final class NodeEndpoint {
         if (workers != null) {
             throw new IllegalStateException("node endpoint already started");
         }
-        final String cpus = System.getenv().getOrDefault("NODE_HTTP_CPU_SET", System.getProperty("node.http.cpu.set"));
+        final String cpus = httpCpuSet();
         if (cpus == null || cpus.isBlank()) {
-            throw new IOException("NODE_HTTP_CPU_SET or -Dnode.http.cpu.set is required for a separate HTTP core");
+            throw new IOException(HTTP_CPU_SET_ENV + " or -D" + HTTP_CPU_SET_PROP
+                    + " is required for a separate HTTP core");
         }
         NodeHttpAffinity.start(cpus, () -> startServer(port));
+    }
+
+    /** {@link #HTTP_CPU_SET_ENV} when it is set at all, else the property; null when neither is. */
+    static String httpCpuSet() {
+        final String env = KitEnv.get(ACCEPTED_ENV, HTTP_CPU_SET_ENV);
+        return env != null ? env : System.getProperty(HTTP_CPU_SET_PROP);
     }
 
     private void startServer(final int port) throws IOException {

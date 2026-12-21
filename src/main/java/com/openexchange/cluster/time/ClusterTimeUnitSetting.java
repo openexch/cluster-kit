@@ -2,6 +2,7 @@
 package com.openexchange.cluster.time;
 
 import com.openexchange.cluster.EngineLifecycle;
+import com.openexchange.cluster.KitEnv;
 import io.aeron.cluster.ConsensusModule;
 import io.aeron.cluster.service.ClusterClock;
 
@@ -35,6 +36,8 @@ public final class ClusterTimeUnitSetting {
     public static final String ENV = "CLUSTER_TIME_UNIT";
     public static final String PROP = "cluster.time.unit";
     public static final String AERON_CLOCK_PROP = ConsensusModule.Configuration.CLUSTER_CLOCK_PROP_NAME;
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(ENV);
 
     private final TimeUnit unit;
     private final String text;
@@ -46,7 +49,7 @@ public final class ClusterTimeUnitSetting {
 
     /** The setting from the environment and the system properties; throws {@link Refused} on any bad input. */
     public static ClusterTimeUnitSetting fromEnv() {
-        return from(System::getenv, System::getProperty);
+        return from(KitEnv.reader(ACCEPTED_ENV), System::getProperty);
     }
 
     /** As {@link #fromEnv()} on explicit lookups. */
@@ -59,7 +62,7 @@ public final class ClusterTimeUnitSetting {
             throw new Refused("-D" + AERON_CLOCK_PROP + "='" + clock + "' is set: remove it; " + ENV
                     + " is the one source of the cluster clock");
         }
-        final String fromEnv = env.apply(ENV);
+        final String fromEnv = KitEnv.guard(ACCEPTED_ENV, env).apply(ENV);
         final String raw = fromEnv != null ? fromEnv : props.apply(PROP);
         final String source = fromEnv != null ? ENV : PROP;
         if (raw == null) {

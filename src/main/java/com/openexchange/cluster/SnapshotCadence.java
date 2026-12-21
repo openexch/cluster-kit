@@ -77,6 +77,19 @@ public final class SnapshotCadence {
     /** {@code SNAPSHOT_STANDBY_INTERVAL_MINUTES} upper bound: one day. */
     public static final long MAX_STANDBY_INTERVAL_MINUTES = 1440;
 
+    public static final String LOG_BYTES_ENV = "SNAPSHOT_LOG_BYTES";
+    public static final String LOG_BYTES_PROP = "snapshot.log.bytes";
+    public static final String INTERVAL_MINUTES_ENV = "SNAPSHOT_INTERVAL_MINUTES";
+    public static final String INTERVAL_MINUTES_PROP = "snapshot.interval.minutes";
+    public static final String STANDBY_INTERVAL_MINUTES_ENV = "SNAPSHOT_STANDBY_INTERVAL_MINUTES";
+    public static final String STANDBY_INTERVAL_MINUTES_PROP = "snapshot.standby.interval.minutes";
+    /** Whether the engine purges the log below its snapshots; the engines read it through {@link #booleanFromEnv}. */
+    public static final String PRUNE_ENABLED_ENV = "SNAPSHOT_PRUNE_ENABLED";
+    public static final String PRUNE_ENABLED_PROP = "snapshot.prune.enabled";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(LOG_BYTES_ENV, INTERVAL_MINUTES_ENV,
+            STANDBY_INTERVAL_MINUTES_ENV, PRUNE_ENABLED_ENV);
+
     /** Package seam for the standby schedule negative controls; production passes none. */
     enum Control {
         /** NC: lost-request counting off (a lost request is cleared but not counted). */
@@ -171,12 +184,10 @@ public final class SnapshotCadence {
      * this is the setting whose absence costs the ledger.</p>
      */
     public static SnapshotCadence fromEnv() {
-        final long bytes = longFromEnv("SNAPSHOT_LOG_BYTES", "snapshot.log.bytes",
-            DEFAULT_LOG_BYTE_THRESHOLD);
-        final long minutes = longFromEnv("SNAPSHOT_INTERVAL_MINUTES", "snapshot.interval.minutes",
-            DEFAULT_INTERVAL_MINUTES);
-        final long standbyMinutes = longFromEnv("SNAPSHOT_STANDBY_INTERVAL_MINUTES",
-            "snapshot.standby.interval.minutes", DEFAULT_STANDBY_INTERVAL_MINUTES);
+        final long bytes = longFromEnv(LOG_BYTES_ENV, LOG_BYTES_PROP, DEFAULT_LOG_BYTE_THRESHOLD);
+        final long minutes = longFromEnv(INTERVAL_MINUTES_ENV, INTERVAL_MINUTES_PROP, DEFAULT_INTERVAL_MINUTES);
+        final long standbyMinutes = longFromEnv(STANDBY_INTERVAL_MINUTES_ENV, STANDBY_INTERVAL_MINUTES_PROP,
+            DEFAULT_STANDBY_INTERVAL_MINUTES);
         if (standbyMinutes > MAX_STANDBY_INTERVAL_MINUTES) {
             throw new IllegalArgumentException("SNAPSHOT_STANDBY_INTERVAL_MINUTES / snapshot.standby.interval.minutes="
                 + standbyMinutes + " out of range [0," + MAX_STANDBY_INTERVAL_MINUTES + "]");
@@ -192,7 +203,7 @@ public final class SnapshotCadence {
     }
 
     static long longFromEnv(final String envName, final String propName, final long fallback) {
-        String raw = System.getenv(envName);
+        String raw = KitEnv.get(ACCEPTED_ENV, envName);
         String source = envName;
         if (raw == null || raw.isBlank()) {
             raw = System.getProperty(propName);
@@ -217,10 +228,13 @@ public final class SnapshotCadence {
      * A boolean switch read the same way: environment first, then system
      * property. Anything other than "true"/"false" is refused rather than
      * quietly read as false, which is the reading that turns durability off.
+     *
+     * @param envName a name of {@link #ACCEPTED_ENV} ({@link #PRUNE_ENABLED_ENV}); any other throws
+     *                {@link IllegalStateException}
      */
     public static boolean booleanFromEnv(final String envName, final String propName,
                                          final boolean fallback) {
-        String raw = System.getenv(envName);
+        String raw = KitEnv.get(ACCEPTED_ENV, envName);
         String source = envName;
         if (raw == null || raw.isBlank()) {
             raw = System.getProperty(propName);

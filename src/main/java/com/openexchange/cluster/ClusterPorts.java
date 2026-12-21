@@ -61,6 +61,12 @@ public final class ClusterPorts {
     /** Members share a host and need distinct ports: the historical layout. */
     public static final int SHARED_HOST_STRIDE = 100;
 
+    /** The port stride, required: 0 when each member has its own address, {@link #SHARED_HOST_STRIDE} on one host. */
+    public static final String STRIDE_ENV = "CLUSTER_PORT_STRIDE";
+    public static final String STRIDE_PROP = "cluster.port.stride";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(STRIDE_ENV);
+
     private static volatile int resolvedStride = -1;
 
     private ClusterPorts() {
@@ -84,15 +90,15 @@ public final class ClusterPorts {
         return stride;
     }
 
-    private static int readStride() {
-        String raw = System.getenv("CLUSTER_PORT_STRIDE");
-        String source = "CLUSTER_PORT_STRIDE";
+    static int readStride() {
+        String raw = KitEnv.get(ACCEPTED_ENV, STRIDE_ENV);
+        String source = STRIDE_ENV;
         if (raw == null || raw.isBlank()) {
-            raw = System.getProperty("cluster.port.stride");
-            source = "cluster.port.stride";
+            raw = System.getProperty(STRIDE_PROP);
+            source = STRIDE_PROP;
         }
         if (raw == null || raw.isBlank()) {
-            throw new IllegalArgumentException("CLUSTER_PORT_STRIDE (or -Dcluster.port.stride) is required: 0 when"
+            throw new IllegalArgumentException(STRIDE_ENV + " (or -D" + STRIDE_PROP + ") is required: 0 when"
                     + " each member has its own address, " + SHARED_HOST_STRIDE + " when members share a host");
         }
         final int parsed;

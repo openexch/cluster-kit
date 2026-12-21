@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.auth;
 
+import com.openexchange.cluster.KitEnv;
 import io.aeron.security.CredentialsSupplier;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.function.Function;
 
 /**
@@ -120,7 +122,8 @@ public final class ClusterCredentials {
      *                                  the message names the setting, never its value
      */
     public static ClusterCredentials fromEnvironment(final AuthPolicy policy) {
-        return fromEnvironment(policy, System::getenv, System::getProperty);
+        java.util.Objects.requireNonNull(policy, "policy");
+        return fromEnvironment(policy, KitEnv.reader(policy.envNames()), System::getProperty);
     }
 
     /** As {@link #fromEnvironment(AuthPolicy)} on explicit lookups (this package's tests). */
@@ -147,7 +150,7 @@ public final class ClusterCredentials {
     public static ClusterCredentials requireFromEnvironment(final String property, final String env,
                                                             final String engine,
                                                             final ClusterSessionClass... expected) {
-        return requireFrom(System::getenv, property, env, engine, expected);
+        return requireFrom(KitEnv.reader(List.of(env)), property, env, engine, expected);
     }
 
     /**

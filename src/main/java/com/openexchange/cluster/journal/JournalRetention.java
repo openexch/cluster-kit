@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.journal;
 
+import com.openexchange.cluster.KitEnv;
 import com.openexchange.cluster.OffBoxWatermark;
 import com.openexchange.cluster.shadow.ShadowReplay;
 import io.aeron.Aeron;
@@ -198,15 +199,42 @@ public final class JournalRetention {
         public static final long MIN_STALE_MS = 1_000;
         public static final long MAX_STALE_MS = 604_800_000;
 
+        /**
+         * The environment variables these settings accept for the named journals, the names they read
+         * ({@link KitEnv}): the four node-wide ones, and per journal {@link #MODE_ENV_PREFIX}{@code <JOURNAL>} and
+         * {@link #REQUIRED_ENV_PREFIX}{@code <JOURNAL>} (the journal name in upper case).
+         */
+        public static List<String> acceptedEnv(final String... journals) {
+            final List<String> names = new ArrayList<>();
+            for (final String journal : journals) {
+                names.add(modeEnv(journal));
+                names.add(requiredEnv(journal));
+            }
+            names.addAll(List.of(POLL_MS_ENV, PASS_TIMEOUT_MS_ENV, ALARM_BYTES_ENV, STALE_MS_ENV));
+            return List.copyOf(names);
+        }
+
+        private static String modeEnv(final String journal) {
+            return MODE_ENV_PREFIX + journal.toUpperCase(Locale.ROOT);
+        }
+
+        private static String requiredEnv(final String journal) {
+            return REQUIRED_ENV_PREFIX + journal.toUpperCase(Locale.ROOT);
+        }
+
         /** A setting's raw text by its env name and its property name; null when unset. */
         @FunctionalInterface
         public interface Source {
-            Source PROCESS = (env, prop) -> {
-                final String e = System.getenv(env);
-                return e != null && !e.isEmpty() ? e : System.getProperty(prop);
-            };
-
             String get(String env, String prop);
+
+            /** The environment, read only under {@code declared}, then the system property. */
+            static Source process(final List<String> declared) {
+                final java.util.function.Function<String, String> env = KitEnv.reader(declared);
+                return (name, prop) -> {
+                    final String e = env.apply(name);
+                    return e != null && !e.isEmpty() ? e : System.getProperty(prop);
+                };
+            }
         }
 
         private final Map<String, Mode> modes;
@@ -218,14 +246,17 @@ public final class JournalRetention {
         private final long alarmBytes;
         private final long staleMs;
 
-        private Settings(final Source source, final String... journals) {
+        private Settings(final Source hostSource, final String... journals) {
+            final List<String> declared = acceptedEnv(journals);
+            final Source source = (env, prop) -> {
+                KitEnv.requireDeclared(declared, env);
+                return hostSource.get(env, prop);
+            };
             final Map<String, Mode> m = new LinkedHashMap<>();
             final Map<String, Set<String>> r = new LinkedHashMap<>();
             for (final String journal : journals) {
-                final String upper = journal.toUpperCase(Locale.ROOT);
-                m.put(journal, mode(MODE_ENV_PREFIX + upper, source.get(MODE_ENV_PREFIX + upper,
-                    MODE_PROP_PREFIX + journal)));
-                r.put(journal, names(REQUIRED_ENV_PREFIX + upper, source.get(REQUIRED_ENV_PREFIX + upper,
+                m.put(journal, mode(modeEnv(journal), source.get(modeEnv(journal), MODE_PROP_PREFIX + journal)));
+                r.put(journal, names(requiredEnv(journal), source.get(requiredEnv(journal),
                     REQUIRED_PROP_PREFIX + journal)));
             }
             this.modes = Collections.unmodifiableMap(m);
@@ -301,7 +332,7 @@ public final class JournalRetention {
          * @throws IllegalArgumentException naming a malformed or out-of-range setting
          */
         public static Settings fromEnv(final String... journals) {
-            return new Settings(Source.PROCESS, journals);
+            return new Settings(Source.process(acceptedEnv(journals)), journals);
         }
 
         /** As {@link #fromEnv} from a given source (tests; a host that parses its settings itself). */

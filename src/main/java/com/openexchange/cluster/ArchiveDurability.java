@@ -36,6 +36,9 @@ public record ArchiveDurability(int fileSyncLevel, Verify hostRestartVerify, int
     public static final String HOST_RESTART_MIN_SEGMENTS_PROP = "archive.host.restart.min.segments";
     public static final String EVIDENCE_MAX_BYTES_ENV = "ARCHIVE_EVIDENCE_MAX_BYTES";
     public static final String EVIDENCE_MAX_BYTES_PROP = "archive.evidence.max.bytes";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(FILE_SYNC_LEVEL_ENV,
+            HOST_RESTART_VERIFY_ENV, HOST_RESTART_MIN_SEGMENTS_ENV, EVIDENCE_MAX_BYTES_ENV);
 
     public static final int MAX_MIN_SEGMENTS = 1024;
     public static final long MAX_EVIDENCE_BYTES = 1L << 40;
@@ -81,11 +84,12 @@ public record ArchiveDurability(int fileSyncLevel, Verify hostRestartVerify, int
 
     /** The four settings from the environment and system properties; refuses on any missing or malformed value. */
     public static ArchiveDurability fromEnv() {
-        return from(System::getenv, System::getProperty);
+        return from(KitEnv.reader(ACCEPTED_ENV), System::getProperty);
     }
 
-    /** As {@link #fromEnv()} on explicit lookups (tests). */
-    static ArchiveDurability from(final Function<String, String> env, final Function<String, String> props) {
+    /** As {@link #fromEnv()} on explicit lookups (tests); {@code env} is read only under {@link #ACCEPTED_ENV}. */
+    static ArchiveDurability from(final Function<String, String> hostEnv, final Function<String, String> props) {
+        final Function<String, String> env = KitEnv.guard(ACCEPTED_ENV, hostEnv);
         final String level = value(env, props, FILE_SYNC_LEVEL_ENV, FILE_SYNC_LEVEL_PROP);
         if (!level.equals("0") && !level.equals("1") && !level.equals("2")) {
             throw invalid(FILE_SYNC_LEVEL_ENV, level, "0, 1 or 2");

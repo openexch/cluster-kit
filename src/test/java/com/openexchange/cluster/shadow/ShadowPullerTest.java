@@ -62,7 +62,7 @@ public class ShadowPullerTest {
         ShadowPuller puller;
         /** What the puller presents to the source archive. */
         io.aeron.security.CredentialsSupplier credentials =
-                com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
+                com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier();
 
         Pair(final int srcMaxReplays) {
             this(srcMaxReplays, false);
@@ -223,8 +223,7 @@ public class ShadowPullerTest {
     /**
      * A PROTECTED source archive: the puller lists it and replicates from it with the peer credential it was given;
      * with the same key id and a wrong secret the listing is refused at connect, the source counts as unreachable and
-     * nothing is pulled. The destination archive's own replication client context carries no credential, so the
-     * copy reaching the protected source proves the replication presents the puller's.
+     * nothing is pulled. Both the listing and the destination archive must answer the challenge.
      */
     @Test(timeout = 120_000)
     public void aProtectedSourceIsPulledWithThePeerCredentialOnly() {
@@ -239,7 +238,7 @@ public class ShadowPullerTest {
         }
         try (Pair p = new Pair(10, true)) {
             final long aligned = p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
-            p.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+            p.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier();
             p.start(p.settings(120_000, 1, false), () -> false, Set.of());
             await("the refused listing is counted", () -> p.get(Counter.SOURCE_UNREACHABLE_TOTAL) >= 1, 20_000);
             assertEquals(0, p.get(Counter.STARTED_TOTAL));

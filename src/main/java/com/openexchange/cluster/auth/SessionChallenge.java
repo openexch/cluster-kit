@@ -17,11 +17,13 @@ final class SessionChallenge {
     private static final byte VERSION = 2;
     private static final int HELLO = 6;
     private static final byte[] DOMAIN = "OE-AUTH2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] ARCHIVE = "OE-ARCH2".getBytes(StandardCharsets.US_ASCII);
     private static final int LENGTH = DOMAIN.length + HELLO + Long.BYTES + 32;
 
     private SessionChallenge() {}
 
-    static CredentialsSupplier supplier(ClusterCredentials c) {
+    static CredentialsSupplier supplier(ClusterCredentials c, boolean archive) {
+        final byte[] domain = archive ? ARCHIVE : DOMAIN;
         final byte[] hello = ByteBuffer.allocate(HELLO).order(ByteOrder.LITTLE_ENDIAN)
                 .put(VERSION).put((byte) c.classCode()).putInt(c.keyId()).array();
         return new CredentialsSupplier() {
@@ -31,7 +33,7 @@ final class SessionChallenge {
 
             public byte[] onChallenge(byte[] challenge) {
                 if (challenge == null || challenge.length != LENGTH ||
-                        !Arrays.equals(challenge, 0, DOMAIN.length, DOMAIN, 0, DOMAIN.length) ||
+                        !Arrays.equals(challenge, 0, DOMAIN.length, domain, 0, DOMAIN.length) ||
                         !Arrays.equals(challenge, DOMAIN.length, DOMAIN.length + HELLO, hello, 0, HELLO)) {
                     return new byte[0];
                 }
@@ -62,7 +64,7 @@ final class SessionChallenge {
         }
     }
 
-    static Pending begin(AuthKeyTable keys, long session, byte[] hello, long now, SecureRandom random) {
+    static Pending begin(AuthKeyTable keys, long session, byte[] hello, long now, SecureRandom random, boolean archive) {
         if (hello == null || hello.length != HELLO || hello[0] != VERSION) {
             return null;
         }
@@ -74,7 +76,7 @@ final class SessionChallenge {
         final byte[] nonce = new byte[32];
         random.nextBytes(nonce);
         final byte[] challenge = ByteBuffer.allocate(LENGTH).order(ByteOrder.LITTLE_ENDIAN)
-                .put(DOMAIN).put(hello).putLong(session).put(nonce).array();
+                .put(archive ? ARCHIVE : DOMAIN).put(hello).putLong(session).put(nonce).array();
         return new Pending(key, challenge, now);
     }
 

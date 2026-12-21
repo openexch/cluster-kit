@@ -159,6 +159,7 @@ public final class ReplicaConfig {
     final IdleMode idleMode;
     final ClusterBackup.SourceType sourceType;
     final CredentialsSupplier credentials;
+    final CredentialsSupplier archiveCredentials;
     final long memberBackupWindowMs;
     final long backupCooldownMs;
     final long backupResponseTimeoutMs;
@@ -237,6 +238,7 @@ public final class ReplicaConfig {
         this.idleMode = b.idleMode;
         this.sourceType = b.sourceType;
         this.credentials = b.credentials;
+        this.archiveCredentials = b.archiveCredentials;
         this.memberBackupWindowMs = b.memberBackupWindowMs;
         this.backupCooldownMs = b.backupCooldownMs;
         this.backupResponseTimeoutMs = b.backupResponseTimeoutMs;
@@ -683,6 +685,12 @@ public final class ReplicaConfig {
         private IdleMode idleMode = IdleMode.BACKOFF;
         private ClusterBackup.SourceType sourceType = ClusterBackup.SourceType.FOLLOWER;
         private CredentialsSupplier credentials;
+        private CredentialsSupplier archiveCredentials;
+
+        public Builder archiveCredentials(final CredentialsSupplier v) {
+            this.archiveCredentials = java.util.Objects.requireNonNull(v);
+            return this;
+        }
         private long memberBackupWindowMs = DEFAULT_MEMBER_BACKUP_WINDOW_MS;
         private long backupCooldownMs = DEFAULT_BACKUP_COOLDOWN_MS;
         private long backupResponseTimeoutMs = DEFAULT_BACKUP_RESPONSE_TIMEOUT_MS;
@@ -1161,6 +1169,9 @@ public final class ReplicaConfig {
             Objects.requireNonNull(floorMargin, "SHADOW_FLOOR_MARGIN");
             if (credentials == null) {
                 throw refused("CORE_AUTH_CREDENTIAL", "is required (a REPLICA credential)");
+            }
+            if (archiveCredentials == null) {
+                throw refused("archiveCredentials", "is required for archive authentication");
             }
             if (engineId <= 0) {
                 throw refused("engineId", "must be > 0: " + engineId);

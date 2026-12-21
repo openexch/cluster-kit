@@ -72,6 +72,7 @@ public class ReplicaContextsTest {
                 .aeronDir("/dev/shm/aeron-core-replica3-driver")
                 .engineId(1)
                 .nodePort(9703)
+                .archiveCredentials(new NullCredentialsSupplier())
                 .credentials(new NullCredentialsSupplier());
     }
 

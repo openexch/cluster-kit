@@ -187,7 +187,7 @@ public final class ReplicaContexts {
                 .archiveClientContext(new AeronArchive.Context()
                         .controlResponseChannel(transferChannel(c))
                         .controlResponseStreamId(ARCHIVE_CLIENT_RESPONSE_STREAM_ID)
-                        .credentialsSupplier(c.credentials))
+                        .credentialsSupplier(c.archiveCredentials))
                 .recordingEventsEnabled(false)
                 .threadingMode(ArchiveThreadingMode.SHARED)
                 .idleStrategySupplier(() -> idle(c))
@@ -219,7 +219,7 @@ public final class ReplicaContexts {
                 .aeronDirectoryName(c.aeronDir)
                 .controlRequestChannel("aeron:udp?endpoint=0.0.0.0:0")
                 .controlResponseChannel(transferChannel(c))
-                .credentialsSupplier(c.credentials);
+                .credentialsSupplier(c.archiveCredentials);
     }
 
     /**

@@ -315,9 +315,7 @@ public final class ShadowPuller implements AutoCloseable {
      * @param leaderNow       the service's role: true while LEADER (a replica passes {@code () -> false})
      * @param responseHost    this node's host, for the listing clients' response channel when
      *                        {@code SHADOW_PULL_RESPONSE_ENDPOINT} is empty ({@code <host>:0})
-     * @param sourceCredentials what this node presents to every source archive, on the listing clients and on each
-     *                        replication (the member's or replica's peer credential); required: a member archive
-     *                        admits no remote session without one
+     * @param sourceCredentials supplier for listings. Replication uses the local archive client context.
      * @param replayTimeoutNs the bound of one local structural or deep read
      */
     public ShadowPuller(final Aeron aeron, final AeronArchive.Context localContext, final int engineId,
@@ -970,9 +968,8 @@ public final class ShadowPuller implements AutoCloseable {
     // ------------------------------------------------------------------------------------------------ start
 
     private void start(final Candidate c, final Long startupDeadlineNs) {
-        // the local archive's replication session presents this to the source, whatever its own client context says
-        final ReplicationParams params = new ReplicationParams()
-                .encodedCredentials(sourceCredentials.encodedCredentials());
+        // Explicit credentials replace the archive's challenge-capable supplier with a static one.
+        final ReplicationParams params = new ReplicationParams();
         if (settings.replicationEndpoint() != null) {
             params.replicationChannel(settings.replicationEndpoint().udpChannel());
         }

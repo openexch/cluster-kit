@@ -93,4 +93,12 @@ public class SessionChallengeTest {
         archive.onConnectedSession(backup, 9);
         assertTrue(backup.rejected);
     }
+
+    @Test public void archiveOnlyKeyIsAbsentFromIngress() {
+        var table = AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE);
+        var ingress = table.withoutKey(credentials.keyId());
+        assertNull(ingress.authenticate(credentials));
+        assertNotNull(table.authenticate(credentials));
+        assertNull(ingress.sessionKey(credentials.keyId(), credentials.classCode()));
+    }
 }

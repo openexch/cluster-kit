@@ -43,6 +43,14 @@ public final class AuthKeyTable {
         this.policy = policy;
     }
 
+    /** A separate view for ingress when a provisioned key is reserved for Archive reads. */
+    public AuthKeyTable withoutKey(final int keyId) {
+        final AuthKeyTable result = new AuthKeyTable(policy);
+        result.keys.putAll(keys);
+        result.keys.remove(keyId);
+        return result;
+    }
+
     public static AuthKeyTable empty(final AuthPolicy policy) {
         return new AuthKeyTable(policy);
     }

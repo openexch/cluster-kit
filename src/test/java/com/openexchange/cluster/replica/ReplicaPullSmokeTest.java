@@ -233,6 +233,7 @@ public class ReplicaPullSmokeTest {
                 .aeronDir(new File(dir, "replica" + slot + "-driver").getAbsolutePath())
                 .engineId(com.openexchange.cluster.testkit.HashChainEngine.ENGINE_ID)
                 .nodePort(ReplicaProcessSmokeTest.freeTcp())
+                .archiveCredentials(new io.aeron.security.NullCredentialsSupplier())
                 .credentials(new CredentialsSupplier() {
                     @Override
                     public byte[] encodedCredentials() {

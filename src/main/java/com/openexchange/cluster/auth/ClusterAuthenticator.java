@@ -16,7 +16,7 @@ import java.util.function.LongSupplier;
  * The consensus module's authenticator, one copy for both engines: it looks the presented
  * credentials up in the node-local {@link AuthKeyTable} and mints the session's {@link ClusterPrincipal},
  * which Aeron appends to the SessionOpen log event so every member derives the same session authority.
- * Node-local input, replicated output. Use forSessions for consensus and the legacy constructors for archives. An empty key
+ * Node-local input, replicated output. Use forSessions for consensus and forArchive for archive readers. An empty key
  * table rejects everyone, loudly, instead of degrading to an unauthenticated mode.
  *
  * <p>Client sessions have unique ids. A repeated connect request for the same id replaces its pending entry,
@@ -87,16 +87,25 @@ public final class ClusterAuthenticator implements Authenticator {
      *                       module's session timeout (a supplier, so it can read the context once it is concluded)
      */
     public ClusterAuthenticator(final AuthKeyTable keys, final int maxPending, final LongSupplier backupWindowMs) {
-        this(keys, maxPending, backupWindowMs, null);
+        this(keys, maxPending, backupWindowMs, null, false);
     }
 
     /** Challenge every normal session. Backup requests retain their separate NULL_VALUE protocol. */
     public static ClusterAuthenticator forSessions(AuthKeyTable keys, int maxPending, LongSupplier windowMs) {
-        return new ClusterAuthenticator(keys, maxPending, windowMs, new java.security.SecureRandom());
+        return new ClusterAuthenticator(keys, maxPending, windowMs, new java.security.SecureRandom(), false);
+    }
+
+    private final boolean archive;
+
+    /** Archive session ids have no special backup semantics. */
+    public static ClusterAuthenticator forArchive(AuthKeyTable keys) {
+        return new ClusterAuthenticator(keys, DEFAULT_MAX_PENDING, () -> DEFAULT_BACKUP_REQUEST_WINDOW_MS,
+                new java.security.SecureRandom(), true);
     }
 
     private ClusterAuthenticator(AuthKeyTable keys, int maxPending, LongSupplier backupWindowMs,
-                                 java.security.SecureRandom random) {
+                                 java.security.SecureRandom random, boolean archive) {
+        this.archive = archive;
         this.random = random;
         if (keys == null) {
             throw new IllegalArgumentException("a key table is required (an empty one rejects everyone)");
@@ -116,10 +125,10 @@ public final class ClusterAuthenticator implements Authenticator {
 
     @Override
     public void onConnectRequest(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
-        if (random != null && sessionId != BACKUP_SESSION_ID) {
+        if (random != null && (archive || sessionId != BACKUP_SESSION_ID)) {
             challenges.remove(sessionId);
             final SessionChallenge.Pending entry =
-                    SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs, random);
+                    SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs, random, archive);
             if (entry != null) {
                 if (challenges.size() >= maxPending) {
                     challenges.pollFirstEntry();
@@ -174,7 +183,7 @@ public final class ClusterAuthenticator implements Authenticator {
 
     @Override
     public void onChallengeResponse(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
-        if (sessionId != BACKUP_SESSION_ID) {
+        if (archive || sessionId != BACKUP_SESSION_ID) {
             final SessionChallenge.Pending entry = challenges.get(sessionId);
             if (entry != null) {
                 entry.answer(encodedCredentials);
@@ -188,7 +197,7 @@ public final class ClusterAuthenticator implements Authenticator {
 
     @Override
     public void onConnectedSession(final SessionProxy sessionProxy, final long nowMs) {
-        if (sessionProxy.sessionId() == BACKUP_SESSION_ID) {
+        if (!archive && sessionProxy.sessionId() == BACKUP_SESSION_ID) {
             onConnectedBackupSession(sessionProxy, nowMs);
             return;
         }

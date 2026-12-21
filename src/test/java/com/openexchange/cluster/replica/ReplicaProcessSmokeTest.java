@@ -414,6 +414,7 @@ public class ReplicaProcessSmokeTest {
                 .aeronDir(new File(dir, "replica-driver").getAbsolutePath())
                 .engineId(HashChainEngine.ENGINE_ID)
                 .nodePort(freeTcp())
+                .archiveCredentials(replicaCredentials)
                 .credentials(replicaCredentials)
                 .backupCooldownMs(2_000)
                 .backupQueryIntervalMs(12_000)

@@ -34,6 +34,10 @@ public final class ArchiveCredentialsRig {
     private static final String KEYS = OWNER_SPEC + "::users=*;" + PEER_SPEC + "::users=*;" + GATEWAY_SPEC
             + "::users=*";
 
+    public static AuthenticatorSupplier challenge() {
+        return () -> ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec(KEYS, POLICY));
+    }
+
     private ArchiveCredentialsRig() {
     }
 

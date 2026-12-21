@@ -235,7 +235,12 @@ public final class ClusterCredentials {
 
     /** Challenge-only supplier for normal AeronCluster sessions. Never sends the secret. */
     public CredentialsSupplier sessionSupplier() {
-        return SessionChallenge.supplier(this);
+        return SessionChallenge.supplier(this, false);
+    }
+
+    /** Archive control sessions use a separate proof domain from cluster ingress. */
+    public CredentialsSupplier archiveSupplier() {
+        return SessionChallenge.supplier(this, true);
     }
 
     /** The Aeron client-side supplier: presents these bytes, answers a challenge with nothing (v1). */

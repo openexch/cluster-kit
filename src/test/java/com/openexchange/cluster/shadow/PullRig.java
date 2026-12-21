@@ -112,13 +112,14 @@ final class PullRig {
                             .dirDeleteOnShutdown(true),
                     new Archive.Context()
                             .authenticatorSupplier(protectedArchive
-                                    ? com.openexchange.cluster.ArchiveCredentialsRig.authenticator()
+                                    ? com.openexchange.cluster.ArchiveCredentialsRig.challenge()
                                     : io.aeron.archive.Archive.Configuration.authenticatorSupplier())
                             .aeronDirectoryName(aeronDir)
                             .archiveDir(new File(dir, "archive"))
                             .controlChannel("aeron:udp?endpoint=" + endpoint())
                             .localControlChannel("aeron:ipc")
                             .archiveClientContext(new AeronArchive.Context()
+                                    .credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier())
                                     .controlResponseChannel("aeron:udp?endpoint=localhost:0"))
                             .replicationChannel("aeron:udp?endpoint=localhost:0")
                             .maxConcurrentReplays(maxReplays)
@@ -137,7 +138,7 @@ final class PullRig {
                     .controlRequestChannel("aeron:ipc")
                     .controlResponseChannel("aeron:ipc");
             return protectedArchive ? c.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER
-                    .supplier()) : c;
+                    .archiveSupplier()) : c;
         }
 
         /** On: this node's driver drops every UDP frame it receives (see the class comment); off: heals. */

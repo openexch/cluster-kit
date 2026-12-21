@@ -68,4 +68,29 @@ public class SessionChallengeTest {
         challenge[8] = 0;
         assertEquals(0, client.onChallenge(challenge).length);
     }
+
+    @Test public void archiveProofUsesSeparateDomainAndNeverAcceptsBackupCredentials() {
+        var archive = ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE));
+        var client = credentials.archiveSupplier();
+        Proxy p = new Proxy();
+        archive.onConnectRequest(11, client.encodedCredentials(), 0);
+        archive.onConnectedSession(p, 1);
+        assertEquals(6, client.encodedCredentials().length);
+        assertEquals(0, credentials.sessionSupplier().onChallenge(p.challenge).length);
+        assertEquals(0, client.onChallenge(connect().challenge).length);
+        byte[] proof = client.onChallenge(p.challenge);
+        archive.onChallengeResponse(11, proof, 2);
+        archive.onChallengedSession(p, 3);
+        assertNotNull(p.principal);
+        Proxy next = new Proxy();
+        archive.onConnectRequest(11, client.encodedCredentials(), 4);
+        archive.onConnectedSession(next, 5);
+        archive.onChallengeResponse(11, proof, 6);
+        archive.onChallengedSession(next, 7);
+        assertTrue(next.rejected);
+        Proxy backup = new Proxy() { public long sessionId() { return -1; } };
+        archive.onConnectRequest(-1, credentials.encode(), 8);
+        archive.onConnectedSession(backup, 9);
+        assertTrue(backup.rejected);
+    }
 }

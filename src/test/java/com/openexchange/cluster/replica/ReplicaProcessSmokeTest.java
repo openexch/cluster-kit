@@ -75,9 +75,16 @@ public class ReplicaProcessSmokeTest {
     private ReplicaProcess replica;
     private final List<String> fatals = new CopyOnWriteArrayList<>();
     private int base;
-    /** The member archive admits only the credentials of {@code ArchiveCredentialsRig} (owner, REPLICA). */
+    /**
+     * The member archive admits only the credentials of {@code ArchiveCredentialsRig} (owner, REPLICA), and the
+     * consensus module judges sessions with the kit authenticator over the same keys, REPLICA allowed BackupQuery only.
+     */
     private boolean protectedMember;
-    /** What the replica presents: to the consensus module (accepts all here) and to the member archive. */
+    /** The protected member's consensus-module authenticator, once Aeron created it. */
+    private volatile com.openexchange.cluster.auth.ClusterAuthenticator memberAuthenticator;
+    /** What the replica presents in its backup queries to the consensus module (accepts all unless protected). */
+    private CredentialsSupplier backupCredentials;
+    /** What the replica presents to the member archive. */
     private CredentialsSupplier replicaCredentials = new CredentialsSupplier() {
         @Override
         public byte[] encodedCredentials() {
@@ -221,7 +228,7 @@ public class ReplicaProcessSmokeTest {
                 .controlResponseChannel("aeron:ipc")
                 .aeronDirectoryName(aeronDir);
         if (protectedMember) {
-            archiveClient.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER.supplier());
+            archiveClient.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER.archiveSupplier());
         }
         memberDriver = ClusteredMediaDriver.launch(
                 new MediaDriver.Context()
@@ -253,7 +260,21 @@ public class ReplicaProcessSmokeTest {
                         .replicationChannel("aeron:udp?endpoint=localhost:0")
                         .serviceCount(1)
                         .idleStrategySupplier(BackoffIdleStrategy::new)
-                        .authenticatorSupplier(AcceptAll::new)
+                        .authenticatorSupplier(protectedMember ? () -> memberAuthenticator =
+                                com.openexchange.cluster.auth.ClusterAuthenticator.forSessions(
+                                        com.openexchange.cluster.ArchiveCredentialsRig.keys(),
+                                        com.openexchange.cluster.auth.ClusterAuthenticator.DEFAULT_MAX_PENDING,
+                                        () -> com.openexchange.cluster.auth.ClusterAuthenticator
+                                                .DEFAULT_BACKUP_REQUEST_WINDOW_MS)
+                                : AcceptAll::new)
+                        .authorisationServiceSupplier(protectedMember
+                                ? () -> com.openexchange.cluster.auth.ClassAuthorisationService.builder()
+                                        .allow(com.openexchange.cluster.auth.ClusterSessionClass.REPLICA,
+                                                com.openexchange.cluster.auth.ClassAuthorisationService
+                                                        .CLUSTER_PROTOCOL_ID,
+                                                com.openexchange.cluster.auth.ClassAuthorisationService.BACKUP_QUERY)
+                                        .build()
+                                : ConsensusModule.Configuration.authorisationServiceSupplier())
                         // An ALIGNED shadow now waits for the backup to retrieve the member snapshot
                         // (a query interval), longer than a 10 s session timeout of the unpolled test client
                         .sessionTimeoutNs(TimeUnit.SECONDS.toNanos(300))
@@ -276,6 +297,9 @@ public class ReplicaProcessSmokeTest {
                 .ingressChannel("aeron:udp")
                 .ingressEndpoints("0=" + ep(2))
                 .egressChannel("aeron:udp?endpoint=localhost:0")
+                .credentialsSupplier(protectedMember ? com.openexchange.cluster.auth.ClusterCredentials.fromSpec(
+                        com.openexchange.cluster.ArchiveCredentialsRig.GATEWAY_SPEC).sessionSupplier()
+                        : new io.aeron.security.NullCredentialsSupplier())
                 .egressListener(new EgressListener() {
                     @Override
                     public void onMessage(final long clusterSessionId, final long timestamp,
@@ -416,7 +440,7 @@ public class ReplicaProcessSmokeTest {
                 .nodePort(freeTcp())
                 .archiveCredentials(replicaCredentials)
                 .archiveKeys(com.openexchange.cluster.ArchiveCredentialsRig.keys())
-                .credentials(replicaCredentials)
+                .credentials(backupCredentials == null ? replicaCredentials : backupCredentials)
                 .backupCooldownMs(2_000)
                 .backupQueryIntervalMs(12_000)
                 .shadowBufferMb(16)
@@ -504,14 +528,16 @@ public class ReplicaProcessSmokeTest {
     }
 
     /**
-     * A protected member archive (owner and REPLICA keys only): the replica's backup replays the live log and
-     * retrieves the member snapshot with its REPLICA credential (the live replay on the cluster archive client, the
-     * snapshot replication on its own archive's client context).
+     * A protected member (owner and REPLICA keys only, the kit authenticator on the consensus module): the replica's
+     * backup query proves its REPLICA key through the backup challenge, and the backup replays the live log and
+     * retrieves the member snapshot with the same key's archive proof (the live replay on the cluster archive client,
+     * the snapshot replication on its own archive's client context).
      */
     @Test(timeout = 180_000)
     public void aProtectedMemberArchiveServesTheReplicaWithItsReplicaCredential() throws IOException {
         protectedMember = true;
-        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier();
+        backupCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.backupSupplier();
         startMember();
         send(20);
         toggle(ClusterControl.ToggleState.SNAPSHOT);
@@ -525,6 +551,9 @@ public class ReplicaProcessSmokeTest {
                 (replica.follower().appliedPosition() > 0 && binding.hash.count() >= 20
                         && replica.events().snapshotsRetrieved() >= 1) || !fatals.isEmpty(), 90_000);
         assertTrue("fatal: " + fatals, fatals.isEmpty());
+        assertTrue("the member authenticated a backup query: " + memberAuthenticator.acceptedCount(),
+                memberAuthenticator.acceptedCount() - clientSessions() >= 1);
+        assertEquals("no query was refused: " + replica.events().authRejected(), 0, replica.events().authRejected());
         System.out.println("GREEN replica: protected member archive, applied "
                 + replica.follower().appliedPosition() + " (" + binding.hash.count() + " messages, live progress "
                 + replica.events().liveLogPosition() + "), " + replica.events().snapshotsRetrieved()
@@ -535,7 +564,8 @@ public class ReplicaProcessSmokeTest {
     @Test(timeout = 180_000)
     public void aProtectedMemberArchiveRefusesAWrongReplicaCredential() throws IOException {
         protectedMember = true;
-        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier();
+        backupCredentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.backupSupplier();
         startMember();
         send(20);
         toggle(ClusterControl.ToggleState.SNAPSHOT);
@@ -546,6 +576,36 @@ public class ReplicaProcessSmokeTest {
         assertTrue("nothing applied: " + replica.follower().appliedPosition(), replica.follower().appliedPosition() <= 0);
         System.out.println("GREEN replica: a wrong secret failed closed after " + replica.events().resets()
                 + " backup reset(s), fatals " + fatals);
+    }
+
+    /**
+     * The static credential (the REPLICA key id and secret in clear, 38 bytes) in the backup query: the member refuses
+     * every query, the backup never learns where the log is, nothing is replayed or applied. The archive proof is
+     * valid, so the refusal is the consensus module's.
+     */
+    @Test(timeout = 180_000)
+    public void aProtectedMemberRefusesTheStaticBackupCredential() throws IOException {
+        protectedMember = true;
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier();
+        backupCredentials = com.openexchange.cluster.ArchiveCredentialsRig.staticFrame(
+                com.openexchange.cluster.ArchiveCredentialsRig.PEER);
+        startMember();
+        send(20);
+        toggle(ClusterControl.ToggleState.SNAPSHOT);
+        replica = startReplica(new Binding());
+        await("a refused backup query", () -> replica.events().authRejected() >= 1 || !fatals.isEmpty(), 90_000);
+        assertEquals("no backup response", 0, replica.events().responses());
+        assertEquals("no live log replayed", -1, replica.events().liveLogPosition());
+        assertEquals("no snapshot retrieved", 0, replica.events().snapshotsRetrieved());
+        assertTrue("nothing applied: " + replica.follower().appliedPosition(), replica.follower().appliedPosition() <= 0);
+        assertEquals("the member authenticated nothing", 0, memberAuthenticator.acceptedCount() - clientSessions());
+        System.out.println("GREEN replica: the static backup credential refused " + replica.events().authRejected()
+                + " time(s), fatals " + fatals);
+    }
+
+    /** The ingress client's one authenticated session (the protected member's GATEWAY key). */
+    private long clientSessions() {
+        return client == null ? 0 : 1;
     }
 
     @Test(timeout = 180_000)

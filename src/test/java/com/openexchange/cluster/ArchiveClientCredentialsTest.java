@@ -75,7 +75,7 @@ public class ArchiveClientCredentialsTest {
     public void thePeerReadPresentsTheHostsCredential() {
         final List<Throwable> errors = new CopyOnWriteArrayList<>();
         try (Source src = new Source()) {
-            try (AeronArchive peer = AeronArchive.connect(peerContext(src, ArchiveCredentialsRig.PEER.supplier(),
+            try (AeronArchive peer = AeronArchive.connect(peerContext(src, ArchiveCredentialsRig.PEER.archiveSupplier(),
                     errors))) {
                 final LogExtent extent = LogExtent.byStream(peer, LOG_STREAM_ID);
                 assertNotNull("the protected archive answered the REPLICA reader", extent);
@@ -84,7 +84,7 @@ public class ArchiveClientCredentialsTest {
             }
             // negative controls: the REPLICA key id with a wrong secret, and no credential at all
             final RuntimeException refused = assertThrows("a wrong secret was admitted", RuntimeException.class,
-                    () -> AeronArchive.connect(peerContext(src, ArchiveCredentialsRig.WRONG_SECRET.supplier(),
+                    () -> AeronArchive.connect(peerContext(src, ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier(),
                             errors)).close());
             // what the follower floor and the catch-up watchdog log for it: a rejection, never a timeout
             assertTrue(String.valueOf(refused), LogExtent.isAuthenticationRejected(refused));
@@ -116,7 +116,7 @@ public class ArchiveClientCredentialsTest {
         try (Source src = new Source()) {
             final File root = Files.createTempDirectory("kit-staging-creds-").toFile();
             try (StagingArchive staging = StagingArchive.launch(root, DURABILITY,
-                    ArchiveCredentialsRig.PEER.supplier())) {
+                    ArchiveCredentialsRig.PEER.archiveSupplier())) {
                 final long staged = staging.replicate(src.fixture.controlChannel(), src.recordingId,
                         Aeron.NULL_VALUE, AeronArchive.NULL_POSITION);
                 assertEquals("the whole recording replicated", src.stop, staging.stopPosition(staged));
@@ -127,7 +127,7 @@ public class ArchiveClientCredentialsTest {
             // negative control: the same replication with the wrong secret is refused by the source
             final File wrongRoot = Files.createTempDirectory("kit-staging-creds-").toFile();
             try (StagingArchive staging = StagingArchive.launch(wrongRoot, DURABILITY,
-                    ArchiveCredentialsRig.WRONG_SECRET.supplier())) {
+                    ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier())) {
                 final RuntimeException refused = assertThrows(RuntimeException.class, () -> staging.replicate(
                         src.fixture.controlChannel(), src.recordingId, Aeron.NULL_VALUE, AeronArchive.NULL_POSITION));
                 assertFalse("nothing staged", staging.archive().listRecordings(0, 10,

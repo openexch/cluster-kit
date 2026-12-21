@@ -847,6 +847,7 @@ public final class ReplicaConfig {
             return this;
         }
 
+        /** What the backup presents in its queries: {@code ClusterCredentials.backupSupplier()} of the REPLICA key. */
         public Builder credentials(final CredentialsSupplier v) {
             this.credentials = v;
             return this;

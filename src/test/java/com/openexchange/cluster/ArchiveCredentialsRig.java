@@ -48,11 +48,30 @@ public final class ArchiveCredentialsRig {
 
     /** A fresh authenticator per archive (Aeron calls the supplier once per archive conductor). */
     public static AuthenticatorSupplier authenticator() {
-        return () -> new ClusterAuthenticator(AuthKeyTable.fromSpec(KEYS, POLICY));
+        return challenge();
     }
 
     /** A protected archive answering control requests on {@code localhost:<controlPort>}; its own client is owner. */
     public static RecordedLogFixture protectedArchive(final int controlPort) {
-        return new RecordedLogFixture(null, controlPort, authenticator(), OWNER.supplier());
+        return new RecordedLogFixture(null, controlPort, authenticator(), OWNER.archiveSupplier());
+    }
+
+    /**
+     * A client presenting the 38-byte local frame of {@code c} (key id and secret in clear) and answering no challenge:
+     * the static credential no authenticator accepts; for refusal tests only.
+     */
+    public static io.aeron.security.CredentialsSupplier staticFrame(final ClusterCredentials c) {
+        final byte[] frame = c.encode();
+        return new io.aeron.security.CredentialsSupplier() {
+            @Override
+            public byte[] encodedCredentials() {
+                return frame.clone();
+            }
+
+            @Override
+            public byte[] onChallenge(final byte[] encodedChallenge) {
+                return new byte[0];
+            }
+        };
     }
 }

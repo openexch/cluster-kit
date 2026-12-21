@@ -221,7 +221,7 @@ public class LeaderRemoteFloorTest {
         ShadowFloor floor;
         /** What the listing clients present to the sources. */
         io.aeron.security.CredentialsSupplier credentials =
-                com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier();
+                com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier();
 
         Leader wire(final Follower follower, final ShadowFloor.AnchorRule rule, final Set<NegativeControl> off) {
             return wire(java.util.Map.of(follower.port, follower.memberId), 1, rule, off);
@@ -372,7 +372,7 @@ public class LeaderRemoteFloorTest {
         try (Follower f = new Follower(FOLLOWER_ID, true); Leader l = new Leader()) {
             twoProducers(f);
             f.attestor(2, Set.of()).observe(f.verifiedScan());
-            l.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.supplier();
+            l.credentials = com.openexchange.cluster.ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier();
             l.wire(f, ShadowFloor.AnchorRule.TWO_PRODUCERS, Set.of());
             final long deadline = System.nanoTime() + ShadowRig.TIMEOUT_NS;
             while (l.rig.hk.get(ShadowHousekeeping.Counter.LEADER_REMOTE_SOURCE_UNREACHABLE_TOTAL) < 1) {

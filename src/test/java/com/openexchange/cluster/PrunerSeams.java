@@ -84,7 +84,7 @@ public final class PrunerSeams {
      * the retention floor answers "no constraint" from the first pass on.
      */
     public static SnapshotLogPruner retentionFloorGivenUp(final SnapshotLogPruner pruner) {
-        return pruner.membersQuery(timeoutMs -> null, () -> true, ArchiveCredentialsRig.PEER.supplier())
+        return pruner.membersQuery(timeoutMs -> null, () -> true, ArchiveCredentialsRig.PEER.archiveSupplier())
             .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, 1);
     }
 

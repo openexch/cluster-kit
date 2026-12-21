@@ -291,7 +291,7 @@ final class ThreeMemberCluster implements AutoCloseable {
         return new AeronArchive.Context()
                 .controlRequestChannel("aeron:ipc")
                 .controlResponseChannel("aeron:ipc")
-                .credentialsSupplier(ArchiveCredentialsRig.OWNER.supplier())
+                .credentialsSupplier(ArchiveCredentialsRig.OWNER.archiveSupplier())
                 .aeronDirectoryName(aeronDir(id));
     }
 
@@ -331,7 +331,7 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .authenticatorSupplier(ArchiveCredentialsRig.authenticator())
                 .archiveClientContext(new AeronArchive.Context()
                         .controlResponseChannel("aeron:udp?endpoint=localhost:0")
-                        .credentialsSupplier(ArchiveCredentialsRig.PEER.supplier()))
+                        .credentialsSupplier(ArchiveCredentialsRig.PEER.archiveSupplier()))
                 .replicationChannel("aeron:udp?endpoint=localhost:0")
                 .recordingEventsEnabled(false)
                 .segmentFileLength(SEGMENT)
@@ -363,7 +363,7 @@ final class ThreeMemberCluster implements AutoCloseable {
             n.module = n.driver.consensusModule();
         }
         if (lifecycle != null) {
-            lifecycle.watchQuorum(n.consensus(), ArchiveCredentialsRig.PEER.supplier());
+            lifecycle.watchQuorum(n.consensus(), ArchiveCredentialsRig.PEER.archiveSupplier());
         }
         n.container = ClusteredServiceContainer.launch(new ClusteredServiceContainer.Context()
                 .aeronDirectoryName(aeronDir(id))
@@ -384,7 +384,7 @@ final class ThreeMemberCluster implements AutoCloseable {
                 () -> true);
         if (wireRetention) {
             n.pruner.reportWatermark(ClusterMemberPositions.from(cc.aeron(), cc),
-                    () -> service.role == Cluster.Role.LEADER, ArchiveCredentialsRig.PEER.supplier());
+                    () -> service.role == Cluster.Role.LEADER, ArchiveCredentialsRig.PEER.archiveSupplier());
         }
         prunerSetup.accept(n.pruner);
         n.pruner.start();

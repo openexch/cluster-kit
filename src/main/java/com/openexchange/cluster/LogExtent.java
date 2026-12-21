@@ -158,7 +158,7 @@ public final class LogExtent {
      * @param aeron        the client to run on, or null to let the archive client open (and own) one on
      *                     {@code aeronDirectoryName}; both work with an embedded driver and an external one
      * @param credentials  what this member presents to the peer's archive (the host's peer credential, for example
-     *                     {@code ClusterCredentials.supplier()} of the member's {@code REPLICA} key); required
+     *                     {@code ClusterCredentials.archiveSupplier()} of the member's {@code REPLICA} key); required
      * @param errorHandler for a client this context opens; never Aeron's default, which exits the JVM on a driver
      *                     timeout
      * @throws NullPointerException when {@code credentials} is null

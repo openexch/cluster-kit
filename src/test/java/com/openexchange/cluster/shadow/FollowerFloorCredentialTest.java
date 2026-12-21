@@ -109,7 +109,7 @@ public class FollowerFloorCredentialTest {
     @Test
     public void theFollowerReadsAProtectedLeaderWithItsPeerCredential() throws Exception {
         final long[] start = {-1};
-        final String report = run(ArchiveCredentialsRig.PEER.supplier(), true, false, false, start);
+        final String report = run(ArchiveCredentialsRig.PEER.archiveSupplier(), true, false, false, start);
         assertTrue(report, report.startsWith("follower floor=" + LEADER_START + " leader=0"));
         assertEquals("the follower purged to the leader's log start", LEADER_START, start[0]);
         ShadowRig.green("follower floor: read the protected leader with the REPLICA credential");
@@ -123,7 +123,7 @@ public class FollowerFloorCredentialTest {
     @Test
     public void aRefusedCredentialHoldsTheWholeLogWithNoBound() throws Exception {
         final long[] held = {-1};
-        final String refused = run(ArchiveCredentialsRig.WRONG_SECRET.supplier(), true, true, true, held);
+        final String refused = run(ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier(), true, true, true, held);
         assertTrue(refused, refused.startsWith("floor refused, holding:")
                 && refused.contains("authentication rejected") && refused.contains("localhost:")
                 && refused.contains("lastError=retention floor refused:"));
@@ -131,7 +131,7 @@ public class FollowerFloorCredentialTest {
         assertTrue("CRITICAL on every read: " + CRITICAL_REFUSALS.get(), CRITICAL_REFUSALS.get() >= 3);
 
         final long[] givenUp = {-1};
-        final String down = run(ArchiveCredentialsRig.PEER.supplier(), false, true, false, givenUp);
+        final String down = run(ArchiveCredentialsRig.PEER.archiveSupplier(), false, true, false, givenUp);
         assertTrue(down, down.startsWith("floor unknown, bound passed:") && !down.contains("authentication"));
         assertTrue("control: an unknown floor past the same bound purges to the own snapshot", givenUp[0] > 0);
         ShadowRig.green("follower floor: a refused credential held the whole log past the member wait ("
@@ -155,7 +155,7 @@ public class FollowerFloorCredentialTest {
                     answer = new java.util.concurrent.atomic.AtomicReference<>(
                     PrunerSeams.members(1, "localhost:1", 0, 0, leaderEp));
             final java.util.concurrent.atomic.AtomicReference<CredentialsSupplier> credential =
-                    new java.util.concurrent.atomic.AtomicReference<>(ArchiveCredentialsRig.WRONG_SECRET.supplier());
+                    new java.util.concurrent.atomic.AtomicReference<>(ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier());
             final CredentialsSupplier switching = new CredentialsSupplier() {
                 @Override
                 public byte[] encodedCredentials() {
@@ -191,7 +191,7 @@ public class FollowerFloorCredentialTest {
                 final long afterLeaderless = follower.logStart();
                 if (afterLeaderless == 0) {
                     // the credential is fixed and the leader is back: the next read is the normal floor
-                    credential.set(ArchiveCredentialsRig.PEER.supplier());
+                    credential.set(ArchiveCredentialsRig.PEER.archiveSupplier());
                     answer.set(PrunerSeams.members(1, "localhost:1", 0, 0, leaderEp));
                     await(() -> follower.logStart() == LEADER_START, "the purge to the leader's start");
                     assertTrue(pruner.lastWatermarkReport(),

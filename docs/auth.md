@@ -67,13 +67,53 @@ session and rejects every other one at connect:
 The replica archive is built this way (`ReplicaContexts.archive`) with
 REPLICA as the reader class; see [replica.md](replica.md#archive-access).
 
-## Local configuration and backup credentials (v1)
+## Backup queries
+
+Backup-style requests to the consensus module (BackupQuery, and with them
+HeartbeatRequest and StandbySnapshot) take the same three steps in a third
+domain: the challenge starts with `OE-BKUP2`. Use
+`ClusterCredentials.backupSupplier()` as the `ClusterBackup.Context`
+credentials supplier; `ClusterAuthenticator.forSessions` judges them.
+
+1. The query carries the six-byte hello in its `encodedCredentials`.
+2. The member sends the challenge (`OE-BKUP2`, the hello, the session id -1
+   as i64, 32 fresh random bytes) on the query's response channel.
+3. The backup returns the HMAC-SHA256 in a ChallengeResponse on the consensus
+   channel. The member compares the first answer only and authenticates the
+   request once; a proof never answers another challenge.
+
+Aeron gives every backup-style request the same session id, so the rules of
+[the shared session id](#backup-style-requests-share-one-session-id-aeron-154)
+apply to the challenge as well: a challenge is sent, and an answer counted,
+only while exactly one backup-style request is inside the window, and a
+challenge answered after the window is refused. The key id and secret never
+travel; a network observer sees the hello, one challenge and its proof. What
+the observer can still do:
+
+- delay a backup: one forged query or one wrong ChallengeResponse inside a
+  window rejects that window's query, and the backup retries;
+- relay: send its own query, pass the challenge to the backup's consensus
+  channel and copy the backup's answer back. This needs both injection and
+  reading on the cluster network, and wins one BackupResponse: the member
+  list with endpoints, the log recording id, term and position, and the
+  snapshot recordings. A BackupResponse carries no secret and no archive
+  right; reading the log still needs an archive proof. The engines'
+  authorisation lets REPLICA send BackupQuery only, so a relayed session
+  cannot send StandbySnapshot.
+
+Session establishment authenticates the backup; it does not encrypt the
+response, which still needs separate transport protection.
+
+## Local configuration
 
 The text form is `keyId:CLASS:secretHex`, with CLASS by name (uppercased
-with `Locale.ROOT`) or decimal code and a 64-digit hex secret. The 38-byte
-encoding `[u8 version=1][u8 class][i32 keyId LE][32 B secret]` remains in
-use for backup queries. Keep `supplier()` for those callers. These
-connections still require separate transport protection.
+with `Locale.ROOT`) or decimal code and a 64-digit hex secret.
+`ClusterCredentials.encode()` is the 38-byte local frame
+`[u8 version=1][u8 class][i32 keyId LE][32 B secret]` that carries a key
+between local processes. No authenticator accepts it: a session or backup
+query presenting it is rejected before any challenge.
+`AuthKeyTable.authenticate` checks a process's own configured key against
+its own table at boot; no session path calls it.
 
 ## Principal (what the authenticator mints; rides SessionOpen)
 
@@ -116,13 +156,13 @@ the refusal is printed at boot.
 Minimal entry: `7:ADMIN:<64 hex digits>::users=*`. An absent or empty table
 rejects every session.
 
-## Backup-style requests share one session id (Aeron 1.53)
+## Backup-style requests share one session id (Aeron 1.54)
 
 Aeron builds every BackupQuery, HeartbeatRequest and StandbySnapshot session
 with id `-1` (`SessionManager.onBackupAction`) and hands the authenticator only
-that id when the session connects; the `SessionProxy` carries no credential, so
-a decision cannot be bound to its request. `ClusterAuthenticator` therefore
-fails closed for `-1`:
+that id when the session connects, is challenged and answers; the
+`SessionProxy` carries no credential, so a decision cannot be bound to its
+request. `ClusterAuthenticator` therefore fails closed for `-1`:
 
 - every `-1` request is remembered, accepted or not, for a window of the
   consensus module's session timeout plus 1 s (`backupWindowMsFor`; the default
@@ -131,9 +171,11 @@ fails closed for `-1`:
   does not shorten it;
 - at most `MAX_BACKUP_REQUESTS` (1024) are remembered; past that every `-1`
   session is rejected until the window clears;
-- a `-1` session is authenticated only when exactly one `-1` request is in the
-  window, that request presented a valid credential and its principal was not
-  handed out yet; anything else rejects, and the backup retries;
+- a `-1` session is challenged, and authenticated, only when exactly one `-1`
+  request is in the window, that request presented the hello of a known key,
+  its `OE-BKUP2` challenge was answered once with the right proof and its
+  principal was not handed out yet; anything else rejects, and the backup
+  retries;
 - a forger can delay the backup by one window; it can never receive a
   principal minted for another request.
 

@@ -240,8 +240,9 @@ public final class AuthKeyTable {
     }
 
     /**
-     * Authenticate presented credentials: known key, claimed class equals the key's class, secret equal in
-     * constant time. Returns the principal to mint, or null to reject.
+     * Does this table hold {@code presented}: known key, the same class, the secret equal in constant time. Returns the
+     * key's principal, or null. A local check of a process's own configured key against its own table (a boot
+     * self-check); no session authenticator calls it, every session proves its key through a challenge.
      */
     public ClusterPrincipal authenticate(final ClusterCredentials presented) {
         if (presented == null) {

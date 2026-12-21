@@ -38,7 +38,7 @@ public class PrunerRecheckTest {
                     follower.rig.fixture.aeron().countersReader(), 0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
                     1, "localhost:1", 0, "localhost:" + leaderPort,
-                    com.openexchange.cluster.ArchiveCredentialsRig.PEER.supplier(), POLL_MS, RECHECK_MAX_MS,
+                    com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier(), POLL_MS, RECHECK_MAX_MS,
                     recheckOff);
             pruner.start();
             try {

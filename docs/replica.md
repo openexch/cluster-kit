@@ -7,6 +7,11 @@ applies the committed log into its own engine instance and writes
 [shadow images](shadow.md) from that state. The members pay nothing for those
 images.
 
+Its backup queries prove its REPLICA key through the backup challenge
+(`OE-BKUP2`, see [auth.md](auth.md#backup-queries)): the host passes
+`ClusterCredentials.backupSupplier()` as `ReplicaConfig.Builder.credentials`
+and the key's `archiveSupplier()` as `archiveCredentials`.
+
 The engine supplies the state machine (`ReplicaEngine`), parses its own
 settings into a `ReplicaConfig` and starts `ReplicaProcess`. The kit never reads
 an environment variable; the engine README lists the setting names (in core:

@@ -42,8 +42,11 @@ public class ClusterCredentialsTest {
         assertArrayEquals(c.encode(), ClusterCredentials.fromSpec("3:BRIDGE:" + SA).encode());
         assertArrayEquals(c.encode(), ClusterCredentials.fromSpec("3:bridge:" + SA).encode());
         assertArrayEquals(c.encode(), ClusterCredentials.fromSpec(" 3 : 3 : " + SA).encode());
-        assertArrayEquals(c.encode(), c.supplier().encodedCredentials());
-        assertEquals(0, c.supplier().onChallenge(new byte[4]).length);
+        for (final io.aeron.security.CredentialsSupplier s : new io.aeron.security.CredentialsSupplier[] {
+            c.sessionSupplier(), c.archiveSupplier(), c.backupSupplier()}) {
+            assertEquals("a six-byte hello, never the secret", 6, s.encodedCredentials().length);
+            assertEquals(0, s.onChallenge(new byte[4]).length);
+        }
         assertFalse("never prints the secret", c.toString().contains(SA));
     }
 

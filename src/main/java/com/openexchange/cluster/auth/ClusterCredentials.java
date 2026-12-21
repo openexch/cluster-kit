@@ -9,11 +9,14 @@ import java.util.HexFormat;
 import java.util.function.Function;
 
 /**
- * What a client presents on connect (K6 v1, static shared secret):
- * {@code [u8 version=1][u8 class][i32 keyId LE][32 bytes secret]} = 38 bytes. The class is the client's
- * ASSERTION; the key table decides what the key is allowed to be, and the authenticator rejects a mismatch.
- * v1 answers a challenge with empty bytes (the authenticator never challenges). These are the v1 bytes,
- * byte-equal to the C++ client and the fixture's {@code credentials.py}.
+ * A client's key: class, key id and 32-byte secret. The secret never travels: every session proves the key through an
+ * HMAC challenge in its own domain ({@link #sessionSupplier()} for cluster sessions, {@link #archiveSupplier()} for
+ * archive control sessions, {@link #backupSupplier()} for backup queries). The class is the client's ASSERTION; the
+ * key table decides what the key is allowed to be, and the authenticator rejects a mismatch.
+ *
+ * <p>{@link #encode()} is the 38-byte local frame {@code [u8 version=1][u8 class][i32 keyId LE][32 bytes secret]},
+ * byte-equal to the C++ client and the fixture's {@code credentials.py}; it carries a key between local processes and
+ * no authenticator accepts it.</p>
  *
  * <p>Text form {@code keyId:CLASS:secretHex}, CLASS by name (uppercased with {@code Locale.ROOT}) or decimal
  * code, secret 64 hex digits. A refusal names the setting, the keyId (only when the secret field is exactly 64
@@ -214,7 +217,7 @@ public final class ClusterCredentials {
         return b.array();
     }
 
-    /** Null when the bytes are not a v1 credential frame (length, version, class 1..7). */
+    /** Null when the bytes are not a 38-byte local frame (length, version, class 1..7). */
     public static ClusterCredentials decode(final byte[] bytes) {
         if (bytes == null || bytes.length != ENCODED_LENGTH) {
             return null;
@@ -235,26 +238,20 @@ public final class ClusterCredentials {
 
     /** Challenge-only supplier for normal AeronCluster sessions. Never sends the secret. */
     public CredentialsSupplier sessionSupplier() {
-        return SessionChallenge.supplier(this, false);
+        return SessionChallenge.supplier(this, SessionChallenge.Domain.SESSION);
     }
 
-    /** Archive control sessions use a separate proof domain from cluster ingress. */
+    /** Archive control sessions use a separate proof domain from cluster ingress. Never sends the secret. */
     public CredentialsSupplier archiveSupplier() {
-        return SessionChallenge.supplier(this, true);
+        return SessionChallenge.supplier(this, SessionChallenge.Domain.ARCHIVE);
     }
 
-    /** The Aeron client-side supplier: presents these bytes, answers a challenge with nothing (v1). */
-    public CredentialsSupplier supplier() {
-        final byte[] encoded = encode();
-        return new CredentialsSupplier() {
-            public byte[] encodedCredentials() {
-                return encoded.clone();
-            }
-
-            public byte[] onChallenge(final byte[] encodedChallenge) {
-                return new byte[0];
-            }
-        };
+    /**
+     * Backup queries ({@code ClusterBackup.Context.credentialsSupplier}) use their own proof domain: the query carries
+     * the six-byte hello, the member challenges it and this supplier answers. Never sends the secret.
+     */
+    public CredentialsSupplier backupSupplier() {
+        return SessionChallenge.supplier(this, SessionChallenge.Domain.BACKUP);
     }
 
     public ClusterSessionClass sessionClass() {

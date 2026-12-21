@@ -139,7 +139,7 @@ public class ReplicaArchiveAccessTest {
     public void aRemoteSessionWithoutAValidReplicaProofIsRejected() {
         assertRejectedAtConnect("no credential", () -> remote(new NullCredentialsSupplier()).close());
         assertRejectedAtConnect("the v1 static credential",
-                () -> remote(ArchiveCredentialsRig.PEER.supplier()).close());
+                () -> remote(ArchiveCredentialsRig.staticFrame(ArchiveCredentialsRig.PEER)).close());
         assertRejectedAtConnect("a wrong secret",
                 () -> remote(ArchiveCredentialsRig.WRONG_SECRET.archiveSupplier()).close());
         assertRejectedAtConnect("a GATEWAY key",

@@ -35,13 +35,45 @@ clients and members together. Session establishment authenticates the client.
 It does not encrypt traffic or authenticate the server. The existing principal,
 session registration and order formats are unchanged.
 
-## Local configuration and archive credentials (v1)
+## Archive sessions
+
+Archive control sessions use the same three steps in their own domain: the
+challenge starts with `OE-ARCH2` instead of `OE-AUTH2`, so a proof for one
+never answers the other. Use `ClusterAuthenticator.forArchive` on the archive
+and `ClusterCredentials.archiveSupplier()` on the client.
+
+`ArchiveAccess` is the authenticator and the authorisation service of one
+archive (a fresh instance per archive context). It admits two kinds of
+session and rejects every other one at connect:
+
+- the owner: the process's own clients, presenting an owner credential
+  (`ArchiveAccess.newOwnerCredential()`: a tag and 32 random bytes drawn in
+  the process, configured nowhere; `ArchiveAccess.ownerSupplier(...)` on the
+  client). The owner may send any request. The credential travels in the
+  connect request on the media driver's control stream, so the driver
+  directory is the boundary: no other process may share the driver.
+- readers: a remote session proving a key of the reader class through the
+  `OE-ARCH2` challenge. A hello of another class, an unknown key, the v1
+  static credential or a wrong proof is rejected. A reader may send only
+  `ArchiveAccess.READ_ACTIONS`: the archive id and keep-alive of its own
+  session, the recording listings (`ListRecordings`, `ListRecordingsForUri`,
+  `ListRecording`), the recording position, and a replay (`Replay`,
+  `BoundedReplay`), which is everything a replication asks of its source
+  archive. Every other request is refused with `UNAUTHORISED_ACTION`: start,
+  stop or extend a recording, truncate, purge, delete, detach, attach or
+  migrate segments, replicate into the archive, stop a replay or every
+  replay, a replay token.
+
+The replica archive is built this way (`ReplicaContexts.archive`) with
+REPLICA as the reader class; see [replica.md](replica.md#archive-access).
+
+## Local configuration and backup credentials (v1)
 
 The text form is `keyId:CLASS:secretHex`, with CLASS by name (uppercased
 with `Locale.ROOT`) or decimal code and a 64-digit hex secret. The 38-byte
 encoding `[u8 version=1][u8 class][i32 keyId LE][32 B secret]` remains in
-use for archive and backup operations. Keep `supplier()` for those callers.
-These connections still require separate transport protection.
+use for backup queries. Keep `supplier()` for those callers. These
+connections still require separate transport protection.
 
 ## Principal (what the authenticator mints; rides SessionOpen)
 

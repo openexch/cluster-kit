@@ -39,6 +39,35 @@ in-flight write aborts), housekeeping, clients, backup, archive, driver, then
 3 on a decided re-bootstrap (the unit restarts it: `RestartForceExitStatus=3`),
 143 on a signal, never 0 on a fault.
 
+## Archive access
+
+The replica archive's control endpoint (slot port offset 1) is a UDP endpoint
+the members reach over the network: they list it and pull shadows from it
+(`ShadowPuller`, the leader's `RemoteFloor`). It is never open:
+
+- Every remote control session must answer the Archive challenge (`OE-ARCH2`,
+  see [auth.md](auth.md#archive-sessions)) for a REPLICA key of the key table
+  the host passes as `ReplicaConfig.Builder.archiveKeys` (core: the members'
+  `CORE_AUTH_KEYS`). A member presents its own REPLICA credential
+  (`CORE_AUTH_CREDENTIAL`). No credential, the v1 static credential, a wrong
+  proof or a key of another class is rejected at connect.
+- An admitted reader may only list recordings, read a recording's descriptor
+  and position, and replay: what a listing and the source side of a
+  replication need. Purge, truncate, delete, start, stop or extend a
+  recording, replicate into this archive, detach, attach or migrate segments
+  and stopping replays are refused with `UNAUTHORISED_ACTION`.
+- The replica's own clients (follower, shadow writer, housekeeping, the
+  backup's local archive client, the replica's own puller), all built by
+  `ReplicaContexts.localArchiveClient(config)`, present an owner credential
+  drawn when the config is built and may do anything. A client built from
+  another config, or another process on the replica's media driver without
+  it, is rejected. Keep the replica's driver directory to the replica.
+
+The key table is required: without it, with an empty one, or with one that
+holds no REPLICA key, `ReplicaConfig.Builder.build` refuses the start and
+names the setting (`CORE_AUTH_KEYS is required: ...`, `CORE_AUTH_KEYS has no
+REPLICA key: ...`). There is no setting that opens the archive.
+
 ## Bootstrap
 
 The reader waits for L, scans the local shadows once, and takes the first path
@@ -295,6 +324,8 @@ duration in microseconds and a size in bytes where they apply, and a message.
 A member restoring from the replica's archive (a pull) is served by the Aeron
 Archive inside the process. The archive has no hook that names the remote
 caller, so the replica cannot report it; the member's own pull is the record.
+A refused session or request is an Aeron archive warning on the replica's
+error handler (`authentication rejected`, `unauthorised archive action`).
 
 `GET /activity?after=<seq>&limit=<n>` answers JSON. `after` is a sequence
 number (0 or more, default 0), `limit` 1 to the capacity (default 100). Any other

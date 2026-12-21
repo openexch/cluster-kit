@@ -415,6 +415,7 @@ public class ReplicaProcessSmokeTest {
                 .engineId(HashChainEngine.ENGINE_ID)
                 .nodePort(freeTcp())
                 .archiveCredentials(replicaCredentials)
+                .archiveKeys(com.openexchange.cluster.ArchiveCredentialsRig.keys())
                 .credentials(replicaCredentials)
                 .backupCooldownMs(2_000)
                 .backupQueryIntervalMs(12_000)

@@ -160,6 +160,13 @@ public final class ReplicaConfig {
     final ClusterBackup.SourceType sourceType;
     final CredentialsSupplier credentials;
     final CredentialsSupplier archiveCredentials;
+    /**
+     * The key table the replica archive judges a remote reader against ({@code CORE_AUTH_KEYS}, the members' table):
+     * a member pulling a shadow or listing proves one of its REPLICA keys.
+     */
+    final com.openexchange.cluster.auth.AuthKeyTable archiveKeys;
+    /** What this process's own clients of the replica archive present (drawn per config, configured nowhere). */
+    final byte[] archiveOwnerCredential;
     final long memberBackupWindowMs;
     final long backupCooldownMs;
     final long backupResponseTimeoutMs;
@@ -239,6 +246,8 @@ public final class ReplicaConfig {
         this.sourceType = b.sourceType;
         this.credentials = b.credentials;
         this.archiveCredentials = b.archiveCredentials;
+        this.archiveKeys = b.archiveKeys;
+        this.archiveOwnerCredential = com.openexchange.cluster.auth.ArchiveAccess.newOwnerCredential();
         this.memberBackupWindowMs = b.memberBackupWindowMs;
         this.backupCooldownMs = b.backupCooldownMs;
         this.backupResponseTimeoutMs = b.backupResponseTimeoutMs;
@@ -687,8 +696,19 @@ public final class ReplicaConfig {
         private CredentialsSupplier credentials;
         private CredentialsSupplier archiveCredentials;
 
+        private com.openexchange.cluster.auth.AuthKeyTable archiveKeys;
+
         public Builder archiveCredentials(final CredentialsSupplier v) {
             this.archiveCredentials = java.util.Objects.requireNonNull(v);
+            return this;
+        }
+
+        /**
+         * The key table of the replica archive's remote readers (the host's {@code CORE_AUTH_KEYS}): required, with
+         * at least one REPLICA key. There is no unauthenticated replica archive.
+         */
+        public Builder archiveKeys(final com.openexchange.cluster.auth.AuthKeyTable v) {
+            this.archiveKeys = v;
             return this;
         }
         private long memberBackupWindowMs = DEFAULT_MEMBER_BACKUP_WINDOW_MS;
@@ -1173,6 +1193,10 @@ public final class ReplicaConfig {
             if (archiveCredentials == null) {
                 throw refused("archiveCredentials", "is required for archive authentication");
             }
+            final String keysRefusal = archiveKeysRefusal(archiveKeys);
+            if (keysRefusal != null) {
+                throw new IllegalArgumentException(keysRefusal);
+            }
             if (engineId <= 0) {
                 throw refused("engineId", "must be > 0: " + engineId);
             }
@@ -1325,6 +1349,27 @@ public final class ReplicaConfig {
                         + " production replica with a fault seam or a negative control is a configuration error");
             }
             return new ReplicaConfig(this);
+        }
+
+        /**
+         * Null when the replica archive can admit the members, else the refusal text naming the setting: the table is
+         * required, and it must hold a REPLICA key (what a member presents when it pulls a shadow or lists).
+         */
+        static String archiveKeysRefusal(final com.openexchange.cluster.auth.AuthKeyTable keys) {
+            if (keys == null) {
+                return "CORE_AUTH_KEYS is required: the replica archive admits a remote session only with a proof of a"
+                        + " REPLICA key of the table";
+            }
+            final String setting = keys.policy().keysEnv();
+            if (keys.size() == 0) {
+                return setting + " is required: it is empty, and the replica archive admits a remote session only with"
+                        + " a proof of a REPLICA key of the table";
+            }
+            if (!keys.hasClass(com.openexchange.cluster.auth.ClusterSessionClass.REPLICA)) {
+                return setting + " has no REPLICA key: the replica archive admits only REPLICA readers (the members"
+                        + " pulling shadows)";
+            }
+            return null;
         }
 
         private static IllegalArgumentException refused(final String setting, final String why) {

@@ -218,6 +218,16 @@ public final class AuthKeyTable {
         return keys.size();
     }
 
+    /** Does the table hold at least one key of {@code c}? */
+    public boolean hasClass(final ClusterSessionClass c) {
+        for (final Key k : keys.values()) {
+            if (k.sessionClass() == c) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Key sessionKey(int keyId, int role) {
         final Key key = keys.get(keyId);
         return key != null && key.sessionClass().code() == role ? key : null;

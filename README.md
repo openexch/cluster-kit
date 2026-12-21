@@ -294,7 +294,12 @@ credentials, ...)`. In shadow mode `RemoteFloor` (the leader's listing of the
 other members' attestations) and `ShadowPuller` (its listing clients and every
 replication, through `ReplicationParams.encodedCredentials`) take the same
 required credential in their constructors; the replica passes its `REPLICA`
-credential to its puller. `BundleCapture.run(args, schema, policy)` reads the
+credential to its puller. The replica's own archive admits only the same
+kind of reader: a REPLICA key of the key table its host passes
+(`ReplicaConfig.Builder.archiveKeys`, required), proven by the Archive
+challenge, which may list and replay and nothing else; the replica's own
+clients present an owner credential drawn in the process
+([docs/replica.md](docs/replica.md#archive-access)). `BundleCapture.run(args, schema, policy)` reads the
 engine's credential environment variable (`policy`, for example
 `ME_AUTH_CREDENTIAL`; the environment is its only source), which must claim
 class `REPLICA`, and exits 78 without it or when the engine's credential system

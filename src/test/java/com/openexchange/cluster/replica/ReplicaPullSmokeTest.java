@@ -233,7 +233,9 @@ public class ReplicaPullSmokeTest {
                 .aeronDir(new File(dir, "replica" + slot + "-driver").getAbsolutePath())
                 .engineId(com.openexchange.cluster.testkit.HashChainEngine.ENGINE_ID)
                 .nodePort(ReplicaProcessSmokeTest.freeTcp())
-                .archiveCredentials(new io.aeron.security.NullCredentialsSupplier())
+                // the other replica's archive is a source of this replica's pull: it admits only a REPLICA proof
+                .archiveCredentials(com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier())
+                .archiveKeys(com.openexchange.cluster.ArchiveCredentialsRig.keys())
                 .credentials(new CredentialsSupplier() {
                     @Override
                     public byte[] encodedCredentials() {

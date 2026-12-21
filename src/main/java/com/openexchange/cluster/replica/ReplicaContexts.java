@@ -2,6 +2,8 @@
 package com.openexchange.cluster.replica;
 
 import com.openexchange.cluster.ClusterPorts;
+import com.openexchange.cluster.auth.ArchiveAccess;
+import com.openexchange.cluster.auth.ClusterSessionClass;
 import io.aeron.archive.Archive;
 import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.client.AeronArchive;
@@ -23,7 +25,9 @@ import java.util.concurrent.TimeUnit;
  * (network isolation needs them):
  *
  * <pre>
- * p1 ARCHIVE_CONTROL  the replica archive's control endpoint (shadow pulls, the operator)
+ * p1 ARCHIVE_CONTROL  the replica archive's control endpoint (the members' shadow pulls and listings): every remote
+ *                     session proves a REPLICA key of {@code CORE_AUTH_KEYS} and may only list and replay (the
+ *                     source side of a replication); see {@link #archive}
  * p3 MEMBER_FACING    the consensus response channel members answer a BackupQuery on
  * p4 LOG              the catch-up endpoint: the supplier's live-log replay AND member snapshot replication
  *                     (CBA:722-724), different sessions on one endpoint
@@ -164,7 +168,15 @@ public final class ReplicaContexts {
                 .mtuLength(c.driverMtu);
     }
 
-    /** {@code BASE_DIR/archive}: shadows, the live log L, the retrieved member sets. Never deleted on start. */
+    /**
+     * {@code BASE_DIR/archive}: shadows, the live log L, the retrieved member sets. Never deleted on start.
+     *
+     * <p>Authenticated and authorised by a fresh {@link ArchiveAccess}: this process's own clients
+     * ({@link #localArchiveClient}) present the config's owner credential and may send anything; a remote session
+     * must answer the Archive challenge for a REPLICA key of {@code archiveKeys} and may only list and replay
+     * ({@link ArchiveAccess#READ_ACTIONS}); every other session is rejected at connect and every other request of a
+     * reader is refused ({@code UNAUTHORISED_ACTION}). There is no unauthenticated form.</p>
+     */
     public static Archive.Context archive(final ReplicaConfig c, final ErrorHandler errorHandler) {
         final Archive.Context archive = archiveBase(c, errorHandler);
         if (c.idleMode == ReplicaConfig.IdleMode.SLEEP) {
@@ -174,7 +186,11 @@ public final class ReplicaContexts {
     }
 
     private static Archive.Context archiveBase(final ReplicaConfig c, final ErrorHandler errorHandler) {
+        final ArchiveAccess access = ArchiveAccess.of(c.archiveKeys, ClusterSessionClass.REPLICA,
+                c.archiveOwnerCredential);
         return new Archive.Context()
+                .authenticatorSupplier(() -> access)
+                .authorisationServiceSupplier(() -> access)
                 .aeronDirectoryName(c.aeronDir)
                 .archiveDir(c.archiveDir())
                 .deleteArchiveOnStart(false)
@@ -202,9 +218,13 @@ public final class ReplicaContexts {
         return "aeron:ipc?term-length=" + c.driverTermLength;
     }
 
-    /** A client of the replica's own archive over IPC (the follower, the writer, housekeeping each take a clone). */
+    /**
+     * A client of the replica's own archive over IPC (the follower, the writer, housekeeping, the backup each take a
+     * clone): it presents the config's owner credential, so only a client built from the same config is the owner.
+     */
     public static AeronArchive.Context localArchiveClient(final ReplicaConfig c) {
         return new AeronArchive.Context()
+                .credentialsSupplier(ArchiveAccess.ownerSupplier(c.archiveOwnerCredential))
                 .aeronDirectoryName(c.aeronDir)
                 .controlRequestChannel(localControlChannel(c))
                 .controlResponseChannel(localControlChannel(c));

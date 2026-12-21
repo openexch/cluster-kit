@@ -73,6 +73,7 @@ public class ReplicaContextsTest {
                 .engineId(1)
                 .nodePort(9703)
                 .archiveCredentials(new NullCredentialsSupplier())
+                .archiveKeys(com.openexchange.cluster.ArchiveCredentialsRig.keys())
                 .credentials(new NullCredentialsSupplier());
     }
 

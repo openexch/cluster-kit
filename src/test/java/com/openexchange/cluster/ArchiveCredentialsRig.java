@@ -34,6 +34,11 @@ public final class ArchiveCredentialsRig {
     private static final String KEYS = OWNER_SPEC + "::users=*;" + PEER_SPEC + "::users=*;" + GATEWAY_SPEC
             + "::users=*";
 
+    /** The rig's key table (owner ADMIN key 1, REPLICA key 7, GATEWAY key 3): a replica archive's reader keys. */
+    public static AuthKeyTable keys() {
+        return AuthKeyTable.fromSpec(KEYS, POLICY);
+    }
+
     public static AuthenticatorSupplier challenge() {
         return () -> ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec(KEYS, POLICY));
     }

@@ -926,7 +926,8 @@ public final class BundleCapture {
      *                               another class, or naming the property when the credential property is set
      */
     static ClusterCredentials sourceCredentials(final AuthPolicy policy) {
-        return sourceCredentials(policy, System::getenv);
+        java.util.Objects.requireNonNull(policy, "policy");
+        return sourceCredentials(policy, KitEnv.reader(policy.envNames()));
     }
 
     /**

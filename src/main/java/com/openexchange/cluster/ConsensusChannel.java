@@ -43,6 +43,8 @@ public record ConsensusChannel(String termLengthText, long termLength, boolean d
     public static final String SETTING = "TRANSPORT_CONSENSUS_TERM_LENGTH";
     /** The system property read when the environment names nothing. */
     public static final String PROPERTY = "transport.consensus.term.length";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(SETTING);
     /** The default term. */
     public static final String DEFAULT_TERM_LENGTH = "1m";
     /** A host name is at most 253 characters, plus {@code :} and a five-digit port. */
@@ -67,7 +69,7 @@ public record ConsensusChannel(String termLengthText, long termLength, boolean d
      * @throws IllegalArgumentException with the refusal text
      */
     public static ConsensusChannel parse(final Function<String, String> env) {
-        final String raw = env.apply(SETTING);
+        final String raw = KitEnv.guard(ACCEPTED_ENV, env).apply(SETTING);
         if (raw == null || raw.isBlank()) {
             return new ConsensusChannel(DEFAULT_TERM_LENGTH, 1024 * 1024, true);
         }
@@ -95,7 +97,7 @@ public record ConsensusChannel(String termLengthText, long termLength, boolean d
     /** This process's setting: the environment first, then {@value #PROPERTY}, else the default. */
     public static ConsensusChannel fromEnvironment() {
         return parse(name -> {
-            final String v = System.getenv(name);
+            final String v = KitEnv.get(ACCEPTED_ENV, name);
             if (v != null && !v.isBlank()) {
                 return v;
             }

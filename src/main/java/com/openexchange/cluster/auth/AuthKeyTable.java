@@ -62,7 +62,8 @@ public final class AuthKeyTable {
      * every local user. The message names the property and the variable, never a value.
      */
     public static AuthKeyTable fromEnvironment(final AuthPolicy policy) {
-        return fromEnvironment(policy, System::getenv);
+        java.util.Objects.requireNonNull(policy, "policy");
+        return fromEnvironment(policy, com.openexchange.cluster.KitEnv.reader(policy.envNames()));
     }
 
     /**

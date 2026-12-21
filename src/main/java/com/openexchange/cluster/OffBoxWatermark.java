@@ -84,6 +84,9 @@ public final class OffBoxWatermark {
     public static final String STALE_MS_PROP = "retention.offbox.stale.ms";
     public static final long MIN_STALE_MS = 1_000;
     public static final long MAX_STALE_MS = 604_800_000;
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(MODE_ENV, ALARM_BYTES_ENV,
+            STALE_MS_ENV);
 
     public static final String DIRECTORY = "retention";
     public static final String FILE_NAME = "offbox-watermark";
@@ -376,7 +379,7 @@ public final class OffBoxWatermark {
     }
 
     public static Mode modeSetting() {
-        return parseMode(System.getenv(MODE_ENV), System.getProperty(MODE_PROP));
+        return parseMode(KitEnv.get(ACCEPTED_ENV, MODE_ENV), System.getProperty(MODE_PROP));
     }
 
     static Mode parseMode(final String envValue, final String propValue) {
@@ -395,12 +398,12 @@ public final class OffBoxWatermark {
     }
 
     static long alarmBytesSetting() {
-        return EngineLifecycle.rangedSetting(ALARM_BYTES_ENV, ALARM_BYTES_PROP,
+        return EngineLifecycle.rangedSetting(ACCEPTED_ENV, ALARM_BYTES_ENV, ALARM_BYTES_PROP,
             MIN_ALARM_BYTES, MAX_ALARM_BYTES);
     }
 
     static long staleMsSetting() {
-        return EngineLifecycle.rangedSetting(STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS,
+        return EngineLifecycle.rangedSetting(ACCEPTED_ENV, STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS,
             MAX_STALE_MS);
     }
 

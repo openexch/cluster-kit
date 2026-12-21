@@ -79,7 +79,7 @@ public final class UnknownSettings {
      */
     public static void refuseUnknown(final String process, final Collection<String> envPrefixes,
                                      final Collection<String> propertyPrefixes, final Set<String> accepted) {
-        final String refusal = refusal(process, envPrefixes, propertyPrefixes, accepted, System.getenv().keySet(),
+        final String refusal = refusal(process, envPrefixes, propertyPrefixes, accepted, KitEnv.names(),
                 System.getProperties().stringPropertyNames());
         if (refusal != null) {
             System.err.println(refusal);

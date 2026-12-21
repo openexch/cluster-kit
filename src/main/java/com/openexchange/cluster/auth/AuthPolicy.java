@@ -3,6 +3,7 @@ package com.openexchange.cluster.auth;
 
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -77,6 +78,14 @@ public final class AuthPolicy {
 
     public String credentialEnv() {
         return credentialEnv;
+    }
+
+    /**
+     * The environment variables this policy's readers accept ({@link AuthKeyTable}, {@link ClusterCredentials}): the
+     * key table and the credential, both named by the engine, so not in the kit's own list.
+     */
+    public List<String> envNames() {
+        return List.of(keysEnv, credentialEnv);
     }
 
     public Set<ClusterSessionClass> allowedClasses() {

@@ -136,6 +136,10 @@ public final class EngineLifecycle {
     public static final String CATCHUP_REFUSAL_WAIT_PROP = "engine.catchup.refusal.wait.ms";
     public static final long MIN_CATCHUP_REFUSAL_WAIT_MS = 1_000;
     public static final long MAX_CATCHUP_REFUSAL_WAIT_MS = 3_600_000;
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(SHUTDOWN_TIMEOUT_ENV,
+            FATAL_EXIT_GRACE_ENV, DRIVER_WAIT_ENV, QUORUM_WAIT_ENV, REJOIN_WAIT_ENV, REJOIN_PEER_WINDOW_ENV,
+            LEADER_ELECT_WAIT_ENV, CATCHUP_REFUSALS_ENV, CATCHUP_REFUSAL_WAIT_ENV);
 
     /** Status of a fatal fault (driver death, unexpected agent termination, startup failure). */
     public static final int EXIT_FATAL = 1;
@@ -351,27 +355,27 @@ public final class EngineLifecycle {
     }
 
     public static long shutdownTimeoutMs() {
-        return positiveSetting(SHUTDOWN_TIMEOUT_ENV, SHUTDOWN_TIMEOUT_PROP);
+        return positiveSetting(ACCEPTED_ENV, SHUTDOWN_TIMEOUT_ENV, SHUTDOWN_TIMEOUT_PROP);
     }
 
     public static long fatalExitGraceMs() {
-        return positiveSetting(FATAL_EXIT_GRACE_ENV, FATAL_EXIT_GRACE_PROP);
+        return positiveSetting(ACCEPTED_ENV, FATAL_EXIT_GRACE_ENV, FATAL_EXIT_GRACE_PROP);
     }
 
     public static long driverWaitMs() {
-        return positiveSetting(DRIVER_WAIT_ENV, DRIVER_WAIT_PROP);
+        return positiveSetting(ACCEPTED_ENV, DRIVER_WAIT_ENV, DRIVER_WAIT_PROP);
     }
 
     public static long quorumWaitMs() {
-        return positiveSetting(QUORUM_WAIT_ENV, QUORUM_WAIT_PROP);
+        return positiveSetting(ACCEPTED_ENV, QUORUM_WAIT_ENV, QUORUM_WAIT_PROP);
     }
 
     public static long rejoinWaitMs() {
-        return positiveSetting(REJOIN_WAIT_ENV, REJOIN_WAIT_PROP);
+        return positiveSetting(ACCEPTED_ENV, REJOIN_WAIT_ENV, REJOIN_WAIT_PROP);
     }
 
     public static long rejoinPeerWindowMs() {
-        return rangedSetting(REJOIN_PEER_WINDOW_ENV, REJOIN_PEER_WINDOW_PROP,
+        return rangedSetting(ACCEPTED_ENV, REJOIN_PEER_WINDOW_ENV, REJOIN_PEER_WINDOW_PROP,
                 MIN_REJOIN_PEER_WINDOW_MS, MAX_REJOIN_PEER_WINDOW_MS);
     }
 
@@ -391,7 +395,7 @@ public final class EngineLifecycle {
     }
 
     public static long leaderElectWaitMs() {
-        return rangedSetting(LEADER_ELECT_WAIT_ENV, LEADER_ELECT_WAIT_PROP,
+        return rangedSetting(ACCEPTED_ENV, LEADER_ELECT_WAIT_ENV, LEADER_ELECT_WAIT_PROP,
                 MIN_LEADER_ELECT_WAIT_MS, MAX_LEADER_ELECT_WAIT_MS);
     }
 
@@ -410,12 +414,12 @@ public final class EngineLifecycle {
     }
 
     public static long catchupRefusals() {
-        return rangedSetting(CATCHUP_REFUSALS_ENV, CATCHUP_REFUSALS_PROP,
+        return rangedSetting(ACCEPTED_ENV, CATCHUP_REFUSALS_ENV, CATCHUP_REFUSALS_PROP,
                 MIN_CATCHUP_REFUSALS, MAX_CATCHUP_REFUSALS);
     }
 
     public static long catchupRefusalWaitMs() {
-        return rangedSetting(CATCHUP_REFUSAL_WAIT_ENV, CATCHUP_REFUSAL_WAIT_PROP,
+        return rangedSetting(ACCEPTED_ENV, CATCHUP_REFUSAL_WAIT_ENV, CATCHUP_REFUSAL_WAIT_PROP,
                 MIN_CATCHUP_REFUSAL_WAIT_MS, MAX_CATCHUP_REFUSAL_WAIT_MS);
     }
 
@@ -539,9 +543,14 @@ public final class EngineLifecycle {
         w.startDaemon(name);
     }
 
-    /** A required setting in {@code min..max}: environment first, then the property; unset refuses. */
-    static long rangedSetting(final String env, final String prop, final long min, final long max) {
-        return parseRanged(env, System.getenv(env), prop, System.getProperty(prop), min, max);
+    /**
+     * A required setting in {@code min..max}: environment first, then the property; unset refuses.
+     *
+     * @param declared the calling reader's {@code ACCEPTED_ENV}, which must hold {@code env}
+     */
+    static long rangedSetting(final java.util.Collection<String> declared, final String env, final String prop,
+                              final long min, final long max) {
+        return parseRanged(env, KitEnv.get(declared, env), prop, System.getProperty(prop), min, max);
     }
 
     static long parseRanged(final String env, final String envValue, final String prop, final String propValue,
@@ -572,8 +581,8 @@ public final class EngineLifecycle {
     }
 
     /** A required positive number of milliseconds: environment first, then the property; unset refuses. */
-    static long positiveSetting(final String env, final String prop) {
-        return parsePositive(env, System.getenv(env), prop, System.getProperty(prop));
+    static long positiveSetting(final java.util.Collection<String> declared, final String env, final String prop) {
+        return parsePositive(env, KitEnv.get(declared, env), prop, System.getProperty(prop));
     }
 
     static long parsePositive(final String env, final String envValue, final String prop, final String propValue) {

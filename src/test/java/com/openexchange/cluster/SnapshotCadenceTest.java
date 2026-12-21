@@ -198,14 +198,17 @@ public class SnapshotCadenceTest {
      */
     @Test
     public void anUnreadableEnvironmentValueIsRefused() {
-        assertEquals(7L, SnapshotCadence.longFromEnv(
-            "CLUSTER_KIT_ABSENT_ON_PURPOSE", "cluster.kit.absent.on.purpose", 7L));
         try {
-            // PATH is always set and never a number.
-            SnapshotCadence.longFromEnv("PATH", "cluster.kit.absent.on.purpose", 7L);
+            KitEnv.replace(name -> null);
+            assertEquals(7L, SnapshotCadence.longFromEnv(
+                SnapshotCadence.LOG_BYTES_ENV, "cluster.kit.absent.on.purpose", 7L));
+            KitEnv.replace(name -> "1g");
+            SnapshotCadence.longFromEnv(SnapshotCadence.LOG_BYTES_ENV, "cluster.kit.absent.on.purpose", 7L);
             fail("expected a refusal");
         } catch (final IllegalArgumentException expected) {
-            assertTrue(expected.getMessage().contains("PATH"));
+            assertTrue(expected.getMessage().contains(SnapshotCadence.LOG_BYTES_ENV + "=1g"));
+        } finally {
+            KitEnv.replace(null);
         }
     }
 
@@ -214,9 +217,11 @@ public class SnapshotCadenceTest {
     public void aSystemPropertyIsReadWhenTheEnvironmentIsSilent() {
         System.setProperty("cluster.kit.test.threshold", "4096");
         try {
+            KitEnv.replace(name -> null);
             assertEquals(4096L, SnapshotCadence.longFromEnv(
-                "CLUSTER_KIT_ABSENT_ON_PURPOSE", "cluster.kit.test.threshold", 7L));
+                SnapshotCadence.LOG_BYTES_ENV, "cluster.kit.test.threshold", 7L));
         } finally {
+            KitEnv.replace(null);
             System.clearProperty("cluster.kit.test.threshold");
         }
     }
@@ -226,12 +231,14 @@ public class SnapshotCadenceTest {
     public void anUnreadableBooleanIsRefused() {
         System.setProperty("cluster.kit.test.flag", "yes");
         try {
+            KitEnv.replace(name -> null);
             SnapshotCadence.booleanFromEnv(
-                "CLUSTER_KIT_ABSENT_ON_PURPOSE", "cluster.kit.test.flag", true);
+                SnapshotCadence.PRUNE_ENABLED_ENV, "cluster.kit.test.flag", true);
             fail("expected a refusal");
         } catch (final IllegalArgumentException expected) {
             assertTrue(expected.getMessage().contains("true or false"));
         } finally {
+            KitEnv.replace(null);
             System.clearProperty("cluster.kit.test.flag");
         }
     }

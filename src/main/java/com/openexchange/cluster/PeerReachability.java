@@ -78,6 +78,9 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
      */
     static final String PROBE_STREAM_ID_ENV = "ENGINE_REJOIN_PROBE_STREAM_ID";
     static final String PROBE_STREAM_ID_PROP = "engine.rejoin.probe.stream.id";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(PROBE_TERM_LENGTH_ENV,
+            PROBE_STREAM_ID_ENV);
 
     private final String aeronDirectoryName;
     private final String consensusChannel;
@@ -152,7 +155,8 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
 
     /** {@link #PROBE_TERM_LENGTH_ENV} (required); unset or a value that is not a power of two in range refuses boot. */
     static int probeTermLength() {
-        return probeTermLength(System.getenv(PROBE_TERM_LENGTH_ENV), System.getProperty(PROBE_TERM_LENGTH_PROP));
+        return probeTermLength(KitEnv.get(ACCEPTED_ENV, PROBE_TERM_LENGTH_ENV),
+                System.getProperty(PROBE_TERM_LENGTH_PROP));
     }
 
     static int probeTermLength(final String envValue, final String propValue) {
@@ -167,7 +171,7 @@ final class PeerReachability implements BooleanSupplier, AutoCloseable {
 
     /** {@link #PROBE_STREAM_ID_ENV} (required); unset or a value that is not a whole number in range refuses boot. */
     static int probeStreamId() {
-        return probeStreamId(System.getenv(PROBE_STREAM_ID_ENV), System.getProperty(PROBE_STREAM_ID_PROP));
+        return probeStreamId(KitEnv.get(ACCEPTED_ENV, PROBE_STREAM_ID_ENV), System.getProperty(PROBE_STREAM_ID_PROP));
     }
 
     static int probeStreamId(final String envValue, final String propValue) {

@@ -124,6 +124,9 @@ public final class SnapshotLogPruner {
     public static final String RECHECK_MAX_MS_PROP = "retention.recheck.max.ms";
     public static final long MIN_RECHECK_MAX_MS = 1_000;
     public static final long MAX_RECHECK_MAX_MS = 3_600_000;
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final java.util.List<String> ACCEPTED_ENV = java.util.List.of(FLOOR_MODE_ENV, MEMBER_WAIT_MS_ENV,
+            MEMBER_WAIT_BYTES_ENV, RECHECK_MAX_MS_ENV);
 
     /** What the pruner does with the retention floor. */
     public enum FloorMode { APPLY, REPORT }
@@ -250,7 +253,7 @@ public final class SnapshotLogPruner {
         this.offBox = java.util.Objects.requireNonNull(offBox, "offBox");
         if (recheckMaxMs == 0) {
             // a pass the watermark limited is re-checked on the same backoff: its bound is required, never 0
-            this.recheckMaxMs = EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
+            this.recheckMaxMs = EngineLifecycle.rangedSetting(ACCEPTED_ENV, RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
                 MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         }
         return this;
@@ -315,12 +318,12 @@ public final class SnapshotLogPruner {
         java.util.Objects.requireNonNull(peerArchiveCredentials,
             "peerArchiveCredentials: the leader's archive admits no session without one");
         final FloorMode mode = floorModeSetting();
-        final long waitMs = EngineLifecycle.rangedSetting(MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
+        final long waitMs = EngineLifecycle.rangedSetting(ACCEPTED_ENV, MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
                 MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
-        final long waitBytes = EngineLifecycle.rangedSetting(MEMBER_WAIT_BYTES_ENV, MEMBER_WAIT_BYTES_PROP,
-                MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
+        final long waitBytes = EngineLifecycle.rangedSetting(ACCEPTED_ENV, MEMBER_WAIT_BYTES_ENV,
+                MEMBER_WAIT_BYTES_PROP, MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
         this.probeTimeoutMs = LogExtent.probeTimeoutMs();
-        this.recheckMaxMs = EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
+        this.recheckMaxMs = EngineLifecycle.rangedSetting(ACCEPTED_ENV, RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
                 MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         this.positions = positions::query;
         this.isLeader = isLeader;
@@ -336,12 +339,12 @@ public final class SnapshotLogPruner {
      */
     public static void checkSettings() {
         floorModeSetting();
-        EngineLifecycle.rangedSetting(MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
+        EngineLifecycle.rangedSetting(ACCEPTED_ENV, MEMBER_WAIT_MS_ENV, MEMBER_WAIT_MS_PROP,
                 MIN_MEMBER_WAIT_MS, MAX_MEMBER_WAIT_MS);
-        EngineLifecycle.rangedSetting(MEMBER_WAIT_BYTES_ENV, MEMBER_WAIT_BYTES_PROP,
+        EngineLifecycle.rangedSetting(ACCEPTED_ENV, MEMBER_WAIT_BYTES_ENV, MEMBER_WAIT_BYTES_PROP,
                 MIN_MEMBER_WAIT_BYTES, MAX_MEMBER_WAIT_BYTES);
         LogExtent.probeTimeoutMs();
-        EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
+        EngineLifecycle.rangedSetting(ACCEPTED_ENV, RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
                 MIN_RECHECK_MAX_MS, MAX_RECHECK_MAX_MS);
         OffBoxWatermark.checkSettings();
     }
@@ -404,7 +407,7 @@ public final class SnapshotLogPruner {
     }
 
     static FloorMode floorModeSetting() {
-        return parseFloorMode(System.getenv(FLOOR_MODE_ENV), System.getProperty(FLOOR_MODE_PROP));
+        return parseFloorMode(KitEnv.get(ACCEPTED_ENV, FLOOR_MODE_ENV), System.getProperty(FLOOR_MODE_PROP));
     }
 
     static FloorMode parseFloorMode(final String envValue, final String propValue) {

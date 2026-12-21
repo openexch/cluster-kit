@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.KitEnv;
+
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -42,6 +44,9 @@ public record ShadowPullSettings(List<Endpoint> sources, long periodMs, long sta
     public static final String KINDS = "SHADOW_PULL_KINDS";
     public static final String REPLICATION_ENDPOINT = "SHADOW_PULL_REPLICATION_ENDPOINT";
     public static final String RESPONSE_ENDPOINT = "SHADOW_PULL_RESPONSE_ENDPOINT";
+    /** The environment variables this reader accepts, the names it reads ({@link KitEnv}). */
+    public static final List<String> ACCEPTED_ENV = List.of(SOURCES, PERIOD_MS, STARTUP_WAIT_MS, TIMEOUT_MS,
+            RETRY_BACKOFF_MS, MAX_INFLIGHT, KINDS, REPLICATION_ENDPOINT, RESPONSE_ENDPOINT);
 
     public static final long DEFAULT_PERIOD_MS = 5_000;
     public static final long MIN_PERIOD_MS = 500;
@@ -175,8 +180,8 @@ public record ShadowPullSettings(List<Endpoint> sources, long periodMs, long sta
      * @param ownEndpoint this node's own archive control endpoint ({@code host:port}); listing it is a refusal
      * @throws IllegalArgumentException with the refusal text (no host prefix)
      */
-    public static ShadowPullSettings parse(final Function<String, String> env, final String ownEndpoint) {
-        Objects.requireNonNull(env, "env");
+    public static ShadowPullSettings parse(final Function<String, String> hostEnv, final String ownEndpoint) {
+        final Function<String, String> env = KitEnv.guard(ACCEPTED_ENV, Objects.requireNonNull(hostEnv, "env"));
         final List<Endpoint> sources = new ArrayList<>();
         final String raw = blankToNull(env.apply(SOURCES));
         final Endpoint own = Endpoint.tryParse(ownEndpoint);

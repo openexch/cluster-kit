@@ -8,16 +8,16 @@ on:
   workflow_dispatch:
   pull_request:
 
-# The publish below is check-then-deploy; two quick merges to main can race it.
+# The publish below is check-then-deploy; two full runs on main can race it.
 # One at a time, the next one queues.
 concurrency:
-  group: ${{ github.event_name == 'push' && 'publish' || github.ref }}-${{ github.event_name }}
+  group: ${{ github.ref == 'refs/heads/main' && github.event_name != 'push' && 'publish' || format('{0}-{1}', github.ref, github.event_name) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && 5 || 30 }}
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 30 || 10 }}
     permissions:
       contents: read
       packages: write
@@ -68,7 +68,7 @@ jobs:
       # published below.
       - name: Tests and verify (Aeron and Agrona as pinned in pom.xml)
         env:
-          QUICK: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          QUICK: ${{ !(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
         run: |
           if [ "$QUICK" = true ]; then
             time make test MVN_FLAGS=-B
@@ -76,15 +76,16 @@ jobs:
             mvn -B clean verify
           fi
 
-      # Publish only from main. Both engines consume this artifact, so a
+      # Publish only from main, after the full suite: the daily run, or a manual one when a
+      # consumer cannot wait. A push to main runs the quick suite and publishes nothing. Both engines consume this artifact, so a
       # version published from a branch would put one engine on code the other
       # has never seen — the exact divergence this repo exists to remove.
       # Published versions are IMMUTABLE - Packages answers 409 to a re-upload,
       # which is the right behaviour for a substrate two engines pin. So the
-      # publish is conditional on the version not already existing, and pushing
-      # to main without a version bump is simply a no-op rather than a failure.
+      # publish is conditional on the version not already existing, and a full
+      # run without a version bump is simply a no-op rather than a failure.
       - name: Publish to GitHub Packages
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,3 +110,20 @@ jobs:
           AFTER=$(curl -sL -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GITHUB_TOKEN" "$URL")
           echo "$URL -> $AFTER"
           test "$AFTER" = "200"
+
+  # The full suite runs once a day, so nobody watches it: a red run on main opens an issue, the next green one closes it.
+  daily-issue:
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Open, update or close the issue
+        run: .github/scripts/daily-issue.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}

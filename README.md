@@ -48,7 +48,7 @@ separate cores as described in [CPU placement](docs/readiness.md#http-workers-an
 mvn -B clean verify                          # compile and test against Aeron 1.54.3, Agrona 2.7.2
 ```
 
-Run `make test` for the five-minute PR suite. The heavier scenarios listed in `.github/fast.excludes` run with `make full`, on main before publishing, nightly, manually and on PRs labelled `full-ci` before the next push. The Aeron and Agrona versions in
+Run `make test` for the five-minute PR suite. The heavier scenarios listed in `.github/fast.excludes` run with `make full`, daily, manually and on PRs labelled `full-ci` before the next push. A push to main runs the quick suite and publishes nothing: a new version is published by the next green daily run, or at once by **CI → Run workflow** on `main`. A red daily run opens an issue, and the next green one closes it. The Aeron and Agrona versions in
 `pom.xml` equal the versions both engines ship: the compiler copies Aeron codec
 constants (message block lengths, the schema version) into the kit's classes, so
 the kit is only correct on the Aeron it was compiled against. An Aeron bump moves

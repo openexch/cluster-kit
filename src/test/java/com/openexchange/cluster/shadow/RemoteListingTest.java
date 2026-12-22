@@ -78,7 +78,7 @@ public class RemoteListingTest {
         private ExclusivePublication responses;
         private long pageCorrelation = -1;
         private int pageLeft;
-        private long sent;
+        private volatile long sent;
         private long nextMs;
 
         ScriptedArchive(final Aeron aeron, final long gapMs, final long total, final String channel,
@@ -96,6 +96,11 @@ public class RemoteListingTest {
 
         String endpoint() {
             return "localhost:" + port;
+        }
+
+        /** The descriptors sent so far. */
+        long sent() {
+            return sent;
         }
 
         @Override
@@ -183,7 +188,8 @@ public class RemoteListingTest {
         final int[] n = {0};
         try (AeronArchive c = client()) {
             RemoteListing.list(c, "x", 1, SystemNanoClock.INSTANCE, System.nanoTime()
-                    + TimeUnit.MILLISECONDS.toNanos(boundMs), (a, b, id, d, e, f, g, h, i, j, k, l, m, o, p, q) -> n[0]++);
+                    + TimeUnit.MILLISECONDS.toNanos(boundMs), () -> true,
+                    (a, b, id, d, e, f, g, h, i, j, k, l, m, o, p, q) -> n[0]++);
         }
         return n[0];
     }

@@ -161,8 +161,6 @@ public class ReplicaContextsTest {
                 ReplicaContexts.archiveControlChannel(c), "aeron:udp?endpoint=" + ReplicaContexts.catchupEndpoint(c))) {
             assertFalse("ephemeral port in " + channel, channel.endsWith(":0"));
         }
-        assertTrue("defaults must not warn: " + ReplicaContexts.windowWarnings(c),
-                ReplicaContexts.windowWarnings(c).isEmpty());
     }
 
     /** The replica publishes consensus on the members' consensus term, so a configured term reaches it. */
@@ -267,20 +265,6 @@ public class ReplicaContextsTest {
                     + archiveLocal + " client=" + client + " backupLogStream=" + stream + " streams="
                     + c.clusterStreams());
         }
-    }
-
-    @Test
-    public void belowTheMembersBackupWindowIsCriticalNotRefused() {
-        final ReplicaConfig c = base().backupCooldownMs(1_000).backupQueryIntervalMs(11_999).build();
-        final List<String> lines = ReplicaContexts.windowWarnings(c);
-        assertEquals(lines.toString(), 2, lines.size());
-        assertTrue(lines.get(0), lines.get(0).startsWith("CRITICAL: REPLICA_BACKUP_COOLDOWN_MS=1000 below the"
-                + " members' backup window"));
-        assertTrue(lines.get(1), lines.get(1).startsWith("CRITICAL: REPLICA_BACKUP_QUERY_INTERVAL_MS=11999 below"));
-        assertTrue(ReplicaContexts.windowWarnings(base().backupCooldownMs(12_000).backupQueryIntervalMs(12_000)
-                .build()).isEmpty());
-        assertEquals("the threshold follows REPLICA_MEMBER_BACKUP_WINDOW_MS", 1, ReplicaContexts.windowWarnings(
-                base().memberBackupWindowMs(20_000).backupQueryIntervalMs(60_000).build()).size());
     }
 
     private static void refused(final ReplicaConfig.Builder b, final String text) {

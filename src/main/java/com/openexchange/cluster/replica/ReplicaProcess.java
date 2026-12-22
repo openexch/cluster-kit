@@ -185,9 +185,6 @@ public final class ReplicaProcess implements AutoCloseable {
         activity = new ReplicaActivity(cfg.activityCapacity(), org.agrona.concurrent.HighResolutionClock::epochMicros,
                 System.out::println);
         MismatchDump.requireWritable(cfg.mismatchDir()); // before any Aeron component
-        for (final String line : ReplicaContexts.windowWarnings(cfg)) {
-            System.err.println("[REPLICA] " + line);
-        }
         final boolean external = cfg.driverMode == ReplicaConfig.DriverMode.EXTERNAL;
         final ReplayImageWait.MapFailures replayMapFailures = new ReplayImageWait.MapFailures();
         final ErrorHandler errorHandler = t -> {

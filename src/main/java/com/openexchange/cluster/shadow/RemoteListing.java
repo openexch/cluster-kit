@@ -9,6 +9,8 @@ import io.aeron.exceptions.TimeoutException;
 import org.agrona.concurrent.IdleStrategy;
 import org.agrona.concurrent.NanoClock;
 
+import java.util.function.BooleanSupplier;
+
 /**
  * Lists the recordings of ANOTHER node's archive within fixed bounds. {@link AeronArchive#listRecordingsForUri} is not
  * bounded as a whole: its timeout starts again with every descriptor and is not looked at while frames keep coming. Here
@@ -29,11 +31,13 @@ final class RemoteListing {
     /**
      * @param client     a client only the calling thread uses; close it when this throws
      * @param deadlineNs on {@code clock}
+     * @param running    read between polls: once false the listing ends, so a close waits for no archive that is gone
      * @throws TimeoutException when the listing is not complete by {@code deadlineNs}
-     * @throws ArchiveException when the archive's answer is outside a bound, or it went away
+     * @throws ArchiveException when the archive's answer is outside a bound, it went away, or the caller stops
      */
     static void list(final AeronArchive client, final String channelFragment, final int streamId,
-                     final NanoClock clock, final long deadlineNs, final RecordingDescriptorConsumer consumer) {
+                     final NanoClock clock, final long deadlineNs, final BooleanSupplier running,
+                     final RecordingDescriptorConsumer consumer) {
         final RecordingDescriptorPoller poller = client.recordingDescriptorPoller();
         final IdleStrategy idle = client.context().idleStrategy();
         final Bounds bounds = new Bounds(consumer);
@@ -53,6 +57,9 @@ final class RemoteListing {
                 }
                 if (poller.isDispatchComplete()) {
                     break;
+                }
+                if (!running.getAsBoolean()) {
+                    throw new ArchiveException("stopped while listing");
                 }
                 if (clock.nanoTime() - deadlineNs >= 0) {
                     throw new TimeoutException("the listing was not complete at its deadline (" + bounds.count

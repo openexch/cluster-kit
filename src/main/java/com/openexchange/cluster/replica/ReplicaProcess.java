@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>An oracle mismatch HOLDS instead ({@code host.hold}): the endpoint, the metrics, the housekeeping thread and the
  * Aeron error handler stay up (driver loss still halts at once), the process exits on the operator's stop (143), on
  * driver loss (1) or when {@code REPLICA_MISMATCH_HOLD_MS} elapses (1). The mismatch dump dir is created and checked
- * writable before anything is launched ({@code REPLICA_MISMATCH_DIR is not writable: <path>}).</p>
+ * writable before anything is launched ({@code the mismatch directory is not writable: <path>}).</p>
  */
 public final class ReplicaProcess implements AutoCloseable {
 

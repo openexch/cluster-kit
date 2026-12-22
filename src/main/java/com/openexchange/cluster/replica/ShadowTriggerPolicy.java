@@ -130,6 +130,8 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
 
     private volatile WriterPort writer;
     private volatile AlignmentTrust trust;
+    /** The mismatches on record at the start: until they are settled only the compare at the first one runs. */
+    private volatile RecordedHolds recorded;
     private volatile BooleanSupplier fencedProbe = () -> false;
     private volatile boolean fencedFlag;
     private volatile long afterFenceDroppedTotal;
@@ -271,6 +273,12 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
         lastActionClusterTime = timestamp;
         lastWallActionMs = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime());
         triggers.incrementAndGet(kind.ordinal());
+        final long recordedAt = recordedAt();
+        if (recordedAt >= 0 && (kind != ShadowKind.ALIGNED || logPosition < recordedAt)) {
+            untrustedTotal++;
+            skipped(kind, logPosition, "held: " + recorded.text(recordedAt));
+            return false;
+        }
         report(ReplicaActivity.Kind.SHADOW_TRIGGER, kind, logPosition, ReplicaActivity.NONE, ReplicaActivity.NONE,
                 "snapshot action (" + (kind == ShadowKind.ALIGNED ? "cluster snapshot" : "standby toggle")
                         + ") at " + logPosition + " in term " + leadershipTermId);
@@ -289,6 +297,13 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
      * After a poll that applied frames: the LOCAL fallback on cluster time. The cursor is the last applied frame.
      */
     public void observeFrames(final LogCursor at) {
+        final long recordedAt = recordedAt();
+        if (recordedAt >= 0) {
+            if (pending == null && at.logPosition() > recordedAt) {
+                holdUnproven("the log has no snapshot action at that position");
+            }
+            return; // no LOCAL while held
+        }
         if (at.clusterTime() < 0) {
             return;
         }
@@ -307,6 +322,9 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
 
     /** Called by the follower on every loop pass, frames or not; fires only under the LOCAL_ON_WALL_CLOCK control. */
     public void idleTick() {
+        if (recordedAt() >= 0) {
+            return;
+        }
         if (!off.contains(ReplicaNegativeControl.LOCAL_ON_WALL_CLOCK) || fallbackMs <= 0 || pending != null
                 || lastWallActionMs < 0) {
             return;
@@ -338,6 +356,48 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     }
 
     /**
+     * The mismatches on record when the replica started. While one is open nothing is written, no other position is
+     * compared and nothing is superseded or timed out: the follower applies up to its position, the compare runs there
+     * again, and anything but EQUAL latches the hold. Set after {@link #alignmentTrust}.
+     */
+    void recordedHolds(final RecordedHolds holds) {
+        this.recorded = Objects.requireNonNull(holds, "holds");
+        final long p = holds.first();
+        if (p >= 0) {
+            trust.heldOnRecord(holds.text(p));
+        }
+    }
+
+    /** The position of the recorded mismatch whose compare has to run next, -1 when none is open. */
+    private long recordedAt() {
+        final RecordedHolds r = recorded;
+        return r == null ? -1 : r.first();
+    }
+
+    /** The compare at the recorded position gave no answer: the replica stays held and says why. */
+    private void holdUnproven(final String why) {
+        held = null;
+        fenceNow(FenceFamily.MISMATCH, recorded.text(recordedAt()) + ": the compare cannot run again: " + why
+                + "; " + recorded.operatorStep(recordedAt()));
+    }
+
+    /** The compare at the recorded position ran again and matched. True when no other mismatch is open. */
+    private boolean settleRecorded(final AlignmentTrust t, final long position) {
+        try {
+            recorded.resolve(position, "the compare at " + position + " ran again and matched the disputed copy (rec "
+                    + recorded.disputed(position).recordingId() + ")");
+        } catch (final java.io.IOException | RuntimeException failed) {
+            holdUnproven("it matched, but " + RecordedHolds.RESOLVED + " could not be written: " + failed);
+            return false;
+        }
+        System.out.println("[REPLICA] the oracle mismatch on record at " + position + " is settled: the compare ran"
+                + " again and matched");
+        final long next = recorded.first();
+        t.settled(position, image.payloadLength(), next < 0 ? null : recorded.text(next));
+        return next < 0;
+    }
+
+    /**
      * Once per follower loop pass, after any {@link #producePending}: the held ALIGNED image's
      * compare with the retrieved member snapshot (EQUAL: written; DIFFERENT: fence; UNVERIFIABLE: dropped; PENDING or
      * AMBIGUOUS: kept, a VERIFIED replica drops it after {@code REPLICA_VERIFY_WAIT_MS}), and while UNVERIFIED the
@@ -355,6 +415,9 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
                 droppedAfterFence("the held ALIGNED image");
             }
             return;
+        }
+        if (recordedAt() >= 0) {
+            return; // the compare runs once, at the recorded position (producePending)
         }
         if (held == null) {
             final String text = t.tick(appliedPosition);
@@ -381,17 +444,29 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
     private boolean resolveHeld(final AlignmentTrust t, final long appliedPosition, final boolean now) {
         final ShadowWriterThread.Request req = held;
         final long p = req.at().logPosition();
+        final boolean onRecord = p == recordedAt();
         final AlignmentTrust.Verdict v;
         try {
-            v = t.compare(p, req.at().leadershipTermId(), req.identity().genesisId(), image.payloadView(),
+            v = onRecord ? t.compareDisputed(recorded.disputed(p), p, req.at().leadershipTermId(),
+                    req.identity().genesisId(), image.payloadView(), image.payloadLength())
+                    : t.compare(p, req.at().leadershipTermId(), req.identity().genesisId(), image.payloadView(),
                     image.payloadLength(), now);
         } catch (final RuntimeException unreadable) {
             final String text = "the retrieved member snapshot at " + p + " did not read: " + unreadable;
+            if (onRecord) {
+                holdUnproven("the disputed copy (rec " + recorded.disputed(p).recordingId() + ") did not read: "
+                        + unreadable);
+                return true;
+            }
             if (!text.equals(lastCompareFailure)) {
                 lastCompareFailure = text;
                 System.err.println("[REPLICA] CRITICAL: " + text + " (retried until REPLICA_VERIFY_WAIT_MS)");
             }
             return pendingDeadline(t, req, appliedPosition);
+        }
+        if (onRecord && v != AlignmentTrust.Verdict.EQUAL && v != AlignmentTrust.Verdict.DIFFERENT) {
+            holdUnproven(t.disputedRefusal());
+            return true;
         }
         switch (v) {
             case EQUAL -> {
@@ -401,6 +476,9 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
                 if (fenced()) {
                     droppedAfterFence("ALIGNED at " + p + " (compared EQUAL)");
                     return true;
+                }
+                if (onRecord && !settleRecorded(t, p)) {
+                    return true; // still held: nothing is written
                 }
                 faults.beforeOffer(image, req.at());
                 final WriterPort w = writer;
@@ -503,6 +581,16 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             droppedAfterFence(kind + " trigger at " + at.logPosition());
             return null;
         }
+        final long recordedAt = recordedAt();
+        if (recordedAt >= 0 && (at.logPosition() != recordedAt || identity.genesisId() <= 0)) {
+            holdUnproven(at.logPosition() != recordedAt ? "the log has no snapshot action at that position"
+                    : "the engine holds no genesis there");
+            return null;
+        }
+        if (recordedAt >= 0 && recorded.disputed(recordedAt) == null) {
+            holdUnproven(RecordedHolds.NO_COPY);
+            return null;
+        }
         final WriterPort w = writer;
         if (w == null || identity.genesisId() <= 0) {
             unidentifiedTotal++;
@@ -517,7 +605,7 @@ public final class ShadowTriggerPolicy implements ShadowTriggerListener, ShadowW
             return null;
         }
         final AlignmentTrust t = trust;
-        final boolean comparing = t != null && !t.compareOff();
+        final boolean comparing = t != null && (!t.compareOff() || recordedAt >= 0);
         if (comparing && kind != ShadowKind.ALIGNED) {
             if (held != null) {
                 skippedBusy.incrementAndGet(kind.ordinal()); // the buffer holds an ALIGNED image awaiting its compare

@@ -75,6 +75,10 @@ public final class ReplicaReadiness {
     private volatile String bootstrapDetail = "bootstrap: starting";
     private volatile String refused;
     private volatile String fenced;
+    /** What of a latched hold's record is not on disk yet, null when nothing. */
+    private volatile String notOnRecord;
+    /** The mismatch on record the replica is held on, null when none. */
+    private volatile String heldOnRecord;
     private volatile boolean stopping;
     private volatile boolean rebootstrapping;
     /** Non-null while a re-bootstrap is needed but no shadow above L.stop exists (the follower sets and clears it). */
@@ -147,6 +151,16 @@ public final class ReplicaReadiness {
         if (fenced == null) {
             fenced = reason == null ? "unspecified" : reason;
         }
+    }
+
+    /** Part of the fenced reading while the hold's record is not on disk; null clears it. */
+    void notOnRecord(final String text) {
+        notOnRecord = text;
+    }
+
+    /** {@link RecordedHolds#readyText}: 503 from the first probe on, bootstrap included; null clears it. */
+    void heldOnRecord(final String text) {
+        heldOnRecord = text;
     }
 
     public void stopping() {
@@ -315,11 +329,16 @@ public final class ReplicaReadiness {
         }
         final String f = fenced;
         if (f != null) {
-            return "fenced:" + f;
+            final String n = notOnRecord;
+            return "fenced:" + f + (n == null ? "" : "; " + n);
         }
         final String rf = refused;
         if (rf != null) {
             return "refused:" + rf;
+        }
+        final String h = heldOnRecord;
+        if (h != null) {
+            return h;
         }
         final RestorePath p = restorePath;
         if (p != RestorePath.LOCAL_SHADOW && p != RestorePath.GENESIS && p != RestorePath.PULLED_SHADOW) {

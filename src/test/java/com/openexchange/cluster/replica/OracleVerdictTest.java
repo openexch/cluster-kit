@@ -39,6 +39,8 @@ public class OracleVerdictTest {
     final ShadowTriggerPolicyTest t = new ShadowTriggerPolicyTest();
     final Map<Long, DirectBuffer> retrieved = new TreeMap<>();
     final Map<DirectBuffer, Long> genesisOfCopy = new IdentityHashMap<>();
+    /** Copies by recording id that {@link #retrieved} (the RecordingLog's view) does not name. */
+    final Map<Long, DirectBuffer> copies = new TreeMap<>();
     long reported = -1;
 
     final AlignmentTrust.MemberSnapshots snapshots = new AlignmentTrust.MemberSnapshots() {
@@ -60,6 +62,15 @@ public class OracleVerdictTest {
         @Override
         public long recordingId(final long position, final long leadershipTermId) {
             return retrieved.containsKey(position) ? 1000 + position : -1;
+        }
+
+        @Override
+        public DirectBuffer copy(final long recordingId) {
+            final DirectBuffer copy = copies.getOrDefault(recordingId, retrieved.get(recordingId - 1000));
+            if (copy == null) {
+                throw new IllegalStateException("unknown recording id: " + recordingId);
+            }
+            return copy;
         }
 
         @Override

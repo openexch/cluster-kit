@@ -79,6 +79,11 @@ public class MismatchHoldTest {
             public void abortWrite() {
                 calls.add("abort");
             }
+
+            @Override
+            public void notOnRecord(final String text) {
+                readiness.notOnRecord(text);
+            }
         }, new MismatchHold(holdMs, () -> o.t.now[0], halt), new MismatchDump(dumpDir, 2048, () -> 1_000L, io),
                 30_000, off);
         trust = o.trust(restoredAt == 0, restoredAt, off);
@@ -254,7 +259,7 @@ public class MismatchHoldTest {
             MismatchDump.requireWritable(new File(notADir, "mismatch"));
             fail("an unwritable dump dir was accepted");
         } catch (final IllegalArgumentException expected) {
-            assertEquals("REPLICA_MISMATCH_DIR is not writable: " + new File(notADir, "mismatch").getAbsolutePath(),
+            assertEquals("the mismatch directory is not writable: " + new File(notADir, "mismatch").getAbsolutePath(),
                     expected.getMessage());
         }
     }
@@ -267,6 +272,158 @@ public class MismatchHoldTest {
         assertTrue(again.write(trust.mismatchEvidence()));
         final String report = Files.readString(dumpDir.toPath().resolve(OracleVerdictTest.P + "/report.txt"));
         assertTrue(report, report.contains("re-latched at 1970-01-01T00:00:02Z"));
+    }
+
+    // ------------------------------------------------------------------------------------------------ the record
+
+    /** The real files, a log of what is done to them, and a disk that refuses while {@link #refuse} matches. */
+    static final class LoggedIo implements MismatchDump.Io {
+        final List<String> log = new ArrayList<>();
+        String refuse;
+        Runnable after = () -> { };
+
+        private void step(final String what) throws IOException {
+            if (refuse != null && what.startsWith(refuse)) {
+                throw new IOException("Read-only file system");
+            }
+            log.add(what);
+        }
+
+        @Override
+        public void createDirectories(final Path dir) throws IOException {
+            step("mkdir");
+            MismatchDump.FILES.createDirectories(dir);
+        }
+
+        @Override
+        public boolean exists(final Path file) {
+            return MismatchDump.FILES.exists(file);
+        }
+
+        @Override
+        public void write(final Path file, final DirectBuffer buffer, final int length) throws IOException {
+            step("write " + file.getFileName());
+            MismatchDump.FILES.write(file, buffer, length);
+            after.run();
+        }
+
+        @Override
+        public void writeText(final Path file, final String text, final boolean append) throws IOException {
+            step("write " + file.getFileName());
+            MismatchDump.FILES.writeText(file, text, append);
+            after.run();
+        }
+
+        @Override
+        public void delete(final Path file) throws IOException {
+            step("delete " + file.getFileName());
+            MismatchDump.FILES.delete(file);
+            after.run();
+        }
+
+        @Override
+        public void rename(final Path from, final Path to) throws IOException {
+            step("rename " + to.getFileName());
+            MismatchDump.FILES.rename(from, to);
+            after.run();
+        }
+
+        @Override
+        public void forceDirectory(final Path dir) throws IOException {
+            step("force");
+            MismatchDump.FILES.forceDirectory(dir);
+        }
+    }
+
+    private void assertRetriedUntilOnRecord(final String refuse, final String says) throws IOException {
+        final LoggedIo io = new LoggedIo();
+        io.refuse = refuse;
+        wire(5_000, EnumSet.noneOf(ReplicaNegativeControl.class), io);
+        mismatch();
+        assertTrue(fence.holding());
+        for (int pass = 0; pass < 3; pass++) {
+            o.t.now[0] += TimeUnit.MILLISECONDS.toNanos(5_001);
+            fence.tickHold();
+            assertTrue("no exit while a restart would lose the hold: " + calls,
+                    calls.stream().noneMatch(c -> c.startsWith("fatal:")));
+            final String detail = readiness.probe().detail();
+            assertTrue(detail, detail.contains("recovery=fenced:oracle mismatch at " + OracleVerdictTest.P)
+                    && detail.contains(says) && detail.contains("do not restart this replica"));
+        }
+        io.refuse = null;
+        fence.tickHold();
+        assertEquals(OracleVerdictTest.P, RecordedHolds.read(dumpDir).first());
+        assertTrue("the report names the copy", RecordedHolds.read(dumpDir).disputed(OracleVerdictTest.P) != null);
+        final String detail = readiness.probe().detail();
+        assertTrue(detail, !detail.contains("do not restart"));
+        assertTrue(!fence.dumpIncomplete());
+        final int steps = io.log.size();
+        o.t.now[0] += TimeUnit.MILLISECONDS.toNanos(5_001);
+        fence.tickHold();
+        assertEquals("written once", steps, io.log.size());
+        assertTrue("the hold's own bound counts again: " + calls,
+                calls.stream().anyMatch(c -> c.startsWith("fatal:")));
+    }
+
+    @Test
+    public void aRecordThatCannotBeCreatedIsRetriedOnEveryPassAndNeverExits() throws IOException {
+        assertRetriedUntilOnRecord("mkdir", "the hold is not on record");
+    }
+
+    @Test
+    public void aReportThatCannotBeWrittenIsRetriedOnEveryPassAndNeverExits() throws IOException {
+        assertRetriedUntilOnRecord("write report.txt", "the report of the hold is not written");
+    }
+
+    /**
+     * A second mismatch at a settled P: new images and a new report, the directory forced after each deletion, and at
+     * every step in between a restart is held there and never takes the settled dispute's report for this one.
+     */
+    @Test
+    public void aMismatchAtASettledPositionIsWrittenAnew() throws IOException {
+        final LoggedIo io = new LoggedIo();
+        wire(0, EnumSet.noneOf(ReplicaNegativeControl.class), io);
+        final Path at = dumpDir.toPath().resolve(Long.toString(OracleVerdictTest.P));
+        mismatch();
+        final byte[] firstImage = Files.readAllBytes(at.resolve("member.image"));
+        final MismatchDump.Disputed first = RecordedHolds.read(dumpDir).disputed(OracleVerdictTest.P);
+        RecordedHolds.read(dumpDir).resolve(OracleVerdictTest.P, "matched");
+        assertTrue(!RecordedHolds.read(dumpDir).active());
+
+        final DirectBuffer other = o.copy(false, OracleVerdictTest.GENESIS);
+        io.log.clear();
+        io.after = () -> {
+            final RecordedHolds now = RecordedHolds.read(dumpDir);
+            assertEquals("held at every step: " + io.log, OracleVerdictTest.P, now.first());
+            assertTrue("never the old copy: " + io.log, !first.equals(now.disputed(OracleVerdictTest.P)));
+        };
+        final AlignmentTrust.MismatchEvidence e = trust.mismatchEvidence();
+        assertTrue(new MismatchDump(dumpDir, 2048, () -> 2_000L, io).write(new AlignmentTrust.MismatchEvidence(
+                e.position(), e.leadershipTermId(), e.replicaGenesis(), e.memberGenesis(), 77, -1, e.replicaImage(),
+                e.replicaLength(), other, other.capacity(), 5, "another\nposition=1")));
+        assertEquals(List.of("mkdir", "delete report.txt", "force", "delete resolved.txt", "force"),
+                io.log.subList(0, 5));
+        assertTrue("new images", !java.util.Arrays.equals(firstImage, Files.readAllBytes(at.resolve("member.image"))));
+        assertEquals(77, RecordedHolds.read(dumpDir).disputed(OracleVerdictTest.P).recordingId());
+    }
+
+    @Test
+    public void aTornOrIncompleteReportIsWrittenAgain() throws IOException {
+        wire(0, EnumSet.noneOf(ReplicaNegativeControl.class), MismatchDump.FILES);
+        mismatch();
+        final Path report = dumpDir.toPath().resolve(OracleVerdictTest.P + "/report.txt");
+        final Path image = report.resolveSibling("member.image");
+        final String whole = Files.readString(report);
+        final MismatchDump again = new MismatchDump(dumpDir, 2048, () -> 2_000L, MismatchDump.FILES);
+        for (final String broken : List.of("", whole.substring(0, whole.length() / 2),
+                whole.replace("end=report", "incomplete=disk full\nend=report"))) {
+            Files.writeString(report, broken);
+            Files.delete(image);
+            assertTrue(again.write(trust.mismatchEvidence()));
+            assertTrue("written again, not appended to", !Files.readString(report).contains("re-latched"));
+            assertTrue(Files.exists(image));
+            assertTrue(MismatchDump.disputed(report, OracleVerdictTest.P) != null);
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ history

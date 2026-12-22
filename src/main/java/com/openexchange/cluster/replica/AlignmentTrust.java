@@ -133,6 +133,14 @@ public final class AlignmentTrust {
             return -1;
         }
 
+        /**
+         * The service payload of one retrieved recording, whichever snapshot the RecordingLog names now; null while it
+         * is still recording. Throws when it is gone or cannot be read.
+         */
+        default DirectBuffer copy(final long recordingId) {
+            throw new UnsupportedOperationException("this member snapshot source cannot read a recording by its id");
+        }
+
         /** The recording id of the copy {@link #payload(long, long)} reads, -1 when unknown (logs and the dump). */
         default long recordingId(final long position, final long leadershipTermId) {
             return -1;
@@ -218,6 +226,7 @@ public final class AlignmentTrust {
     /** The position {@link #ambiguity} is about. */
     private long ambiguityAt = -1;
     private String lastTermMismatch;
+    private String disputedRefusal;
 
     private volatile long comparesTotal;
     private volatile long equalTotal;
@@ -282,6 +291,15 @@ public final class AlignmentTrust {
             System.err.println("[REPLICA] NC ALIGN_COMPARE_OFF: trusted at once from " + from
                     + "; ALIGNED shadows are written without the member compare");
         }
+    }
+
+    /**
+     * A mismatch on record: nothing is trusted, whatever the start, until the compare at its position ran again and
+     * matched ({@link RecordedHolds}).
+     */
+    void heldOnRecord(final String text) {
+        trusted = false;
+        detail = "held: " + text + ", waiting for the compare at that position to run again";
     }
 
     /**
@@ -415,9 +433,66 @@ public final class AlignmentTrust {
         final long t0 = clock.nanoTime();
         final Verdict v = judge(position, leadershipTermId, genesisId, image, length, member, memberLength, rec);
         compareMsLast = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - t0);
-        if (v != Verdict.EQUAL) {
-            return v;
+        return v == Verdict.EQUAL ? equal(position, length) : v;
+    }
+
+    /**
+     * The compare that can settle a mismatch on record: the image at {@code position} against the disputed copy, never
+     * against another copy at that position. Every verdict but EQUAL and DIFFERENT leaves {@link #disputedRefusal};
+     * EQUAL counts for nothing before {@link #settled}, called once the settlement is on disk.
+     */
+    Verdict compareDisputed(final MismatchDump.Disputed disputed, final long position, final long leadershipTermId,
+                            final long genesisId, final DirectBuffer image, final int length) {
+        disputedRefusal = null;
+        final long rec = disputed.recordingId();
+        if (disputed.leadershipTermId() != leadershipTermId) {
+            disputedRefusal = "the snapshot action is of term " + leadershipTermId + ", the disputed copy of term "
+                    + disputed.leadershipTermId();
+            return Verdict.UNVERIFIABLE;
         }
+        final DirectBuffer member = snapshots.copy(rec);
+        if (member == null) {
+            disputedRefusal = "the disputed copy (rec " + rec + ") is not complete";
+            return Verdict.UNVERIFIABLE;
+        }
+        final int memberLength = member.capacity();
+        if (!disputed.sha256().equals(MismatchDump.sha256(member, memberLength))) {
+            disputedRefusal = "rec " + rec + " does not hold the bytes of the disputed copy";
+            return Verdict.UNVERIFIABLE;
+        }
+        try {
+            envelope.open(member, memberLength);
+        } catch (final IllegalStateException torn) {
+            disputedRefusal = "the disputed copy (rec " + rec + ") does not open: " + torn.getMessage();
+            return Verdict.UNREADABLE;
+        }
+        comparesTotal++;
+        final long t0 = clock.nanoTime();
+        final Verdict v = judge(position, leadershipTermId, genesisId, image, length, member, memberLength, rec);
+        compareMsLast = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - t0);
+        if (v != Verdict.EQUAL && v != Verdict.DIFFERENT) {
+            disputedRefusal = "the disputed copy (rec " + rec + ") cannot be compared (" + v + ")";
+        }
+        return v;
+    }
+
+    /** The mismatch at {@code position} is settled on disk; {@code next} is the next on record, null when none is. */
+    void settled(final long position, final int length, final String next) {
+        if (next == null) {
+            equal(position, length);
+            return;
+        }
+        equalTotal++;
+        verifiedAt = position;
+        heldOnRecord(next);
+    }
+
+    /** Why the last {@link #compareDisputed} gave no answer. */
+    String disputedRefusal() {
+        return disputedRefusal;
+    }
+
+    private Verdict equal(final long position, final int length) {
         equalTotal++;
         verifiedAt = position;
         actions.headSet(position, true).clear();

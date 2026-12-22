@@ -74,6 +74,14 @@ public class ReplicaProcessSmokeTest {
     private AeronCluster client;
     private ReplicaProcess replica;
     private final List<String> fatals = new CopyOnWriteArrayList<>();
+    private final List<String> holds = new CopyOnWriteArrayList<>();
+    /** The member writes snapshots whose bytes differ from its state (sealed again, the same genesis). */
+    private static volatile boolean forgeSnapshots;
+    /** The replica serializes images whose bytes differ from its state (sealed again). */
+    private static volatile boolean forgeReplica;
+    /** The replica applies no frame until this wall time (ms). */
+    private volatile long holdApplyUntilMs;
+    private int retrievedSetsKeep = 2;
     private int base;
     /**
      * The member archive admits only the credentials of {@code ArchiveCredentialsRig} (owner, REPLICA), and the
@@ -99,12 +107,17 @@ public class ReplicaProcessSmokeTest {
 
     @Before
     public void setUp() throws IOException {
+        System.setProperty(ReplicaFaults.PROPERTY, "true");
+        forgeSnapshots = false;
+        forgeReplica = false;
         dir = Files.createTempDirectory("replica-smoke").toFile();
         base = freeBase();
     }
 
     @After
     public void tearDown() {
+        System.clearProperty(ReplicaFaults.PROPERTY);
+        holdApplyUntilMs = 0;
         CloseHelper.quietCloseAll(client, replica, memberContainer, memberDriver);
         IoUtil.delete(dir, true);
     }
@@ -184,6 +197,9 @@ public class ReplicaProcessSmokeTest {
         public void onTakeSnapshot(final ExclusivePublication snapshotPublication) {
             final UnsafeBuffer image = new UnsafeBuffer(new byte[ENVELOPED_IMAGE_LENGTH]);
             final int n = engine.serialize(image);
+            if (forgeSnapshots) {
+                forge(image, n);
+            }
             while (snapshotPublication.offer(image, 0, n) < 0) {
                 Thread.onSpinWait();
             }
@@ -196,6 +212,14 @@ public class ReplicaProcessSmokeTest {
         @Override
         public void onTerminate(final Cluster cluster) {
         }
+    }
+
+    /** Flips the last payload byte of a sealed image and seals it again. */
+    private static void forge(final org.agrona.MutableDirectBuffer image, final int length) {
+        final int payload = length - com.openexchange.cluster.SnapshotEnvelope.envelopedLength(0);
+        final int at = com.openexchange.cluster.SnapshotEnvelope.payloadOffset() + payload - 1;
+        image.putByte(at, (byte)(image.getByte(at) ^ 1));
+        new com.openexchange.cluster.SnapshotEnvelope().seal(image, payload);
     }
 
     static final class AcceptAll implements Authenticator {
@@ -352,7 +376,18 @@ public class ReplicaProcessSmokeTest {
 
         @Override
         public ShadowEngine engine() {
-            return engine;
+            return (ShadowEngine)java.lang.reflect.Proxy.newProxyInstance(ShadowEngine.class.getClassLoader(),
+                    new Class<?>[] {ShadowEngine.class}, (proxy, method, args) -> {
+                        try {
+                            final Object result = method.invoke(engine, args);
+                            if (forgeReplica && method.getName().equals("serialize")) {
+                                forge((org.agrona.MutableDirectBuffer)args[0], (Integer)result);
+                            }
+                            return result;
+                        } catch (final java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
         }
 
         @Override
@@ -450,12 +485,26 @@ public class ReplicaProcessSmokeTest {
                 .readyShadowAgeMs(0)
                 .standbyFallbackMs(0)
                 .archiveSegmentLength(1024 * 1024)
+                .retrievedSetsKeep(retrievedSetsKeep)
+                .testHooks(new ReplicaFaults() {
+                    @Override
+                    public void beforeFrame(final com.openexchange.cluster.log.FrameKind kind, final long position) {
+                        while (System.currentTimeMillis() < holdApplyUntilMs) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L);
+                        }
+                    }
+                }, java.util.EnumSet.noneOf(ReplicaNegativeControl.class))
                 .build();
         return ReplicaProcess.launch(cfg, binding, new ReplicaProcess.Host() {
             @Override
             public void fatal(final String reason) {
                 fatals.add(reason);
                 System.err.println("SMOKE host.fatal: " + reason);
+            }
+
+            @Override
+            public void hold(final String reason) {
+                holds.add(reason);
             }
 
             @Override
@@ -705,5 +754,198 @@ public class ReplicaProcessSmokeTest {
         System.out.println("GREEN replica smoke: ALIGNED at " + aligned + ", STANDBY at " + standby
                 + ", restart LOCAL_SHADOW at " + replica.follower().restoredPosition() + ", count "
                 + second.hash.count());
+    }
+
+    // ------------------------------------------------------------------------------------- the hold on record
+
+    private long memberSnapshots() {
+        final org.agrona.concurrent.status.CountersReader counters = client.context().aeron().countersReader();
+        return counters.getCounterValue(io.aeron.cluster.service.ClusterCounters.find(counters,
+                ConsensusModule.Configuration.SNAPSHOT_COUNTER_TYPE_ID, 0));
+    }
+
+    /** One member snapshot after some traffic; its log position. */
+    private long memberSnapshot() {
+        final long before = memberSnapshots();
+        send(5);
+        toggle(ClusterControl.ToggleState.SNAPSHOT);
+        await("a member snapshot", () -> memberSnapshots() > before, 20_000);
+        try (io.aeron.cluster.RecordingLog log = new io.aeron.cluster.RecordingLog(new File(dir, "member-cluster"),
+                false)) {
+            return log.getLatestSnapshot(0).logPosition;
+        }
+    }
+
+    private List<Long> retrievedPositions() {
+        return new ArrayList<>(RetrievedSetTrim.sets(new File(dir, "replica/cluster")).keySet());
+    }
+
+    private List<Long> shadowPositions() {
+        final List<Long> out = new ArrayList<>(verified(replica));
+        out.sort(null);
+        return out;
+    }
+
+    private void awaitAligned(final long position) {
+        await("ALIGNED VERIFIED at " + position, () -> verified(replica).contains(position) || !fatals.isEmpty()
+                || !holds.isEmpty(), 60_000);
+        assertEquals("fatals", List.of(), fatals);
+        assertEquals("holds", List.of(), holds);
+    }
+
+    /**
+     * A replica held on an oracle mismatch is still held after a restart, whichever runs first: here housekeeping
+     * passes many times (one retrieved set kept, a newer one present) before the follower applies its first frame.
+     */
+    @Test(timeout = 240_000)
+    public void aMismatchHoldSurvivesARestartThatHousekeepingWins() throws IOException {
+        retrievedSetsKeep = 1;
+        startMember();
+        send(20);
+        replica = startReplica(new Binding());
+        awaitAligned(memberSnapshot());
+        forgeSnapshots = true;
+        final long p = memberSnapshot();
+        await("the hold at " + p, () -> !holds.isEmpty() || !fatals.isEmpty(), 60_000);
+        assertEquals("fatals", List.of(), fatals);
+        final String text = holds.get(0);
+        assertTrue(text, text.startsWith("oracle mismatch at " + p + ": first difference at byte "));
+        forgeSnapshots = false;
+        final long newer = memberSnapshot();
+        await("the newer member snapshot at " + newer + " retrieved", () -> retrievedPositions().contains(newer),
+                60_000);
+        final List<Long> shadows = shadowPositions();
+        replica.close();
+
+        holds.clear();
+        holdApplyUntilMs = System.currentTimeMillis() + 600_000;
+        replica = startReplica(new Binding());
+        await("bootstrap", () -> replica.follower().bootstrapDone() || !fatals.isEmpty(), 60_000);
+        final long passes = System.currentTimeMillis() + 6_000;
+        await("housekeeping passes before the first frame", () -> System.currentTimeMillis() > passes
+                && replica.housekeeping().housekeeping() != null, 60_000);
+        final String m = replica.metrics().body();
+        assertTrue("held from the start: " + m, m.contains("shadow_oracle_mismatch_latched 1\n"));
+        assertTrue(m, m.contains("shadow_oracle_mismatch_position " + p + "\n"));
+        final String detail = replica.readiness().probe().detail();
+        assertTrue(detail, !replica.readiness().probe().ready()
+                && detail.contains("held: oracle mismatch at " + p + " on record in "));
+        holdApplyUntilMs = 0;
+        await("held again at " + p + " (" + replica.readiness().probe().detail() + ")", () -> !holds.isEmpty()
+                || !fatals.isEmpty() || replica.follower().trust().trusted(), 60_000);
+        assertEquals("the disputed copy was compared again, the same answer", List.of(text), holds);
+        assertEquals("fatals", List.of(), fatals);
+        assertEquals("nothing written", shadows, shadowPositions());
+        assertEquals("never superseded", 0, replica.follower().trust().supersededTotal());
+        final String report = Files.readString(new File(dir, "replica/mismatch/" + p + "/report.txt").toPath());
+        assertTrue(report, report.contains("re-latched at "));
+        System.out.println("GREEN the hold at " + p + " survived a restart that housekeeping won");
+    }
+
+    private long holdOnAForgedReplica() {
+        forgeReplica = true;
+        final long p = memberSnapshot();
+        await("the hold at " + p, () -> !holds.isEmpty() || !fatals.isEmpty(), 60_000);
+        assertEquals("fatals", List.of(), fatals);
+        assertTrue(holds.toString(), holds.get(0).startsWith("oracle mismatch at " + p + ": "));
+        forgeReplica = false;
+        replica.close();
+        holds.clear();
+        return p;
+    }
+
+    /**
+     * A mismatch on record is settled only by its own compare: the replica restores below it, compares there with the
+     * disputed copy, matches, marks the record and is VERIFIED again; the next start is an ordinary one.
+     */
+    @Test(timeout = 240_000)
+    public void aRecordedMismatchIsSettledByItsOwnCompare() throws IOException {
+        startMember();
+        send(20);
+        replica = startReplica(new Binding());
+        final long below = memberSnapshot();
+        awaitAligned(below);
+        final long p = holdOnAForgedReplica();
+        final File record = new File(dir, "replica/mismatch/" + p);
+
+        replica = startReplica(new Binding());
+        await("VERIFIED again", () -> replica.follower().trust() != null && replica.follower().trust().trusted()
+                || !holds.isEmpty() || !fatals.isEmpty(), 60_000);
+        assertEquals("holds", List.of(), holds);
+        assertEquals("fatals", List.of(), fatals);
+        assertEquals("restored below the mismatch, not at it", below, replica.follower().restoredPosition());
+        assertEquals(p, replica.follower().trust().verifiedAt());
+        assertTrue("the record is marked", new File(record, RecordedHolds.RESOLVED).isFile());
+        assertTrue(!replica.follower().holding());
+        await("the hold gone from /ready", () -> !replica.readiness().probe().detail().contains("on record"), 10_000);
+        awaitAligned(p);
+        final long next = memberSnapshot(); // the genesis check of a restarted replica waits for a newly named one
+        awaitAligned(next);
+        send(1); // no timer ticks this member's log: an idle one reads time-lag
+        await("ready", () -> replica.readiness().probe().ready(), 30_000);
+        replica.close();
+
+        replica = startReplica(new Binding());
+        await("bootstrap", () -> replica.follower().bootstrapDone() || !fatals.isEmpty(), 60_000);
+        assertEquals("a settled mismatch changes nothing", next, replica.follower().restoredPosition());
+        assertTrue(!replica.follower().holding());
+        replica.close();
+
+        // a record that names no position: held, nothing applied, and the process serves its state
+        assertTrue(new File(dir, "replica/mismatch/evidence").mkdirs());
+        replica = startReplica(new Binding());
+        await("held", () -> !holds.isEmpty() || !fatals.isEmpty(), 60_000);
+        assertEquals("fatals", List.of(), fatals);
+        assertTrue(holds.toString(), holds.get(0).contains("'evidence' in ") && holds.get(0).contains("names no"
+                + " position"));
+        assertEquals("nothing applied", -1, replica.follower().appliedPosition());
+        assertTrue(replica.metrics().body().contains("shadow_oracle_mismatch_latched 1\n"));
+    }
+
+    /**
+     * No local shadow below the mismatch: held for the operator, {@code /ready} names the position from the first probe
+     * on, and the retrieved sets are still trimmed to K beside the pinned one. Then the archive is lost and the
+     * record is not: nothing is settled by that.
+     */
+    @Test(timeout = 240_000)
+    public void aHoldWithoutAShadowBelowItTrimsAndOutlivesTheArchive() throws IOException {
+        retrievedSetsKeep = 1;
+        startMember();
+        send(20);
+        replica = startReplica(new Binding());
+        await("bootstrap", () -> replica.follower().bootstrapDone() || !fatals.isEmpty(), 60_000);
+        final long p = holdOnAForgedReplica();
+        final File record = new File(dir, "replica/mismatch/" + p);
+        final File report = new File(record, "report.txt");
+        assertTrue(report.renameTo(new File(record, "kept.txt"))); // the disputed copy is not known: no compare
+
+        replica = startReplica(new Binding());
+        final String first = replica.readiness().probe().detail();
+        assertTrue(first, first.contains("oracle mismatch at " + p + " on record in "));
+        await("held", () -> !holds.isEmpty() || !fatals.isEmpty(), 60_000);
+        assertEquals("fatals", List.of(), fatals);
+        assertTrue(holds.get(0), holds.get(0).contains("moves " + record.getAbsolutePath() + " out of "));
+        long newest = -1;
+        for (int i = 0; i < 3; i++) {
+            final long q = memberSnapshot();
+            await("the member snapshot at " + q + " retrieved", () -> retrievedPositions().contains(q), 60_000);
+            newest = q;
+        }
+        final List<Long> kept = List.of(newest, p);
+        await("trimmed to " + kept, () -> replica.housekeeping().retrievedSets() == 2, 30_000);
+        replica.close();
+
+        assertTrue(new File(record, "kept.txt").renameTo(report));
+        assertTrue(new File(dir, "replica/archive").renameTo(new File(dir, "archive-not-mounted")));
+        holds.clear();
+        try {
+            replica = startReplica(new Binding());
+            final String detail = replica.readiness().probe().detail();
+            assertTrue(detail, !replica.readiness().probe().ready() && detail.contains("oracle mismatch at " + p));
+        } catch (final RuntimeException refused) {
+            System.out.println("the start without the archive was refused: " + refused);
+        }
+        assertTrue("not settled by a missing archive", !new File(record, RecordedHolds.RESOLVED).exists());
+        assertEquals(p, RecordedHolds.read(new File(dir, "replica/mismatch")).first());
     }
 }

@@ -11,7 +11,7 @@ The cluster network and every host with access to a cluster's ingress are truste
 encrypted nor signed per message. This is by design, for latency.
 
 Login is authenticated: a cluster session, an archive session and a backup query each prove a key before they are
-admitted (below). The proof does not encrypt or sign what follows, and the client does not authenticate the server.
+admitted (below). The proof does not encrypt or sign what follows.
 
 For a deployment this means:
 

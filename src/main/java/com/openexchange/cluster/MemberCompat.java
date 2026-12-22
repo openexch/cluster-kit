@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import io.aeron.cluster.ElectionState;
 import io.aeron.cluster.VersionValidator;
 import org.agrona.SemanticVersion;
 
@@ -20,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.function.LongSupplier;
 
 /**
  * Which builds may share one cluster. A member version is {@code (generation, level)}: the generation changes only
@@ -30,7 +32,11 @@ import java.util.TreeMap;
  *
  * <p><b>The rule:</b> one generation, levels at most one apart. A cluster runs level N and N-1, in either direction
  * (an upgraded follower under an old leader, an old follower under a new leader). Every other pair is refused by the
- * member that receives it, with exit 78 ({@link EngineLifecycle#EXIT_CONFIG}): a restart cannot fix a build.</p>
+ * member that receives it, before it applies anything, and the exit depends on where the version came from
+ * ({@link Origin}). This member's own log, snapshot, {@code seen} file or wiring: exit 78
+ * ({@link EngineLifecycle#EXIT_CONFIG}), a restart cannot fix it. Another member's message or live log: exit 1
+ * ({@link EngineLifecycle#EXIT_FATAL}), the units restart the member, and it refuses again for as long as a cluster of
+ * another version is there.</p>
  *
  * <p>Aeron asks only after a leader exists (canvass and vote messages carry no version), so a member two levels
  * ahead could win an election and stop every older follower. {@link #checkBeforeLaunch} stops that member first, from
@@ -124,6 +130,32 @@ public final class MemberCompat {
 
     // ------------------------------------------------------------------ refusal
 
+    /** Where the version under test came from; it decides the exit. */
+    public enum Origin {
+        /**
+         * This member's own state: its snapshot, its own log replayed in an election, the log copy a replay process
+         * reads, or a component that carries another version than its validator. A restart finds the same.
+         */
+        OWN_STATE(EngineLifecycle.EXIT_CONFIG),
+        /**
+         * Another member: a leadership term message on the consensus stream (Aeron checks its version before its
+         * sender, its term or the state of this member), or the log a leader sends. What the next start receives can
+         * be different.
+         */
+        PEER(EngineLifecycle.EXIT_FATAL);
+
+        private final int exitStatus;
+
+        Origin(final int exitStatus) {
+            this.exitStatus = exitStatus;
+        }
+
+        /** The status {@link #fatalOnRefusal} stops the node with. */
+        public int exitStatus() {
+            return exitStatus;
+        }
+    }
+
     /**
      * What a node does when its validator refuses: called once, before the validator returns false. The validator
      * never throws into Aeron (a thrown validator is counted and dropped by the agent, and the node would neither stop
@@ -131,23 +163,40 @@ public final class MemberCompat {
      */
     @FunctionalInterface
     public interface Refusal {
-        /** {@code other} is outside the window of {@code own}. */
+        /** {@code other}, read from {@link Origin#OWN_STATE}, is outside the window of {@code own}. */
         void refuse(MemberCompat own, MemberCompat other);
 
-        /** The {@code seen} file could not be read or written; {@code text} names the file. */
-        default void seenFileFault(final String text) {
-            System.err.println("member version check FATAL (exit " + EngineLifecycle.EXIT_CONFIG + "): " + text);
+        /** {@code other}, sent by a {@link Origin#PEER}, is outside the window of {@code own}. */
+        default void refusePeer(final MemberCompat own, final MemberCompat other) {
+            refuse(own, other);
+        }
+
+        /**
+         * The {@code seen} file could not be read or written while a version of {@code origin} was accepted;
+         * {@code text} names the file.
+         */
+        default void seenFileFault(final String text, final Origin origin) {
+            System.err.println("member version check FATAL (exit " + origin.exitStatus() + "): " + text);
         }
     }
 
     /**
-     * The one-line reason of a refusal by the validator. {@link EngineLifecycle#fatal} prefixes it with
-     * {@code <name> FATAL (exit 78): }. Aeron passes the validator two integers, so the text cannot say whether a
-     * leader, the log or a snapshot carried the other version, and names all three.
+     * The one-line reason of a refusal of this member's own state. {@link EngineLifecycle#fatal} prefixes it with
+     * {@code <name> FATAL (exit 78): }.
      */
     public static String refusalText(final MemberCompat own, final String buildSha, final MemberCompat other) {
         return "member version incompatible: this build is " + own + " (build " + buildSha
-                + "), the cluster's leader, log or snapshot is " + other + "; " + RULE_AND_RECOVERY;
+                + "), this member's log or snapshot is " + other + "; " + RULE_AND_RECOVERY;
+    }
+
+    /**
+     * The one-line reason of a refusal of what another member sent. {@link EngineLifecycle#fatal} prefixes it with
+     * {@code <name> FATAL (exit 1): }.
+     */
+    public static String peerRefusalText(final MemberCompat own, final String buildSha, final MemberCompat other) {
+        return "member version incompatible: this build is " + own + " (build " + buildSha
+                + "), another member sent " + other + "; " + RULE + "; nothing was applied, this member restarts and"
+                + " checks again; if this repeats, install a compatible build";
     }
 
     /** The reason of a refusal by {@link #checkBeforeLaunch} against the levels this member's validator accepted. */
@@ -162,13 +211,13 @@ public final class MemberCompat {
                 + "), this member last ran " + last + "; a member moves up one level at a time; " + RULE_AND_RECOVERY;
     }
 
-    private static final String RULE_AND_RECOVERY = "a cluster runs level N and N-1 of one generation; install a"
-            + " compatible build, a restart cannot fix this";
+    private static final String RULE = "a cluster runs level N and N-1 of one generation";
+    private static final String RULE_AND_RECOVERY = RULE + "; install a compatible build, a restart cannot fix this";
 
     /**
-     * The production refusal: {@code lifecycle.fatal(EXIT_CONFIG, text)} for an incompatible version and for a fault of
-     * the {@code seen} file. The first recorded stop wins, so the Aeron FATAL that follows does not turn the exit
-     * into 1.
+     * The production refusal: {@code lifecycle.fatal} with the status of the version's {@link Origin}, for an
+     * incompatible version and for a fault of the {@code seen} file. The first recorded stop wins, so the Aeron FATAL
+     * that follows does not turn a 78 into 1.
      */
     public static Refusal fatalOnRefusal(final EngineLifecycle lifecycle, final BuildInfo build) {
         Objects.requireNonNull(lifecycle, "lifecycle");
@@ -180,8 +229,13 @@ public final class MemberCompat {
             }
 
             @Override
-            public void seenFileFault(final String text) {
-                lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, text);
+            public void refusePeer(final MemberCompat own, final MemberCompat other) {
+                lifecycle.fatal(Origin.PEER.exitStatus(), peerRefusalText(own, sha, other));
+            }
+
+            @Override
+            public void seenFileFault(final String text, final Origin origin) {
+                lifecycle.fatal(origin.exitStatus(), text);
             }
         };
     }
@@ -191,8 +245,19 @@ public final class MemberCompat {
      * and the validator still returns false, so Aeron terminates the refusing component.
      */
     public static Refusal testRefusal(final String name) {
-        return (own, other) -> System.err.println(name + " FATAL (exit " + EngineLifecycle.EXIT_CONFIG + "): "
-                + refusalText(own, BuildInfo.unknown().build(), other));
+        return new Refusal() {
+            @Override
+            public void refuse(final MemberCompat own, final MemberCompat other) {
+                System.err.println(name + " FATAL (exit " + Origin.OWN_STATE.exitStatus() + "): "
+                        + refusalText(own, BuildInfo.unknown().build(), other));
+            }
+
+            @Override
+            public void refusePeer(final MemberCompat own, final MemberCompat other) {
+                System.err.println(name + " FATAL (exit " + Origin.PEER.exitStatus() + "): "
+                        + peerRefusalText(own, BuildInfo.unknown().build(), other));
+            }
+        };
     }
 
     /** The refusal of a member whose node never installed one: {@link #install} then refuses every version. */
@@ -208,7 +273,7 @@ public final class MemberCompat {
      * oracle), with no {@code seen} file (replay processes, tests).
      */
     public static VersionValidator validator(final MemberCompat own, final Refusal onRefusal) {
-        return new Validator(own, onRefusal, null);
+        return new Validator(own, onRefusal, null, NO_ELECTION);
     }
 
     /**
@@ -217,28 +282,112 @@ public final class MemberCompat {
      * process, shared by the consensus module and the service containers (they call it from their own threads).
      */
     public static VersionValidator validator(final MemberCompat own, final Refusal onRefusal, final File clusterDir) {
-        return new Validator(own, onRefusal, Objects.requireNonNull(clusterDir, "clusterDir"));
+        return validator(own, onRefusal, clusterDir, NO_ELECTION);
+    }
+
+    /** As above, with the consensus module's election state code, which tells a replayed own log from a live one. */
+    static VersionValidator validator(final MemberCompat own, final Refusal onRefusal, final File clusterDir,
+                                      final LongSupplier electionState) {
+        return new Validator(own, onRefusal, Objects.requireNonNull(clusterDir, "clusterDir"), electionState);
+    }
+
+    private static final LongSupplier NO_ELECTION = () -> -1;
+
+    /** The election state code, or -1 before the consensus module launched and after it closed. */
+    private static long electionState(final io.aeron.cluster.ConsensusModule.Context consensusModule) {
+        final io.aeron.Counter counter = consensusModule.electionStateCounter();
+        return counter == null || counter.isClosed() ? -1 : counter.get();
+    }
+
+    /** The methods that ask a validator, as {@code <class>#<method>}, and where the version they pass came from. */
+    enum Caller {
+        CONSENSUS_MESSAGE("io.aeron.cluster.ConsensusModuleAgent", "onNewLeadershipTerm"),
+        CONSENSUS_SNAPSHOT("io.aeron.cluster.ConsensusModuleAgent", "onLoadBeginSnapshot"),
+        /** Either log: the own one replayed in an election, or the leader's. */
+        CONSENSUS_LOG("io.aeron.cluster.ConsensusModuleAgent", "onReplayNewLeadershipTermEvent"),
+        SERVICE_SNAPSHOT("io.aeron.cluster.service.ClusteredServiceAgent", "loadState"),
+        /** Either log, as {@link #CONSENSUS_LOG}. */
+        SERVICE_LOG("io.aeron.cluster.service.ClusteredServiceAgent", "onNewLeadershipTermEvent"),
+        REPLAY_PROCESS("com.openexchange.cluster.log.ReplayContainer", "onNewLeadershipTermEvent");
+
+        final String className;
+        final String methodName;
+
+        Caller(final String className, final String methodName) {
+            this.className = className;
+            this.methodName = methodName;
+        }
+
+        static Caller of(final StackWalker.StackFrame frame) {
+            for (final Caller c : values()) {
+                if (c.methodName.equals(frame.getMethodName()) && c.className.equals(frame.getClassName())) {
+                    return c;
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Where the version came from. Aeron passes a validator two integers, so the calling method is read from the stack,
+     * on a refusal only. The two log callers see the member's own log and the leader's through one method: they are
+     * told apart by the election state, which is a replay state for as long as the consensus module replays its own
+     * log. A service can still be behind when that ends; the consensus module has then checked the same terms, and its
+     * refusal is the recorded one. A term a leader's archive copied into this member's log is own state from then on.
+     * A caller this build does not know counts as a peer: the version is refused all the same, and the units restart
+     * the member.
+     */
+    private static Origin originOfCall(final LongSupplier electionState) {
+        try {
+            final Caller caller = StackWalker.getInstance().walk(frames ->
+                    frames.map(Caller::of).filter(Objects::nonNull).findFirst()).orElse(null);
+            if (caller == null) {
+                return Origin.PEER;
+            }
+            return switch (caller) {
+                case CONSENSUS_SNAPSHOT, SERVICE_SNAPSHOT, REPLAY_PROCESS -> Origin.OWN_STATE;
+                case CONSENSUS_LOG, SERVICE_LOG -> {
+                    final long code = electionState.getAsLong();
+                    yield code == ElectionState.LEADER_REPLAY.code() || code == ElectionState.FOLLOWER_REPLAY.code()
+                            ? Origin.OWN_STATE : Origin.PEER;
+                }
+                case CONSENSUS_MESSAGE -> Origin.PEER;
+            };
+        } catch (final RuntimeException e) {
+            return Origin.PEER; // never into Aeron; a counter read while its client closes
+        }
     }
 
     private static final class Validator implements VersionValidator {
         private final MemberCompat own;
         private final Refusal onRefusal;
         private final File clusterDir;
+        private final LongSupplier electionState;
         /** The file as last read or written by this instance; null until first needed. */
         private Seen seen;
 
-        Validator(final MemberCompat own, final Refusal onRefusal, final File clusterDir) {
+        Validator(final MemberCompat own, final Refusal onRefusal, final File clusterDir,
+                  final LongSupplier electionState) {
             this.own = Objects.requireNonNull(own, "own");
             this.onRefusal = Objects.requireNonNull(onRefusal, "onRefusal");
             this.clusterDir = clusterDir;
+            this.electionState = electionState;
         }
 
         @Override
         public boolean isVersionCompatible(final int contextAppVersion, final int appVersionUnderTest) {
             final MemberCompat other = fromAppVersion(appVersionUnderTest);
-            if (contextAppVersion != own.appVersion() || !own.compatibleWith(other)) {
+            if (contextAppVersion != own.appVersion()) {
                 // a context that carries another version than this validator's own is a wiring fault: refuse it
                 onRefusal.refuse(own, other);
+                return false;
+            }
+            if (!own.compatibleWith(other)) {
+                if (originOfCall(electionState) == Origin.OWN_STATE) {
+                    onRefusal.refuse(own, other);
+                } else {
+                    onRefusal.refusePeer(own, other);
+                }
                 return false;
             }
             if (clusterDir != null) {
@@ -246,7 +395,8 @@ public final class MemberCompat {
                     record(other);
                 } catch (final RuntimeException fault) {
                     // never into Aeron: an agent counts and drops it, and the node would neither stop nor follow
-                    onRefusal.seenFileFault(fault.getMessage() == null ? String.valueOf(fault) : fault.getMessage());
+                    onRefusal.seenFileFault(fault.getMessage() == null ? String.valueOf(fault) : fault.getMessage(),
+                            originOfCall(electionState));
                     return false;
                 }
             }
@@ -521,7 +671,8 @@ public final class MemberCompat {
                 return false;
             };
         } else {
-            validator = validator(own, onRefusal, consensusModule.clusterDir());
+            validator = validator(own, onRefusal, consensusModule.clusterDir(),
+                    () -> electionState(consensusModule));
         }
         consensusModule.appVersion(own.appVersion()).appVersionValidator(validator);
         for (final io.aeron.cluster.service.ClusteredServiceContainer.Context ctx : services) {

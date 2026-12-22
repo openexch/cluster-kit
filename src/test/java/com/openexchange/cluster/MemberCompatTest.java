@@ -106,10 +106,79 @@ public class MemberCompatTest {
 
     @Test
     public void theRefusalTextIsOneLineNamingBothVersionsTheBuildAndTheRecovery() {
-        assertEquals("member version incompatible: this build is g1.300 (build abc1234), the cluster's leader, log or"
+        assertEquals("member version incompatible: this build is g1.300 (build abc1234), this member's log or"
                         + " snapshot is g1.302; a cluster runs level N and N-1 of one generation; install a compatible"
                         + " build, a restart cannot fix this",
                 MemberCompat.refusalText(OWN, "abc1234", MemberCompat.of(1, 302)));
+        assertEquals("member version incompatible: this build is g1.300 (build abc1234), another member sent g1.302; a"
+                        + " cluster runs level N and N-1 of one generation; nothing was applied, this member restarts and"
+                        + " checks again; if this repeats, install a compatible build",
+                MemberCompat.peerRefusalText(OWN, "abc1234", MemberCompat.of(1, 302)));
+    }
+
+    /**
+     * Every class of Aeron's cluster jar that asks a version validator is one the validator knows by class and method;
+     * another Aeron release that adds, renames or moves a call fails here.
+     */
+    @Test
+    public void theValidatorKnowsEveryMethodThatAsksIt() throws Exception {
+        final java.util.Set<String> known = new java.util.TreeSet<>();
+        for (final MemberCompat.Caller c : MemberCompat.Caller.values()) {
+            assertTrue(c + " exists", java.util.Arrays.stream(Class.forName(c.className).getDeclaredMethods())
+                    .anyMatch(m -> m.getName().equals(c.methodName)));
+            if (c.className.startsWith("io.aeron.")) {
+                known.add(c.className.replace('.', '/') + ".class");
+            }
+        }
+        final java.util.Set<String> asking = new java.util.TreeSet<>();
+        try (java.util.jar.JarFile jar = new java.util.jar.JarFile(new File(VersionValidator.class
+                .getProtectionDomain().getCodeSource().getLocation().toURI()))) {
+            for (final java.util.jar.JarEntry e : java.util.Collections.list(jar.entries())) {
+                if (e.getName().endsWith(".class") && !e.getName().endsWith("VersionValidator.class")) {
+                    try (java.io.InputStream in = jar.getInputStream(e)) {
+                        if (new String(in.readAllBytes(), StandardCharsets.ISO_8859_1).contains("isVersionCompatible")) {
+                            asking.add(e.getName());
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(known, asking);
+    }
+
+    /** A version the validator cannot trace to this member's own state stops the member for a restart. */
+    @Test
+    public void aRefusalOfAnUnknownCallerExits1NamingBothVersions() {
+        final List<String> log = new ArrayList<>();
+        final int[] halted = {-1};
+        final EngineLifecycle lifecycle = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
+        final VersionValidator v = MemberCompat.validator(OWN,
+                MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")));
+        assertFalse(v.isVersionCompatible(OWN.appVersion(), MemberCompat.of(1, 302).appVersion()));
+        lifecycle.finish();
+        assertEquals(1, halted[0]);
+        assertEquals("Test node FATAL (exit 1): "
+                + MemberCompat.peerRefusalText(OWN, "abc1234", MemberCompat.of(1, 302))
+                + " - node exiting, backstop in 50 ms", log.get(0));
+    }
+
+    /** A component that carries another version than its validator: this member's own wiring. */
+    @Test
+    public void aContextOfAnotherVersionThanItsValidatorIsRefusedAsOwnState() {
+        final List<String> calls = new ArrayList<>();
+        final VersionValidator v = MemberCompat.validator(OWN, new MemberCompat.Refusal() {
+            @Override
+            public void refuse(final MemberCompat own, final MemberCompat other) {
+                calls.add("own state");
+            }
+
+            @Override
+            public void refusePeer(final MemberCompat own, final MemberCompat other) {
+                calls.add("peer");
+            }
+        });
+        assertFalse(v.isVersionCompatible(MemberCompat.of(1, 301).appVersion(), OWN.appVersion()));
+        assertEquals(List.of("own state"), calls);
     }
 
     @Test
@@ -117,9 +186,7 @@ public class MemberCompatTest {
         final List<String> log = new ArrayList<>();
         final int[] halted = {-1};
         final EngineLifecycle lifecycle = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
-        final VersionValidator v = MemberCompat.validator(OWN,
-                MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")));
-        assertFalse(v.isVersionCompatible(OWN.appVersion(), MemberCompat.of(1, 302).appVersion()));
+        MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")).refuse(OWN, MemberCompat.of(1, 302));
         // what Aeron does next: a FATAL error through the lifecycle's handler
         lifecycle.onError(new io.aeron.cluster.client.ClusterException("incompatible version",
                 io.aeron.exceptions.AeronException.Category.FATAL), true);
@@ -254,11 +321,12 @@ public class MemberCompatTest {
     }
 
     /**
-     * Verifier row M2: a seen file the validator cannot write never throws into Aeron; the node stops with 78
-     * naming the file (here through a real lifecycle's refusal).
+     * Verifier row M2: a seen file the validator cannot write never throws into Aeron; the running node
+     * stops for a restart naming the file, and the check before the next launch stops it with 78 (both through a real
+     * lifecycle).
      */
     @Test
-    public void anUnwritableClusterDirectoryStopsTheNodeWith78NamingTheFile() throws Exception {
+    public void anUnwritableClusterDirectoryStopsTheNodeNamingTheFile() throws Exception {
         final File dir = tmp.newFolder("cluster");
         assertTrue(dir.setWritable(false, false));
         try {
@@ -277,6 +345,13 @@ public class MemberCompatTest {
             assertFalse("never throws into Aeron", threw[0]);
             assertFalse("a file fault refuses", result);
             lifecycle.finish();
+            assertEquals(1, halted[0]);
+            assertTrue(log.get(0), log.get(0).startsWith("Test node FATAL (exit 1): member version check: cannot write "
+                    + MemberCompat.seenFile(dir)));
+            log.clear();
+            final EngineLifecycle next = TestSettings.member("Test node", log::add, s -> halted[0] = s, 5_000, 50);
+            assertThrows(IllegalStateException.class, () -> MemberCompat.bootCheck(next, dir, OWN, null));
+            next.finish();
             assertEquals(78, halted[0]);
             assertTrue(log.get(0), log.get(0).startsWith("Test node FATAL (exit 78): member version check: cannot write "
                     + MemberCompat.seenFile(dir)));

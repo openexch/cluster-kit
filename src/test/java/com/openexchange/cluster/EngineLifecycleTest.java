@@ -161,12 +161,31 @@ public class EngineLifecycleTest {
     }
 
     @Test
-    public void clusterTerminationAloneExitsZero() {
+    public void clusterTerminationExitsOneWithOneLine() {
         final EngineLifecycle lf = lifecycle(1_000, 60_000);
-        lf.onClusterTermination();
+        lf.onClusterTermination(); // the service container
+        lf.onClusterTermination(); // the consensus module
         lf.awaitStop();
+        assertEquals(EngineLifecycle.Cause.CLUSTER_TERMINATED, lf.cause());
+        assertTrue("no halt before the close", halts.isEmpty());
         lf.finish();
-        assertEquals(List.of(0), halts);
+        assertEquals(List.of(1), halts);
+        assertEquals(logs.toString(), 1, logs.stream().filter(l -> l.contains("the cluster terminated this node")).count());
+    }
+
+    @Test
+    public void clusterTerminationDuringASignalStopChangesNothing() throws Exception {
+        final EngineLifecycle lf = lifecycle(5_000, 60_000);
+        final Thread hook = new Thread(lf::onJvmShutdown);
+        hook.start();
+        lf.awaitStop();
+        lf.onClusterTermination();
+        lf.finish();
+        hook.join(2_000);
+        assertFalse(hook.isAlive());
+        assertEquals(EngineLifecycle.Cause.SIGNAL, lf.cause());
+        assertTrue("the signal's status, no halt", halts.isEmpty());
+        assertFalse(logs.toString(), logs.stream().anyMatch(l -> l.contains("the cluster terminated this node")));
     }
 
     @Test

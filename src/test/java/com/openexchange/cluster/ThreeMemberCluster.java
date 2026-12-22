@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import io.aeron.Aeron;
 import io.aeron.ExclusivePublication;
 import io.aeron.Image;
+import io.aeron.Publication;
 import io.aeron.archive.Archive;
 import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.client.AeronArchive;
@@ -102,6 +104,10 @@ final class ThreeMemberCluster implements AutoCloseable {
          * (module state INIT) until the service acknowledges its start.
          */
         volatile java.util.concurrent.CountDownLatch startGate;
+        /** The member version of the next start, wired as the engines do; null: Aeron's defaults, no refusal. */
+        MemberCompat compat;
+        /** Whose version check the next start takes from the kit; the other side accepts every version. */
+        CheckedBy checkedBy = CheckedBy.BOTH;
 
         Node(final int id) {
             this.id = id;
@@ -123,10 +129,18 @@ final class ThreeMemberCluster implements AutoCloseable {
             return consensus().electionStateCounter().get();
         }
 
+        /** The term this member is in: 0 only when the first ballot of a new cluster found a leader. */
+        long leadershipTermId() {
+            return consensus().leadershipTermIdCounter().get();
+        }
+
         boolean logged(final String text) {
             return log.stream().anyMatch(l -> l.contains(text));
         }
     }
+
+    /** Which component of a member asks the kit's validator ({@link Node#checkedBy}). */
+    enum CheckedBy { BOTH, SERVICE_ONLY, NONE }
 
     /** The consensus module's idle strategy, with the {@link Node#holdAfterVote} hold. */
     static final class HoldingIdleStrategy implements IdleStrategy {
@@ -354,6 +368,35 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .leaderHeartbeatTimeoutNs(TimeUnit.SECONDS.toNanos(1))
                 .terminationTimeoutNs(TimeUnit.SECONDS.toNanos(2))
                 .errorHandler(n.errors::add);
+        final ClusteredServiceContainer.Context serviceContext = new ClusteredServiceContainer.Context()
+                .aeronDirectoryName(aeronDir(id))
+                .archiveContext(localArchive(id))
+                .clusterDir(clusterDir)
+                .clusteredService(n.service)
+                .serviceId(0)
+                .idleStrategySupplier(BackoffIdleStrategy::new)
+                .errorHandler(n.errors::add);
+        if (n.compat != null) {
+            final org.agrona.ErrorHandler toLifecycle = t -> {
+                n.errors.add(t);
+                lifecycle.onError(t, false);
+            };
+            consensusContext.errorHandler(toLifecycle);
+            serviceContext.errorHandler(toLifecycle);
+            MemberCompat.install(consensusContext, List.of(serviceContext), n.compat,
+                    MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")));
+            if (n.checkedBy != CheckedBy.BOTH) {
+                consensusContext.appVersionValidator((own, other) -> true);
+            }
+            if (n.checkedBy == CheckedBy.NONE) {
+                serviceContext.appVersionValidator((own, other) -> true);
+            }
+        }
+        if (lifecycle != null) {
+            // as the engines wire it
+            consensusContext.terminationHook(lifecycle::onClusterTermination);
+            serviceContext.terminationHook(lifecycle::onClusterTermination);
+        }
         if (standAloneDriver) {
             n.mediaDriver = MediaDriver.launch(driverContext);
             n.archive = Archive.launch(archiveContext);
@@ -365,14 +408,7 @@ final class ThreeMemberCluster implements AutoCloseable {
         if (lifecycle != null) {
             lifecycle.watchQuorum(n.consensus(), ArchiveCredentialsRig.PEER.archiveSupplier());
         }
-        n.container = ClusteredServiceContainer.launch(new ClusteredServiceContainer.Context()
-                .aeronDirectoryName(aeronDir(id))
-                .archiveContext(localArchive(id))
-                .clusterDir(clusterDir)
-                .clusteredService(n.service)
-                .serviceId(0)
-                .idleStrategySupplier(BackoffIdleStrategy::new)
-                .errorHandler(n.errors::add));
+        n.container = ClusteredServiceContainer.launch(serviceContext);
         // the engines' wiring: one pruner per member, caught-up gate, the retention report on the leader
         final ClusteredServiceContainer.Context cc = n.container.context();
         final CountingService service = n.service;
@@ -462,6 +498,28 @@ final class ThreeMemberCluster implements AutoCloseable {
         return client;
     }
 
+    /**
+     * Send the messages, in this order on one stream, to the member's consensus endpoint, then keep the sender open
+     * until {@code done}.
+     */
+    void sendToConsensus(final int member, final BooleanSupplier done, final DirectBuffer... messages) {
+        final String dir = new File(baseDir, "sender-driver").getAbsolutePath();
+        try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(dir)
+                .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
+             Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
+             Publication out = aeron.addExclusivePublication("aeron:udp?term-length=64k|endpoint=localhost:"
+                     + consensusPort(member), ConsensusModule.Configuration.consensusStreamId())) {
+            for (final DirectBuffer message : messages) {
+                await("the message to be sent", 20_000, () -> out.offer(message, 0, message.capacity()) > 0);
+            }
+            try {
+                await("member " + member + " to act on the message", 20_000, done);
+            } catch (final AssertionError e) {
+                throw new AssertionError(e.getMessage() + ": " + describe(), e);
+            }
+        }
+    }
+
     /** Drop the client session; the next {@link #send} connects again and finds the current leader. */
     void reconnectClient() {
         CloseHelper.quietClose(client);
@@ -497,7 +555,7 @@ final class ThreeMemberCluster implements AutoCloseable {
             sb.append("member ").append(n.id);
             if (n.running()) {
                 sb.append(n.isLeader() ? " leader" : " follower").append(" election state ")
-                        .append(n.electionState()).append(" elections ").append(n.consensus().electionCounter().get())
+                        .append(n.electionState()).append(" term ").append(n.leadershipTermId()).append(" elections ").append(n.consensus().electionCounter().get())
                         .append(" applied ").append(n.service.applied);
             } else {
                 sb.append(" stopped");

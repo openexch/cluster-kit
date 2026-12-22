@@ -38,7 +38,7 @@ public interface ReplicaEngine {
 
     /**
      * The members' {@code appVersionValidator()}: {@code MemberCompat.validator(own, onRefusal)}, whose refusal stops
-     * the replay process with exit 78 ({@code MemberCompat.fatalOnRefusal}).
+     * the replay process with exit 78 ({@code MemberCompat.fatalOnRefusal}): the log it reads is its own copy.
      */
     VersionValidator validator();
 

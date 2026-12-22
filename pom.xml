@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.67-runtime.20261222.closewithoutpeers</version>
+    <version>0.1.68-runtime.20261222.versionrestart</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

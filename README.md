@@ -326,6 +326,30 @@ checks again after the same number of further failures. A leader archive that
 refuses the member's credential is named as such (`CRITICAL ... authentication
 rejected`), never as a timeout.
 
+A member checks the version (`MemberCompat`, generation and level) of every
+leadership term message, log and snapshot before it applies anything from it,
+and stops on one it cannot share a cluster with:
+
+| Where the version came from | Exit | Why |
+|---|---|---|
+| Its own log or snapshot at start, `member-compat.seen`, its own wiring | 78 | A restart finds the same. The units leave it down until a compatible build is installed. |
+| A message or the live log of another member while it runs | 1 | The next start may hear otherwise. The units restart it. |
+
+```
+Core node FATAL (exit 1): member version incompatible: this build is g8.0 (build abc1234), another member sent g9.0; a cluster runs level N and N-1 of one generation; nothing was applied, this member restarts and checks again; if this repeats, install a compatible build - node exiting, ...
+```
+
+A member of another version stops this way after every start for as long as the
+cluster runs the other one; the unit's restart delay is the pace.
+
+A cluster termination (`ClusterTool shutdown` or `abort`, or a termination
+position another member sends) exits 1 too, so the units start the member again
+on its own files. To keep a member down, stop its unit.
+
+```
+Core node stopping (exit 1): the cluster terminated this node, this process was not asked to stop - a supervisor restarts it; stop the unit to keep it down
+```
+
 Both the pruner and the watchdogs open their own Aeron clients on the member's
 driver directory, so they behave the same with an embedded driver and an
 external one. The pruner takes that directory from the live Aeron client of

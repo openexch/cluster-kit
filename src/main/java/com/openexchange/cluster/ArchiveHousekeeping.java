@@ -50,6 +50,7 @@ public final class ArchiveHousekeeping {
     public static final class Result {
         public final long logRecordingId;
         public final long previousStartPosition;
+        /** Where the log starts after the run: {@link #previousStartPosition} when nothing was purged. */
         public final long newStartPosition;
         public final long segmentsPurged;
         public final long logBytesReclaimed;
@@ -151,17 +152,20 @@ public final class ArchiveHousekeeping {
                     + " passed it yet. Reclaiming less on purpose.");
         }
 
-        // Purge whole log segments below the purge position.
-        final long newStartPosition = AeronArchive.segmentFileBasePosition(
+        // Purge whole log segments below the purge position. The segment base of a purge position below the log's start
+        // is below it too: nothing is purged then, and the log still starts where it did.
+        final long purgeTo = AeronArchive.segmentFileBasePosition(
                 startPosition, purgePosition, (int) descriptor[2], (int) descriptor[1]);
 
         long segmentsPurged = 0;
-        if (newStartPosition > startPosition) {
-            segmentsPurged = archive.purgeSegments(logRecordingId, newStartPosition);
+        long newStartPosition = startPosition;
+        if (purgeTo > startPosition) {
+            segmentsPurged = archive.purgeSegments(logRecordingId, purgeTo);
+            newStartPosition = purgeTo;
             System.out.println("[HOUSEKEEPING] Purged " + segmentsPurged + " log segment(s): "
                     + "recordingId=" + logRecordingId
-                    + " startPosition " + startPosition + " -> " + newStartPosition
-                    + " (" + (newStartPosition - startPosition) + " bytes reclaimed, "
+                    + " startPosition " + startPosition + " -> " + purgeTo
+                    + " (" + (purgeTo - startPosition) + " bytes reclaimed, "
                     + "purge point " + purgePosition
                     + ", snapshot at " + latestSnapshotPosition + ")");
         } else {

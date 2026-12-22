@@ -5,6 +5,22 @@ the golden file `src/test/resources/auth-parity-v1.txt`
 (`AuthParityGoldenTest`), captured from the core engine's earlier
 authenticator at assets commit 462b98d.
 
+## Trust model
+
+The cluster network and every host with access to a cluster's ingress are trusted. Aeron traffic is neither
+encrypted nor signed per message. This is by design, for latency.
+
+Login is authenticated: a cluster session, an archive session and a backup query each prove a key before they are
+admitted (below). The proof does not encrypt or sign what follows, and the client does not authenticate the server.
+
+For a deployment this means:
+
+- Engines belong on a private network, together with every process that connects to them. Only the gateway faces
+  users.
+- Each port is open only to the hosts that need it: [matching engine](https://github.com/openexch/match/blob/main/deploy/README.md#network-and-trust),
+  [core](https://github.com/openexch/core/blob/main/deploy/README.md#ports), [cluster-tools](https://github.com/openexch/cluster-tools/blob/main/deploy/README.md#network-and-trust), [gateway](https://github.com/openexch/gateway/blob/main/deploy/README.md#network-and-trust).
+- A member's HTTP endpoint (`/health`, `/ready`, `/metrics`) asks for no credential.
+
 ## Session classes
 
 | Code | Class | Code | Class |

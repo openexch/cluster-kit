@@ -6,7 +6,8 @@ import io.aeron.cluster.RecordingLog;
 import io.aeron.cluster.codecs.MessageHeaderEncoder;
 import io.aeron.cluster.codecs.TerminationAckEncoder;
 import io.aeron.cluster.codecs.TerminationPositionEncoder;
-import org.agrona.ExpandableArrayBuffer;
+import org.agrona.DirectBuffer;
+import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -95,13 +96,21 @@ public class ClusterTerminationClusterTest {
         assertEquals(n.log.toString(), 1, n.log.stream().filter(l -> l.contains(LINE)).count());
     }
 
-    private void sendTerminationPosition(final int member, final long position,
-                                         final java.util.function.BooleanSupplier done) {
-        final ExpandableArrayBuffer buffer = new ExpandableArrayBuffer();
+    /** Aeron ignores a termination message of another term than the member's own. */
+    private static DirectBuffer terminationPosition(final long leadershipTermId, final long position) {
+        final UnsafeBuffer buffer = new UnsafeBuffer(new byte[64]);
         final TerminationPositionEncoder message = new TerminationPositionEncoder()
                 .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
-        message.leadershipTermId(0).logPosition(position);
-        cluster.sendToConsensus(member, buffer, MessageHeaderEncoder.ENCODED_LENGTH + message.encodedLength(), done);
+        message.leadershipTermId(leadershipTermId).logPosition(position);
+        return new UnsafeBuffer(buffer, 0, MessageHeaderEncoder.ENCODED_LENGTH + message.encodedLength());
+    }
+
+    private static DirectBuffer terminationAck(final long leadershipTermId, final long position, final int memberId) {
+        final UnsafeBuffer buffer = new UnsafeBuffer(new byte[64]);
+        final TerminationAckEncoder message = new TerminationAckEncoder()
+                .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
+        message.leadershipTermId(leadershipTermId).logPosition(position).memberId(memberId);
+        return new UnsafeBuffer(buffer, 0, MessageHeaderEncoder.ENCODED_LENGTH + message.encodedLength());
     }
 
     /** At the member's own position the termination is an orderly one, below it Aeron calls it unexpected. */
@@ -112,7 +121,8 @@ public class ClusterTerminationClusterTest {
             leader = cluster.awaitLeader(30_000).id;
             final ThreeMemberCluster.Node n = cluster.node((leader + 1) % 3);
             final long position = atOwnPosition ? n.consensus().commitPositionCounter().get() : 0;
-            sendTerminationPosition(n.id, position, n.lifecycle::stopRequested);
+            cluster.sendToConsensus(n.id, n.lifecycle::stopRequested,
+                    terminationPosition(n.leadershipTermId(), position));
             assertEquals(n.log.toString(), EngineLifecycle.EXIT_FATAL, awaitExit(n));
             assertOneLine(n);
             start(n.id);
@@ -122,21 +132,33 @@ public class ClusterTerminationClusterTest {
         }
     }
 
-    /** A leader takes no termination position, and an acknowledgement it did not ask for does not stop it. */
+    /**
+     * A leader takes no termination position, and an acknowledgement it did not ask for does not stop it: in the term
+     * the cluster formed in and in the next leader's.
+     */
     @Test(timeout = 240_000)
     public void aTerminationMessageDoesNotStopTheLeader() {
-        final ThreeMemberCluster.Node n = cluster.node(leader);
-        final long position = n.consensus().commitPositionCounter().get();
-        sendTerminationPosition(leader, position, () -> true);
-        final ExpandableArrayBuffer buffer = new ExpandableArrayBuffer();
-        final TerminationAckEncoder ack = new TerminationAckEncoder()
-                .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
-        ack.leadershipTermId(0).logPosition(position).memberId((leader + 1) % 3);
-        // its error shows that the message arrived
-        cluster.sendToConsensus(leader, buffer, MessageHeaderEncoder.ENCODED_LENGTH + ack.encodedLength(),
-                () -> n.errors.stream().anyMatch(NullPointerException.class::isInstance));
-        cluster.send(10, 64);
+        leaderIgnoresTerminationMessages(20);
+        final long term = cluster.node(leader).leadershipTermId();
+        final int previous = leader;
+        cluster.stop(previous);
+        leader = cluster.awaitLeader(60_000).id;
+        start(previous);
+        assertTrue("a later term", cluster.node(leader).leadershipTermId() > term);
+        cluster.reconnectClient();
         awaitApplied(30);
+        leaderIgnoresTerminationMessages(30);
+    }
+
+    private void leaderIgnoresTerminationMessages(final long applied) {
+        final ThreeMemberCluster.Node n = cluster.node(leader);
+        final long term = n.leadershipTermId();
+        final long position = n.consensus().commitPositionCounter().get();
+        // the acknowledgement's error shows that both messages arrived: one stream, in order
+        cluster.sendToConsensus(leader, () -> n.errors.stream().anyMatch(NullPointerException.class::isInstance),
+                terminationPosition(term, position), terminationAck(term, position, (leader + 1) % 3));
+        cluster.send(10, 64);
+        awaitApplied(applied + 10);
         assertTrue(n.isLeader());
         assertFalse(n.log.toString(), n.lifecycle.stopRequested());
     }

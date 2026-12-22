@@ -129,6 +129,11 @@ final class ThreeMemberCluster implements AutoCloseable {
             return consensus().electionStateCounter().get();
         }
 
+        /** The term this member is in: 0 only when the first ballot of a new cluster found a leader. */
+        long leadershipTermId() {
+            return consensus().leadershipTermIdCounter().get();
+        }
+
         boolean logged(final String text) {
             return log.stream().anyMatch(l -> l.contains(text));
         }
@@ -493,16 +498,25 @@ final class ThreeMemberCluster implements AutoCloseable {
         return client;
     }
 
-    /** Send one message to the member's consensus endpoint, then keep the sender open until {@code done}. */
-    void sendToConsensus(final int member, final DirectBuffer message, final int length, final BooleanSupplier done) {
+    /**
+     * Send the messages, in this order on one stream, to the member's consensus endpoint, then keep the sender open
+     * until {@code done}.
+     */
+    void sendToConsensus(final int member, final BooleanSupplier done, final DirectBuffer... messages) {
         final String dir = new File(baseDir, "sender-driver").getAbsolutePath();
         try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(dir)
                 .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
              Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
              Publication out = aeron.addExclusivePublication("aeron:udp?term-length=64k|endpoint=localhost:"
                      + consensusPort(member), ConsensusModule.Configuration.consensusStreamId())) {
-            await("the message to be sent", 20_000, () -> out.offer(message, 0, length) > 0);
-            await("member " + member + " to act on the message", 20_000, done);
+            for (final DirectBuffer message : messages) {
+                await("the message to be sent", 20_000, () -> out.offer(message, 0, message.capacity()) > 0);
+            }
+            try {
+                await("member " + member + " to act on the message", 20_000, done);
+            } catch (final AssertionError e) {
+                throw new AssertionError(e.getMessage() + ": " + describe(), e);
+            }
         }
     }
 
@@ -541,7 +555,7 @@ final class ThreeMemberCluster implements AutoCloseable {
             sb.append("member ").append(n.id);
             if (n.running()) {
                 sb.append(n.isLeader() ? " leader" : " follower").append(" election state ")
-                        .append(n.electionState()).append(" elections ").append(n.consensus().electionCounter().get())
+                        .append(n.electionState()).append(" term ").append(n.leadershipTermId()).append(" elections ").append(n.consensus().electionCounter().get())
                         .append(" applied ").append(n.service.applied);
             } else {
                 sb.append(" stopped");

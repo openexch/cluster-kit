@@ -3,7 +3,7 @@ package com.openexchange.cluster;
 
 import io.aeron.cluster.codecs.MessageHeaderEncoder;
 import io.aeron.cluster.codecs.NewLeadershipTermEncoder;
-import org.agrona.ExpandableArrayBuffer;
+import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -76,12 +76,12 @@ public class MemberCompatClusterTest {
 
     /** One NewLeadershipTerm of {@code version} on the member's consensus endpoint. */
     private void sendLeadershipTerm(final int member, final MemberCompat version) {
-        final ExpandableArrayBuffer buffer = new ExpandableArrayBuffer();
+        final UnsafeBuffer buffer = new UnsafeBuffer(new byte[256]);
         final NewLeadershipTermEncoder term = new NewLeadershipTermEncoder()
                 .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
-        term.leadershipTermId(0).appVersion(version.appVersion());
-        cluster.sendToConsensus(member, buffer, MessageHeaderEncoder.ENCODED_LENGTH + term.encodedLength(),
-                cluster.node(member).lifecycle::stopRequested);
+        term.leadershipTermId(0).appVersion(version.appVersion()); // the version is checked in any term
+        cluster.sendToConsensus(member, cluster.node(member).lifecycle::stopRequested,
+                new UnsafeBuffer(buffer, 0, MessageHeaderEncoder.ENCODED_LENGTH + term.encodedLength()));
     }
 
     private static List<String> files(final File dir) throws Exception {

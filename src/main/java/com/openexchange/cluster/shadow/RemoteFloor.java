@@ -141,7 +141,7 @@ public final class RemoteFloor implements AutoCloseable {
      * @param credentials     what the listing clients present to every source archive (the member's peer
      *                        credential); required: a member archive admits no remote session without one
      * @param periodMs        each source is listed at most this often, counted from the start of its last listing;
-     *                        also the bound of one connect and of one listing answer
+     *                        also the bound of one connect and of one whole listing
      * @param maxAgeMs        {@code SHADOW_LEADER_REMOTE_MAX_AGE_MS}: a listing older than this feeds nothing
      * @param holders         {@code SHADOW_LEADER_REMOTE_HOLDERS}: how many members must attest the floor
      */
@@ -412,40 +412,31 @@ public final class RemoteFloor implements AutoCloseable {
     private FloorAttestation list(final Source s) {
         final long genesis = genesisId.getAsLong();
         final boolean foreign = off.contains(NegativeControl.REMOTE_FLOOR_FOREIGN_ACCEPTED);
-        final List<Long> ids = new ArrayList<>();
         final FloorAttestation[] best = {null};
-        long from = 0;
-        while (true) {
-            final int before = ids.size();
-            final int n = s.client.listRecordingsForUri(from, ShadowCatalog.DEFAULT_LIST_BATCH,
-                    FloorAttestation.prefix(engineId), FloorAttestation.STREAM_ID,
-                    (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
-                     stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
-                     streamId, strippedChannel, originalChannel, sourceIdentity) -> {
-                        ids.add(recordingId);
-                        final FloorAttestation a = FloorAttestation.tryParse(originalChannel);
-                        if (a == null) {
-                            return;
-                        }
-                        if (stopPosition == AeronArchive.NULL_POSITION
-                                && !off.contains(NegativeControl.REMOTE_FLOOR_ACTIVE_ACCEPTED)) {
-                            return; // being written, or left by a write that never finished: not a statement
-                        }
-                        if ((a.genesisId() != genesis || a.clusterId() != clusterId) && !foreign) {
-                            return;
-                        }
-                        if (a.memberId() != s.memberId && !off.contains(NegativeControl.REMOTE_FLOOR_SOURCE_UNBOUND)) {
-                            return; // a marker of another member in this archive (a copied directory): refused
-                        }
-                        if (best[0] == null || a.seq() > best[0].seq()) {
-                            best[0] = a;
-                        }
-                    });
-            if (n < ShadowCatalog.DEFAULT_LIST_BATCH || ids.size() == before) {
-                return best[0];
-            }
-            from = ids.get(ids.size() - 1) + 1;
-        }
+        RemoteListing.list(s.client, FloorAttestation.prefix(engineId), FloorAttestation.STREAM_ID, clock,
+                clock.nanoTime() + periodNs,
+                (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
+                 stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
+                 streamId, strippedChannel, originalChannel, sourceIdentity) -> {
+                    final FloorAttestation a = FloorAttestation.tryParse(originalChannel);
+                    if (a == null) {
+                        return;
+                    }
+                    if (stopPosition == AeronArchive.NULL_POSITION
+                            && !off.contains(NegativeControl.REMOTE_FLOOR_ACTIVE_ACCEPTED)) {
+                        return; // being written, or left by a write that never finished: not a statement
+                    }
+                    if ((a.genesisId() != genesis || a.clusterId() != clusterId) && !foreign) {
+                        return;
+                    }
+                    if (a.memberId() != s.memberId && !off.contains(NegativeControl.REMOTE_FLOOR_SOURCE_UNBOUND)) {
+                        return; // a marker of another member in this archive (a copied directory): refused
+                    }
+                    if (best[0] == null || a.seq() > best[0].seq()) {
+                        best[0] = a;
+                    }
+                });
+        return best[0];
     }
 
     /** The listing thread's clients (its own thread only). */

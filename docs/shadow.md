@@ -107,7 +107,8 @@ A member in stub mode writes a 64-byte `ShadowStub` inside the kit
 names where the state lives (a local shadow plus the log); its tag `-100` is
 distinct from every engine payload layout tag. `StubPeek` reads the first
 service message of a snapshot recording and answers FULL, STUB or UNKNOWN.
-`BundleCapture` refuses a stub-only bundle.
+`BundleCapture` refuses a stub-only bundle (skipped) and an UNKNOWN one (the
+capture fails: the snapshot holds nothing to restore).
 
 `ShadowFloor` is the member's purge watermark, plugged into
 `SnapshotLogPruner`, whose purge (`ArchiveHousekeeping.purgeBelow`) goes to
@@ -222,6 +223,10 @@ success), `SHADOW_PULL_MAX_INFLIGHT` 1 (1..3; sources per node x inflight <= 3
 per source), `SHADOW_PULL_REPLICATION_ENDPOINT` and
 `SHADOW_PULL_RESPONSE_ENDPOINT` (empty = `<host>:0`; set both on an isolated
 host, and keep the retry backoff at or above 5 s, the source's replay linger).
+
+The listing of a source, here and for the leader's floor below, ends within one
+period and holds at most 10 000 recordings with channels of at most 4096
+characters. A source outside these bounds counts as one that did not answer.
 
 A LEADER never pulls: while the role is LEADER a pass lists and starts nothing,
 and every in-flight pull is stopped and its partial copy purged.

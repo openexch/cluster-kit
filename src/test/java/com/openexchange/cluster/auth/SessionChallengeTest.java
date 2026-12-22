@@ -44,6 +44,8 @@ public class SessionChallengeTest {
         assertFalse(java.util.Arrays.equals(p.challenge, next.challenge));
         auth.onChallengeResponse(11, proof, 5);
         auth.onChallengedSession(next, 6);
+        assertNull(next.principal);
+        auth.onChallengedSession(next, 101);
         assertTrue(next.rejected);
     }
 
@@ -87,6 +89,8 @@ public class SessionChallengeTest {
         archive.onConnectedSession(next, 5);
         archive.onChallengeResponse(11, proof, 6);
         archive.onChallengedSession(next, 7);
+        assertNull(next.principal);
+        archive.onChallengedSession(next, 6 + ClusterAuthenticator.WRONG_PROOF_GRACE_MS);
         assertTrue(next.rejected);
         Proxy backup = new Proxy() { public long sessionId() { return -1; } };
         archive.onConnectRequest(-1, credentials.encode(), 8);

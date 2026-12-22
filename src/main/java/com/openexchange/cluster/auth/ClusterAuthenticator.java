@@ -5,10 +5,11 @@ import io.aeron.Aeron;
 import io.aeron.security.Authenticator;
 import io.aeron.security.SessionProxy;
 
+import java.lang.reflect.Field;
 import java.security.SecureRandom;
-import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -19,22 +20,31 @@ import java.util.function.LongSupplier;
  * {@link #forArchive} on an archive. No credential is ever accepted without a challenge round. An empty key table
  * rejects everyone, loudly, instead of degrading to an unauthenticated mode.
  *
- * <p>Client sessions have unique ids. A repeated connect request for the same id replaces its pending challenge,
- * and the pending map is capped (oldest dropped, so that session is rejected when it connects): a session that
- * never reaches {@link #onConnectedSession} cannot leak an entry.</p>
+ * <p><b>Client and archive sessions</b> have unique ids, one pending challenge each. A pending login ends in one of
+ * these ways and no other: the right proof (authenticated); {@link #WRONG_PROOF_GRACE_MS} after its first wrong proof
+ * without the right one (rejected, so a client with a wrong secret is told so before its own connect timeout); the
+ * window since its connect request (rejected, whatever arrived meanwhile); or the cap below. A session id is no
+ * secret, so a wrong proof may come from another process: it is counted, never ends the login by itself, and more of
+ * them neither shorten nor extend it. A repeated connect request for an id replaces its challenge. The pending map
+ * holds {@code maxPending} logins; past that the oldest is dropped (counted) and its session rejected. An entry whose
+ * window passed is removed first.</p>
  *
- * <p><b>Backup-style requests.</b> Aeron 1.54 builds every BackupQuery, HeartbeatRequest and StandbySnapshot session
- * with the same id, {@link Aeron#NULL_VALUE}, and hands this authenticator only that id
- * ({@code SessionManager.onBackupAction}, {@code processPendingSessions}, {@code onChallengeResponseForSession}); the
- * {@link SessionProxy} carries no credential, so a decision cannot be bound to its request through Aeron's API. On the
- * consensus module these requests therefore take the {@code OE-BKUP2} challenge under a FAIL CLOSED rule: every -1
- * request is remembered, accepted or not, for a window that outlives Aeron's own lifetime of the pending session (the
- * consensus module's session timeout plus a margin), and consumption does not shorten it. A -1 session is challenged,
- * and later authenticated, only while exactly one -1 request is inside the window, that request presented a hello of
- * a known key, its challenge was answered once with the right proof and its principal was not handed out yet. Any
- * other state (two or more requests, an unknown key, a wrong or second answer, an already used request, an expired
- * one, an overflowed record list) rejects the session; the backup retries on its next query. A forger can delay the
- * backup by at most one window; it can never receive a principal minted for another request.</p>
+ * <p><b>Backup-style requests.</b> Aeron 1.54 gives every BackupQuery, HeartbeatRequest and StandbySnapshot session
+ * the id {@link Aeron#NULL_VALUE}, and hands a ChallengeResponse to the first challenged one of them. They take the
+ * {@code OE-BKUP2} challenge one at a time:</p>
+ * <ul>
+ *   <li>one session at a time has the turn: only it is challenged, and only it can be authenticated. The session is
+ *       told apart by Aeron's own session object behind the {@link SessionProxy}, not by its id, so a principal always
+ *       goes to the session that was sent the proven challenge;</li>
+ *   <li>any other session waits, unanswered; Aeron ends it at its session timeout. Nothing is stored for it;</li>
+ *   <li>a turn ends when its session proves its key (authenticated), {@link #BACKUP_WRONG_PROOF_GRACE_MS} after a
+ *       wrong proof without the right one, or at the window (both rejected). When another session waits it also ends
+ *       after {@link #BACKUP_TURN_MS} per known hello, whether or not its session is still connected (counted; the
+ *       session is rejected if it is seen again);</li>
+ *   <li>a request does not say which session it became, so the turn's session is asked for each key named by a request
+ *       inside the window, REPLICA keys first, one per {@link #BACKUP_TURN_MS}; a client answers only for its own key.
+ *       At most one hello per configured key is remembered. With none, the session is rejected.</li>
+ * </ul>
  *
  * <p>Runs on the consensus module or archive agent thread; the counters may be read from any thread.</p>
  */
@@ -42,22 +52,47 @@ public final class ClusterAuthenticator implements Authenticator {
 
     /** Pending (challenged, not yet authenticated) client sessions kept at most. */
     public static final int DEFAULT_MAX_PENDING = 1024;
-    /** Backup-style (-1) requests remembered at most; past it every -1 session is rejected until the window clears. */
-    public static final int MAX_BACKUP_REQUESTS = 1024;
+    /**
+     * How long a session or archive login stays open after its first wrong proof. Shorter than the 5 s connect timeout
+     * of Aeron's clients, so a client with a wrong secret still receives the rejection.
+     */
+    public static final long WRONG_PROOF_GRACE_MS = 3_000;
+    /** The same for a backup-style request; shorter than the replica's 2 s response timeout. */
+    public static final long BACKUP_WRONG_PROOF_GRACE_MS = 1_000;
+    /** How long a backup-style session may keep others waiting, per key it is asked for. */
+    public static final long BACKUP_TURN_MS = 250;
     /** Aeron's default consensus-module session timeout (10 s) plus a 1 s margin. */
     public static final long DEFAULT_BACKUP_REQUEST_WINDOW_MS = 11_000;
     /** The id Aeron gives every backup-style session. */
     public static final long BACKUP_SESSION_ID = Aeron.NULL_VALUE;
 
-    /** One backup-style request: when it arrived, its challenge (null: no known key), whether it was used. */
-    private static final class BackupRequest {
-        final long atMs;
-        final SessionChallenge.Pending challenge;
-        boolean used;
+    /** A hello of a configured key, presented by a backup-style request. */
+    private static final class BackupHello {
+        final byte[] hello;
+        final AuthKeyTable.Key key;
+        long seenMs;
 
-        BackupRequest(final long atMs, final SessionChallenge.Pending challenge) {
-            this.atMs = atMs;
-            this.challenge = challenge;
+        BackupHello(final byte[] hello, final AuthKeyTable.Key key) {
+            this.hello = hello.clone();
+            this.key = key;
+        }
+    }
+
+    /** The one backup-style session being asked. */
+    private static final class BackupTurn {
+        final Object session;
+        final long startedMs;
+        /** Challenge per key asked for; the last one may still be unsent. */
+        final LinkedHashMap<AuthKeyTable.Key, SessionChallenge.Pending> asked = new LinkedHashMap<>();
+        SessionChallenge.Pending last;
+        long lastSentMs;
+        SessionChallenge.Pending proven;
+        boolean wrongSeen;
+        long firstWrongMs;
+
+        BackupTurn(final Object session, final long startedMs) {
+            this.session = session;
+            this.startedMs = startedMs;
         }
     }
 
@@ -67,34 +102,46 @@ public final class ClusterAuthenticator implements Authenticator {
     private final AuthKeyTable keys;
     private final int maxPending;
     private final LongSupplier backupWindowMs;
-    private final ArrayDeque<BackupRequest> backupRequests = new ArrayDeque<>();
-    private long backupOverflowUntilMs = Long.MIN_VALUE;
+    private final Function<SessionProxy, Object> sessionOf;
+    /** One entry per configured key at most. */
+    private final LinkedHashMap<AuthKeyTable.Key, BackupHello> backupHellos = new LinkedHashMap<>();
+    private BackupTurn turn;
     private final AtomicLong accepted = new AtomicLong();
     private final AtomicLong rejected = new AtomicLong();
     private final AtomicLong pendingDropped = new AtomicLong();
-    private final AtomicLong backupAmbiguous = new AtomicLong();
+    private final AtomicLong wrongProofs = new AtomicLong();
+    private final AtomicLong backupTurnsLost = new AtomicLong();
     private boolean warnedEmptyTable;
 
     /**
      * The consensus module's authenticator: client sessions take the {@code OE-AUTH2} challenge, backup-style
      * requests the {@code OE-BKUP2} challenge.
      *
-     * @param backupWindowMs how long a backup-style request is remembered, and how long a challenge may stay
-     *                       unanswered; must be at least the consensus module's session timeout (a supplier, so it
+     * @param backupWindowMs how long a login may stay pending, and how long a backup-style request's hello is
+     *                       remembered; must be at least the consensus module's session timeout (a supplier, so it
      *                       can read the context once it is concluded; see {@link #backupWindowMsFor})
+     * @throws IllegalStateException when the Aeron on the classpath does not have the session proxy this class reads
      */
     public static ClusterAuthenticator forSessions(final AuthKeyTable keys, final int maxPending,
                                                    final LongSupplier backupWindowMs) {
-        return new ClusterAuthenticator(keys, maxPending, backupWindowMs, false);
+        return forSessions(keys, maxPending, backupWindowMs, aeronSessionOf());
+    }
+
+    /** As above with the session behind a proxy told by {@code sessionOf} (tests); null rejects a backup session. */
+    static ClusterAuthenticator forSessions(final AuthKeyTable keys, final int maxPending,
+                                            final LongSupplier backupWindowMs,
+                                            final Function<SessionProxy, Object> sessionOf) {
+        return new ClusterAuthenticator(keys, maxPending, backupWindowMs, false, sessionOf);
     }
 
     /** An archive's authenticator: every session takes the {@code OE-ARCH2} challenge; -1 has no special meaning. */
     public static ClusterAuthenticator forArchive(final AuthKeyTable keys) {
-        return new ClusterAuthenticator(keys, DEFAULT_MAX_PENDING, () -> DEFAULT_BACKUP_REQUEST_WINDOW_MS, true);
+        return new ClusterAuthenticator(keys, DEFAULT_MAX_PENDING, () -> DEFAULT_BACKUP_REQUEST_WINDOW_MS, true,
+                proxy -> null);
     }
 
     private ClusterAuthenticator(final AuthKeyTable keys, final int maxPending, final LongSupplier backupWindowMs,
-                                 final boolean archive) {
+                                 final boolean archive, final Function<SessionProxy, Object> sessionOf) {
         if (keys == null) {
             throw new IllegalArgumentException("a key table is required (an empty one rejects everyone)");
         }
@@ -109,6 +156,35 @@ public final class ClusterAuthenticator implements Authenticator {
         this.keys = keys;
         this.maxPending = maxPending;
         this.backupWindowMs = backupWindowMs;
+        this.sessionOf = sessionOf;
+    }
+
+    /**
+     * Reads the session a consensus-module {@link SessionProxy} stands for. Aeron reuses one proxy for every session
+     * and gives all backup-style sessions one id, so its private field is the only thing that tells them apart. A
+     * different Aeron class shape fails here, at boot; a proxy of another class yields null (rejected).
+     */
+    static Function<SessionProxy, Object> aeronSessionOf() {
+        final Class<?> type;
+        final Field field;
+        try {
+            type = Class.forName("io.aeron.cluster.ClusterSessionProxy");
+            field = type.getDeclaredField("clusterSession");
+            field.setAccessible(true);
+        } catch (final ReflectiveOperationException | RuntimeException changed) {
+            throw new IllegalStateException("this Aeron version's consensus module session proxy is not the one"
+                    + " cluster-kit was built for; backup queries cannot be authenticated", changed);
+        }
+        return proxy -> {
+            if (!type.isInstance(proxy)) {
+                return null;
+            }
+            try {
+                return field.get(proxy);
+            } catch (final IllegalAccessException e) {
+                throw new IllegalStateException(e);
+            }
+        };
     }
 
     /** The window for a consensus module whose session timeout is {@code sessionTimeoutNs}: timeout + 1 s. */
@@ -123,16 +199,11 @@ public final class ClusterAuthenticator implements Authenticator {
     @Override
     public void onConnectRequest(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
         if (isBackup(sessionId)) {
-            final SessionChallenge.Pending entry = SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs,
-                    random, SessionChallenge.Domain.BACKUP);
-            if (entry == null) {
+            final AuthKeyTable.Key key = SessionChallenge.keyOf(keys, encodedCredentials);
+            if (key == null) {
                 warnIfEmpty();
-            }
-            expireBackupRequests(nowMs);
-            if (backupRequests.size() >= MAX_BACKUP_REQUESTS) {
-                backupOverflowUntilMs = nowMs + backupWindowMs.getAsLong();
             } else {
-                backupRequests.addLast(new BackupRequest(nowMs, entry));
+                backupHellos.computeIfAbsent(key, k -> new BackupHello(encodedCredentials, k)).seenMs = nowMs;
             }
             return;
         }
@@ -140,6 +211,10 @@ public final class ClusterAuthenticator implements Authenticator {
         final SessionChallenge.Pending entry = SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs,
                 random, archive ? SessionChallenge.Domain.ARCHIVE : SessionChallenge.Domain.SESSION);
         if (entry != null) {
+            final long window = backupWindowMs.getAsLong();
+            while (!challenges.isEmpty() && nowMs - challenges.firstEntry().getValue().started > window) {
+                challenges.pollFirstEntry(); // it can only be rejected any more, with or without its entry
+            }
             if (challenges.size() >= maxPending) {
                 challenges.pollFirstEntry();
                 pendingDropped.incrementAndGet();
@@ -159,46 +234,42 @@ public final class ClusterAuthenticator implements Authenticator {
         }
     }
 
-    private void expireBackupRequests(final long nowMs) {
-        final long window = backupWindowMs.getAsLong();
-        while (!backupRequests.isEmpty() && nowMs - backupRequests.peekFirst().atMs > window) {
-            backupRequests.pollFirst();
-        }
-    }
-
-    /** The one backup request inside the window, or null when there is none, more than one, or an overflow. */
-    private BackupRequest soleBackupRequest(final long nowMs) {
-        expireBackupRequests(nowMs);
-        return backupRequests.size() == 1 && nowMs > backupOverflowUntilMs ? backupRequests.peekFirst() : null;
-    }
-
     @Override
     public void onChallengeResponse(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
         if (isBackup(sessionId)) {
-            final BackupRequest only = soleBackupRequest(nowMs);
-            if (only != null && only.challenge != null && only.challenge.sent && !only.challenge.answered()) {
-                only.challenge.answer(encodedCredentials);
-            }
+            onBackupAnswer(encodedCredentials, nowMs);
             return;
         }
         final SessionChallenge.Pending entry = challenges.get(sessionId);
-        if (entry != null) {
-            entry.answer(encodedCredentials);
-            if (!entry.verified) {
-                challenges.remove(sessionId);
+        if (entry != null && !entry.verified && !entry.answer(encodedCredentials, nowMs)) {
+            wrongProofs.incrementAndGet();
+        }
+    }
+
+    /** An answer names no session; the challenge it proves does. */
+    private void onBackupAnswer(final byte[] proof, final long nowMs) {
+        if (turn != null) {
+            if (turn.proven != null) {
+                return;
+            }
+            for (final SessionChallenge.Pending asked : turn.asked.values()) {
+                if (asked.answer(proof, nowMs)) {
+                    turn.proven = asked;
+                    return;
+                }
+            }
+            if (!turn.wrongSeen) {
+                turn.wrongSeen = true;
+                turn.firstWrongMs = nowMs;
             }
         }
+        wrongProofs.incrementAndGet();
     }
 
     @Override
     public void onConnectedSession(final SessionProxy sessionProxy, final long nowMs) {
         if (isBackup(sessionProxy.sessionId())) {
-            final BackupRequest only = soleBackupRequest(nowMs);
-            if (only != null && only.challenge != null && !only.challenge.sent && !only.used) {
-                only.challenge.sent = sessionProxy.challenge(only.challenge.challenge);
-                return; // not sent: retried next cycle with the same rule
-            }
-            rejectBackup(sessionProxy, nowMs);
+            onConnectedBackupSession(sessionProxy, nowMs);
             return;
         }
         advance(sessionProxy, nowMs, false);
@@ -213,40 +284,106 @@ public final class ClusterAuthenticator implements Authenticator {
         advance(sessionProxy, nowMs, true);
     }
 
-    /** Authenticate a -1 session only for the sole request in the window, answered once with the right proof. */
-    private void onChallengedBackupSession(final SessionProxy sessionProxy, final long nowMs) {
-        final BackupRequest only = soleBackupRequest(nowMs);
-        if (only != null && only.challenge != null && only.challenge.sent && !only.used) {
-            if (only.challenge.verified) {
-                if (sessionProxy.authenticate(only.challenge.principal)) {
-                    only.used = true; // stays in the window: a later -1 session in it is ambiguous
-                    accepted.incrementAndGet();
-                }
-                return; // not yet: retried next cycle with the same rule
-            }
-            if (!only.challenge.answered()) {
-                return; // the answer is not here yet; Aeron times the session out if it never comes
-            }
+    private void onConnectedBackupSession(final SessionProxy sessionProxy, final long nowMs) {
+        final Object session = sessionOf.apply(sessionProxy);
+        if (session == null) {
+            reject(sessionProxy);
+            return;
         }
-        rejectBackup(sessionProxy, nowMs);
+        if (turn != null && turn.session != session) {
+            if (!turnMayPass(nowMs)) {
+                return; // waits: called again every cycle until Aeron times the session out
+            }
+            backupTurnsLost.incrementAndGet();
+            turn = null;
+        }
+        if (turn == null) {
+            turn = new BackupTurn(session, nowMs);
+        }
+        if (!ask(sessionProxy, nowMs)) {
+            endTurn(sessionProxy);
+        }
     }
 
-    private void rejectBackup(final SessionProxy sessionProxy, final long nowMs) {
-        if (backupRequests.size() > 1 || nowMs <= backupOverflowUntilMs) {
-            backupAmbiguous.incrementAndGet();
+    private void onChallengedBackupSession(final SessionProxy sessionProxy, final long nowMs) {
+        final Object session = sessionOf.apply(sessionProxy);
+        if (session == null || turn == null || turn.session != session) {
+            reject(sessionProxy); // it lost its turn
+        } else if (expired(turn.startedMs, nowMs)) {
+            endTurn(sessionProxy);
+        } else if (turn.proven != null) {
+            if (sessionProxy.authenticate(turn.proven.principal)) {
+                turn = null;
+                accepted.incrementAndGet();
+            } // not yet: retried next cycle
+        } else if ((!turn.last.sent || nowMs - turn.lastSentMs >= BACKUP_TURN_MS) && !ask(sessionProxy, nowMs)
+                && turn.wrongSeen && nowMs - Math.max(turn.firstWrongMs, turn.lastSentMs)
+                        >= BACKUP_WRONG_PROOF_GRACE_MS) {
+            endTurn(sessionProxy);
         }
+    }
+
+    /** Whether a waiting session may take the turn from the one that has it. */
+    private boolean turnMayPass(final long nowMs) {
+        return expired(turn.startedMs, nowMs) || turn.proven == null
+                && nowMs - turn.startedMs >= BACKUP_TURN_MS * Math.max(1, backupHellos.size());
+    }
+
+    /** Sends the turn's session the challenge of the next key, or false when there is none left to ask for. */
+    private boolean ask(final SessionProxy sessionProxy, final long nowMs) {
+        if (turn.last == null || turn.last.sent) {
+            final BackupHello next = nextHello(nowMs);
+            if (next == null) {
+                return false;
+            }
+            turn.last = SessionChallenge.begin(keys, BACKUP_SESSION_ID, next.hello, nowMs, random,
+                    SessionChallenge.Domain.BACKUP);
+            turn.asked.put(next.key, turn.last);
+        }
+        turn.last.sent = sessionProxy.challenge(turn.last.challenge); // not sent: the same one next cycle
+        if (turn.last.sent) {
+            turn.lastSentMs = nowMs;
+        }
+        return true;
+    }
+
+    /** The next key the turn's session was not asked for: REPLICA keys first, then in order of arrival. */
+    private BackupHello nextHello(final long nowMs) {
+        backupHellos.values().removeIf(h -> expired(h.seenMs, nowMs));
+        BackupHello next = null;
+        for (final BackupHello h : backupHellos.values()) {
+            if (!turn.asked.containsKey(h.key)) {
+                if (h.key.principal().sessionClass() == ClusterSessionClass.REPLICA) {
+                    return h;
+                }
+                next = next == null ? h : next;
+            }
+        }
+        return next;
+    }
+
+    private void endTurn(final SessionProxy sessionProxy) {
+        turn = null;
+        reject(sessionProxy);
+    }
+
+    private void reject(final SessionProxy sessionProxy) {
         rejected.incrementAndGet();
         sessionProxy.reject();
+    }
+
+    /** The window since {@code sinceMs} has passed, or the clock went back behind it. */
+    private boolean expired(final long sinceMs, final long nowMs) {
+        return nowMs < sinceMs || nowMs - sinceMs > backupWindowMs.getAsLong();
     }
 
     private void advance(SessionProxy proxy, long nowMs, boolean challenged) {
         final long id = proxy.sessionId();
         final SessionChallenge.Pending entry = challenges.get(id);
-        if (entry == null || nowMs - entry.started > backupWindowMs.getAsLong() ||
-                nowMs < entry.started || entry.sent != challenged) {
+        if (entry == null || expired(entry.started, nowMs) || entry.sent != challenged ||
+                entry.wrongFor(WRONG_PROOF_GRACE_MS, nowMs)) {
             challenges.remove(id);
-            rejected.incrementAndGet();
-            proxy.reject();
+            reject(proxy);
         } else if (!entry.sent) {
             entry.sent = proxy.challenge(entry.challenge);
         } else if (entry.verified && proxy.authenticate(entry.principal)) {
@@ -272,9 +409,14 @@ public final class ClusterAuthenticator implements Authenticator {
         return pendingDropped.get();
     }
 
-    /** Backup-style sessions rejected because their request could not be told apart from another one. */
-    public long backupAmbiguousCount() {
-        return backupAmbiguous.get();
+    /** Answers that proved no pending challenge. One without a rejection next to it did not come from the client. */
+    public long wrongProofCount() {
+        return wrongProofs.get();
+    }
+
+    /** Backup-style sessions that lost their turn to a waiting one before they proved a key. */
+    public long backupTurnsLostCount() {
+        return backupTurnsLost.get();
     }
 
     /** Current pending client-session challenges; for tests. */
@@ -282,8 +424,8 @@ public final class ClusterAuthenticator implements Authenticator {
         return challenges.size();
     }
 
-    /** Backup-style requests inside the window; for tests. */
-    public int backupRequestCount() {
-        return backupRequests.size();
+    /** Keys named by backup-style requests that are remembered; for tests. */
+    int backupHelloCount() {
+        return backupHellos.size();
     }
 }

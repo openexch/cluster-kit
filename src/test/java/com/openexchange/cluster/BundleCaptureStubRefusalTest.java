@@ -81,7 +81,9 @@ public class BundleCaptureStubRefusalTest {
             final UnsafeBuffer m = new UnsafeBuffer(new byte[128]);
             svc.offer(m, 0, marker(m, SnapshotMark.BEGIN));
             svc.offer(m, 0, marker(m, SnapshotMark.END));
-            svc.offer(new UnsafeBuffer(servicePayload), 0, servicePayload.length);
+            if (servicePayload != null) {
+                svc.offer(new UnsafeBuffer(servicePayload), 0, servicePayload.length);
+            }
             svc.stopRecording();
             try (RecordingLog rl = new RecordingLog(dir, true)) {
                 rl.appendTerm(logRecordingId, 0, 0, 0);
@@ -194,5 +196,23 @@ public class BundleCaptureStubRefusalTest {
     public void theSchemaNamesTheStubTag() {
         assertEquals(ShadowStub.STUB_TAG, SCHEMA.stubTag());
         assertEquals(-100L, new BundleCapture.EngineSchema(1, 1).stubTag());
+    }
+
+    /** A service recording that ends after its container frames holds nothing to restore: no bundle, no advance. */
+    @Test
+    public void aSnapshotWithoutAServiceImageIsNotBundled() throws IOException {
+        try (Source src = new Source()) {
+            final File work = new File(src.root, "work-empty");
+            final File dir = src.clusterDir("cluster-empty", null, 6200);
+            final long before = BundleCapture.unknownSnapshotRefusals();
+            final IllegalStateException refused = org.junit.Assert.assertThrows(IllegalStateException.class,
+                    () -> capture(src, dir, work, true));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("holds no service image"));
+            assertEquals(before + 1, BundleCapture.unknownSnapshotRefusals());
+            assertFalse("nothing was bundled", new File(work, "bundles").exists());
+            assertEquals(-1, BundleCapture.StagingState.load(new File(work, "staging")).lastBundledPosition);
+            // a later complete snapshot is captured as usual
+            assertTrue(capture(src, src.clusterDir("cluster-full", v5Image(), 6300), work, true).captured);
+        }
     }
 }

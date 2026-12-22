@@ -46,6 +46,19 @@ uses the same frames. Multi-byte integers are little-endian.
    configured secret. The server verifies the proof for that pending
    session before authenticating the original principal.
 
+A login ends in one of these ways:
+
+| What happens | Result |
+|---|---|
+| the right proof arrives | authenticated |
+| a wrong proof arrives | counted (`wrongProofCount`); the login stays open for the right one |
+| 3 s after the first wrong proof, still no right one (`WRONG_PROOF_GRACE_MS`) | rejected; further wrong proofs neither shorten nor extend this |
+| the session timeout plus 1 s after the connect request | rejected, whatever arrived meanwhile |
+| 1024 newer logins are pending (`DEFAULT_MAX_PENDING`) | the oldest is dropped (`pendingDroppedCount`) and rejected; logins past their time leave first |
+
+A client with a wrong secret is therefore told so after 3 s, inside the 5 s
+connect timeout of Aeron's clients. A client that waits less sees a timeout.
+
 The session path rejects v1 and has no automatic downgrade. Deploy compatible
 clients and members together. Session establishment authenticates the client.
 It does not encrypt traffic or authenticate the server. The existing principal,
@@ -56,7 +69,9 @@ session registration and order formats are unchanged.
 Archive control sessions use the same three steps in their own domain: the
 challenge starts with `OE-ARCH2` instead of `OE-AUTH2`, so a proof for one
 never answers the other. Use `ClusterAuthenticator.forArchive` on the archive
-and `ClusterCredentials.archiveSupplier()` on the client.
+and `ClusterCredentials.archiveSupplier()` on the client. A login ends as in
+the table above; the archive's own connect timeout (5 s by default) ends it
+earlier when no answer comes at all.
 
 `ArchiveAccess` is the authenticator and the authorisation service of one
 archive (a fresh instance per archive context). It admits two kinds of
@@ -95,19 +110,17 @@ credentials supplier; `ClusterAuthenticator.forSessions` judges them.
 2. The member sends the challenge (`OE-BKUP2`, the hello, the session id -1
    as i64, 32 fresh random bytes) on the query's response channel.
 3. The backup returns the HMAC-SHA256 in a ChallengeResponse on the consensus
-   channel. The member compares the first answer only and authenticates the
-   request once; a proof never answers another challenge.
+   channel. The member authenticates the session it sent that challenge to,
+   once; a proof never answers another challenge.
 
-Aeron gives every backup-style request the same session id, so the rules of
-[the shared session id](#backup-style-requests-share-one-session-id-aeron-154)
-apply to the challenge as well: a challenge is sent, and an answer counted,
-only while exactly one backup-style request is inside the window, and a
-challenge answered after the window is refused. The key id and secret never
-travel; a network observer sees the hello, one challenge and its proof. What
-the observer can still do:
+Aeron gives every backup-style request the same session id, so sessions are
+challenged [one at a time](#backup-style-requests-share-one-session-id-aeron-154).
+The key id and secret never travel; a network observer sees the hello, one
+challenge and its proof. What the observer can still do:
 
-- delay a backup: one forged query or one wrong ChallengeResponse inside a
-  window rejects that window's query, and the backup retries;
+- delay a backup: each other query that is connected and unanswered costs it up
+  to 250 ms per known key id, so several at once can outlast the backup's
+  response timeout, and the backup retries;
 - relay: send its own query, pass the challenge to the backup's consensus
   channel and copy the backup's answer back. This needs both injection and
   reading on the cluster network, and wins one BackupResponse: the member
@@ -178,27 +191,29 @@ Aeron builds every BackupQuery, HeartbeatRequest and StandbySnapshot session
 with id `-1` (`SessionManager.onBackupAction`) and hands the authenticator only
 that id when the session connects, is challenged and answers; the
 `SessionProxy` carries no credential, so a decision cannot be bound to its
-request. `ClusterAuthenticator` therefore fails closed for `-1`:
+request through Aeron's API. `ClusterAuthenticator` reads the session object
+behind Aeron's proxy instead (a private field of the Aeron version in `pom.xml`;
+another shape refuses the boot) and gives one session at a time the turn:
 
-- every `-1` request is remembered, accepted or not, for a window of the
-  consensus module's session timeout plus 1 s (`backupWindowMsFor`; the default
-  `DEFAULT_BACKUP_REQUEST_WINDOW_MS` is 11 000 ms for Aeron's 10 s default
-  timeout), which outlives Aeron's own pending session; handing out a principal
-  does not shorten it;
-- at most `MAX_BACKUP_REQUESTS` (1024) are remembered; past that every `-1`
-  session is rejected until the window clears;
-- a `-1` session is challenged, and authenticated, only when exactly one `-1`
-  request is in the window, that request presented the hello of a known key,
-  its `OE-BKUP2` challenge was answered once with the right proof and its
-  principal was not handed out yet; anything else rejects, and the backup
-  retries;
-- a forger can delay the backup by one window; it can never receive a
-  principal minted for another request.
+- only the session with the turn is challenged, and only it can be
+  authenticated. The others wait without an answer until Aeron's session timeout;
+  the kit stores nothing for them;
+- the turn ends when the session proves its key (authenticated), 1 s after a
+  wrong proof without the right one (`BACKUP_WRONG_PROOF_GRACE_MS`), or after
+  the session timeout plus 1 s (`backupWindowMsFor`; the default
+  `DEFAULT_BACKUP_REQUEST_WINDOW_MS` is 11 000 ms). The last two reject;
+- while another session waits, the turn also ends after 250 ms per known key id
+  (`BACKUP_TURN_MS`, `backupTurnsLostCount`), even when its session no longer has a
+  response channel;
+- a request does not say which session it became, so the session is asked for
+  each key id a request named in that time, REPLICA keys first, one per 250 ms.
+  At most one entry per configured key is kept. When none was named, the session
+  is rejected.
 
-Operational consequence: at most one backup-style session per window succeeds
-on a member, so the matching engine backup's query interval
-(`BACKUP_INTERVAL_SEC`, default 60 s in `ClusterBackupApp`) must exceed the
-session timeout plus 1 s.
+Two backups, or two queries of one backup, inside the session timeout are both
+answered. Aeron credits an answer to the last-listed challenged session, so a
+query sent right after the backup's that takes its challenge first and then
+drops its channel can cost the backup one try.
 
 ## Engine policies
 

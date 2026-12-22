@@ -95,6 +95,9 @@ public class ClusterAuthenticatorTest {
         assertNull("an unknown key is never challenged", unknown.challenge);
         final Proxy wrong = connect(a, 2, "1:ADMIN:" + "cd".repeat(32), 0);
         assertNotNull("a known key id is challenged", wrong.challenge);
+        assertNull(wrong.principal);
+        assertFalse(wrong.rejected);
+        a.onChallengedSession(wrong, ClusterAuthenticator.WRONG_PROOF_GRACE_MS);
         assertTrue("the wrong secret's proof fails", wrong.rejected);
         final Proxy none = new Proxy(3);
         a.onConnectRequest(3, new byte[0], 0); // Aeron's NullCredentialsSupplier
@@ -147,6 +150,67 @@ public class ClusterAuthenticatorTest {
         final String log = err.toString(StandardCharsets.UTF_8);
         assertTrue(log, log.contains("ME_AUTH_KEYS"));
         assertEquals("logged once", log.indexOf("EMPTY"), log.lastIndexOf("EMPTY"));
+    }
+
+    /** A login of key 1 that was challenged at 0. */
+    private static Proxy challenged(final ClusterAuthenticator a, final long id) {
+        final Proxy p = new Proxy(id);
+        a.onConnectRequest(id, ADMIN.encodedCredentials(), 0);
+        a.onConnectedSession(p, 0);
+        return p;
+    }
+
+    private static final io.aeron.security.CredentialsSupplier ADMIN =
+            ClusterCredentials.fromSpec("1:ADMIN:" + SECRET).sessionSupplier();
+
+    @Test
+    public void wrongProofsAreCountedAndDoNotEndTheLogin() {
+        final ClusterAuthenticator a = authenticator();
+        final Proxy p = challenged(a, 5);
+        for (int i = 0; i < 1_000; i++) {
+            a.onChallengeResponse(5, i % 2 == 0 ? new byte[32] : new byte[0], 1);
+            a.onChallengedSession(p, 1);
+        }
+        assertFalse(p.rejected);
+        a.onChallengeResponse(5, ADMIN.onChallenge(p.challenge), 2);
+        a.onChallengeResponse(5, new byte[32], 2); // after the right one: no effect
+        a.onChallengedSession(p, 3);
+        assertFalse(p.rejected);
+        assertEquals(ClusterSessionClass.ADMIN, ClusterPrincipal.decode(p.principal).sessionClass());
+        assertEquals(1_000, a.wrongProofCount());
+        assertEquals(0, a.pendingCount());
+    }
+
+    @Test
+    public void aLoginWithOnlyWrongProofsEndsAFixedTimeAfterTheFirst() {
+        final ClusterAuthenticator a = authenticator();
+        final Proxy p = challenged(a, 5);
+        long now = 100;
+        for (; !p.rejected && now < 60_000; now += 10) {
+            a.onChallengeResponse(5, new byte[32], now); // further ones neither shorten nor extend it
+            a.onChallengedSession(p, now);
+        }
+        assertEquals(100 + ClusterAuthenticator.WRONG_PROOF_GRACE_MS + 10, now);
+        assertEquals(0, a.pendingCount());
+        // a wrong proof late in the window does not carry the login past it
+        final Proxy late = challenged(a, 6);
+        a.onChallengeResponse(6, new byte[32], 10_900);
+        a.onChallengedSession(late, 11_000);
+        assertFalse(late.rejected);
+        a.onChallengeResponse(6, ADMIN.onChallenge(late.challenge), 11_001);
+        a.onChallengedSession(late, 11_001);
+        assertTrue(late.rejected);
+        assertNull(late.principal);
+    }
+
+    @Test
+    public void aLoginWhoseWindowPassedGivesUpItsPlaceBeforeAnotherOneDoes() {
+        final ClusterAuthenticator a = authenticator(2);
+        challenged(a, 1); // never answers and is never cycled again
+        a.onConnectRequest(2, ADMIN.encodedCredentials(), 11_001);
+        a.onConnectRequest(3, ADMIN.encodedCredentials(), 11_001);
+        assertEquals(2, a.pendingCount());
+        assertEquals(0, a.pendingDroppedCount());
     }
 
     @Test

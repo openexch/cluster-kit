@@ -24,8 +24,7 @@ public final class ReplicaConfig {
     /** {@code TRANSPORT_DRIVER_MODE}: production is EXTERNAL. */
     public enum DriverMode { EMBEDDED, EXTERNAL }
 
-    public static final long DEFAULT_MEMBER_BACKUP_WINDOW_MS = 11_000;
-    public static final long DEFAULT_BACKUP_COOLDOWN_MS = DEFAULT_MEMBER_BACKUP_WINDOW_MS + 1_000;
+    public static final long DEFAULT_BACKUP_COOLDOWN_MS = 12_000;
     public static final long DEFAULT_BACKUP_RESPONSE_TIMEOUT_MS = 2_000;
     public static final long DEFAULT_BACKUP_QUERY_INTERVAL_MS = 60_000;
     public static final long DEFAULT_BACKUP_PROGRESS_TIMEOUT_MS = 10_000;
@@ -167,7 +166,6 @@ public final class ReplicaConfig {
     final com.openexchange.cluster.auth.AuthKeyTable archiveKeys;
     /** What this process's own clients of the replica archive present (drawn per config, configured nowhere). */
     final byte[] archiveOwnerCredential;
-    final long memberBackupWindowMs;
     final long backupCooldownMs;
     final long backupResponseTimeoutMs;
     final long backupQueryIntervalMs;
@@ -197,7 +195,6 @@ public final class ReplicaConfig {
     final long bootstrapWaitMs;
     final long verifyWaitMs;
     final long mismatchHoldMs;
-    final File mismatchDir;
     final int mismatchDumpMaxMb;
     final long fencePurgeWaitMs;
     final long memberCadenceMs;
@@ -248,7 +245,6 @@ public final class ReplicaConfig {
         this.archiveCredentials = b.archiveCredentials;
         this.archiveKeys = b.archiveKeys;
         this.archiveOwnerCredential = com.openexchange.cluster.auth.ArchiveAccess.newOwnerCredential();
-        this.memberBackupWindowMs = b.memberBackupWindowMs;
         this.backupCooldownMs = b.backupCooldownMs;
         this.backupResponseTimeoutMs = b.backupResponseTimeoutMs;
         this.backupQueryIntervalMs = b.backupQueryIntervalMs;
@@ -278,7 +274,6 @@ public final class ReplicaConfig {
         this.bootstrapWaitMs = b.bootstrapWaitMs;
         this.verifyWaitMs = b.verifyWaitMs;
         this.mismatchHoldMs = b.mismatchHoldMs;
-        this.mismatchDir = b.mismatchDir;
         this.mismatchDumpMaxMb = b.mismatchDumpMaxMb;
         this.fencePurgeWaitMs = b.fencePurgeWaitMs;
         this.memberCadenceMs = b.memberCadenceMs;
@@ -400,10 +395,6 @@ public final class ReplicaConfig {
         return backupQueryIntervalMs;
     }
 
-    public long memberBackupWindowMs() {
-        return memberBackupWindowMs;
-    }
-
     /** The cluster time unit of the followed log. */
     public com.openexchange.cluster.time.ClusterTime clusterTime() {
         return clusterTime;
@@ -455,9 +446,9 @@ public final class ReplicaConfig {
         return mismatchHoldMs;
     }
 
-    /** {@code REPLICA_MISMATCH_DIR}: default {@code BASE_DIR/mismatch}. */
+    /** {@code BASE_DIR/mismatch}: the records of oracle mismatches, always beside the state they are about. */
     public File mismatchDir() {
-        return mismatchDir != null ? mismatchDir : new File(baseDir, "mismatch");
+        return new File(baseDir, "mismatch");
     }
 
     /** {@code REPLICA_MISMATCH_DUMP_MAX_MB}. */
@@ -711,7 +702,6 @@ public final class ReplicaConfig {
             this.archiveKeys = v;
             return this;
         }
-        private long memberBackupWindowMs = DEFAULT_MEMBER_BACKUP_WINDOW_MS;
         private long backupCooldownMs = DEFAULT_BACKUP_COOLDOWN_MS;
         private long backupResponseTimeoutMs = DEFAULT_BACKUP_RESPONSE_TIMEOUT_MS;
         private long backupQueryIntervalMs = DEFAULT_BACKUP_QUERY_INTERVAL_MS;
@@ -743,7 +733,6 @@ public final class ReplicaConfig {
         private long bootstrapWaitMs = DEFAULT_BOOTSTRAP_WAIT_MS;
         private long verifyWaitMs = DEFAULT_VERIFY_WAIT_MS;
         private long mismatchHoldMs = DEFAULT_MISMATCH_HOLD_MS;
-        private File mismatchDir;
         private int mismatchDumpMaxMb = DEFAULT_MISMATCH_DUMP_MAX_MB;
         private long fencePurgeWaitMs = DEFAULT_FENCE_PURGE_WAIT_MS;
         private long memberCadenceMs = DEFAULT_MEMBER_CADENCE_MS;
@@ -850,11 +839,6 @@ public final class ReplicaConfig {
         /** What the backup presents in its queries: {@code ClusterCredentials.backupSupplier()} of the REPLICA key. */
         public Builder credentials(final CredentialsSupplier v) {
             this.credentials = v;
-            return this;
-        }
-
-        public Builder memberBackupWindowMs(final long v) {
-            this.memberBackupWindowMs = v;
             return this;
         }
 
@@ -1029,12 +1013,6 @@ public final class ReplicaConfig {
 
         public Builder mismatchHoldMs(final long v) {
             this.mismatchHoldMs = v;
-            return this;
-        }
-
-        /** Null keeps the default {@code BASE_DIR/mismatch}. */
-        public Builder mismatchDir(final File v) {
-            this.mismatchDir = v;
             return this;
         }
 
@@ -1231,7 +1209,6 @@ public final class ReplicaConfig {
                 throw refused("REPLICA_LIVENESS_STALE_MS", "must be >= REPLICA_READY_STALE_MS");
             }
             positive("TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS", externalDriverTimeoutMs);
-            positive("REPLICA_MEMBER_BACKUP_WINDOW_MS", memberBackupWindowMs);
             positive("REPLICA_BACKUP_COOLDOWN_MS", backupCooldownMs);
             positive("REPLICA_BACKUP_RESPONSE_TIMEOUT_MS", backupResponseTimeoutMs);
             positive("REPLICA_BACKUP_QUERY_INTERVAL_MS", backupQueryIntervalMs);

@@ -420,7 +420,12 @@ final class ClusterIdentityCheck {
             @Override
             public org.agrona.DirectBuffer payload(final long position, final long leadershipTermId) {
                 final long recordingId = entryRecording(view.get(), position, leadershipTermId);
-                if (recordingId < 0 || archive.getStopPosition(recordingId) < 0) {
+                return recordingId < 0 ? null : copy(recordingId);
+            }
+
+            @Override
+            public org.agrona.DirectBuffer copy(final long recordingId) {
+                if (archive.getStopPosition(recordingId) < 0) {
                     return null;
                 }
                 return servicePayload(aeron, archive, clock, recordingId, clock.nanoTime() + loadTimeoutNs);

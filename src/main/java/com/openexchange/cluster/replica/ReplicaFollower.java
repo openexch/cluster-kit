@@ -180,6 +180,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private volatile boolean running = true;
     /** The fence latch and what each family does after it. */
     private final ReplicaFence fence;
+    /** The oracle mismatches on record when this process started: held from the start, before any housekeeping. */
+    private final RecordedHolds recordedHolds;
     private volatile long knownGenesis;
     private volatile long logRecordingId = -1;
     private volatile long logStartPosition = -1;
@@ -279,6 +281,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         this.mapFailures = Objects.requireNonNull(mapFailures, "mapFailures");
         this.attachBackoffNs = TimeUnit.MILLISECONDS.toNanos(cfg.attachBackoffMs);
         this.attachRefusals = new AttachRefusalLog(System.err, clock);
+        this.recordedHolds = RecordedHolds.read(cfg.mismatchDir());
+        readiness.heldOnRecord(recordedHolds.readyText());
         this.fence = new ReplicaFence(halt, new ReplicaFence.Effects() {
             @Override
             public void fenced(final String reason) {
@@ -298,6 +302,11 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 if (w != null) {
                     w.requestAbort();
                 }
+            }
+
+            @Override
+            public void notOnRecord(final String text) {
+                readiness.notOnRecord(text);
             }
         }, new MismatchHold(cfg.mismatchHoldMs, clock, halt),
                 new MismatchDump(cfg.mismatchDir(), cfg.mismatchDumpMaxMb,
@@ -438,6 +447,19 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     }
 
     private boolean bootstrap() {
+        if (recordedHolds.unreadable() != null) {
+            return holdOnRecord("oracle mismatch record: " + recordedHolds.unreadable() + "; its positions are unknown,"
+                    + " so nothing is applied, written or trimmed until the directory is put right");
+        }
+        final long recordedAt = recordedHolds.first();
+        if (recordedAt >= 0) {
+            System.err.println("[REPLICA] CRITICAL: held: " + recordedHolds.text(recordedAt) + "; nothing is written"
+                    + " and nothing counts as verified until the compare with the disputed copy ran again and matched");
+            if (recordedHolds.disputed(recordedAt) == null) {
+                return holdOnRecord(recordedHolds.text(recordedAt) + ": the compare cannot run again: "
+                        + RecordedHolds.NO_COPY + "; " + recordedHolds.operatorStep(recordedAt));
+            }
+        }
         container = new ReplayContainer(binding.engine(), binding.appVersion(), binding.validator(),
                 cfg.clusterTime,
                 (logPosition, termId, timestamp, flags) -> policy != null
@@ -500,6 +522,12 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                         + " state), skipped");
                 continue;
             }
+            if (recordedAt >= 0 && s.logPosition() >= recordedAt) {
+                refusedCount++;
+                System.out.println("[REPLICA] bootstrap: shadow at " + s.logPosition() + " is not below the oracle"
+                        + " mismatch on record at " + recordedAt + ", skipped");
+                continue;
+            }
             if (s.logPosition() < l.startPosition()) {
                 refusedCount++;
                 belowStart++;
@@ -518,6 +546,12 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             refusedCount++;
         }
         shadowsRefused = refusedCount;
+
+        if (recordedAt >= 0 && (usable > 0 || l.startPosition() > 0)) {
+            return holdOnRecord(recordedHolds.text(recordedAt) + ": the compare cannot run again: no local shadow"
+                    + " below that position restores (shadows usable=" + usable + " refused=" + refusedCount
+                    + ", L.start=" + l.startPosition() + "); " + recordedHolds.operatorStep(recordedAt));
+        }
 
         // pull: the log is pruned and no local shadow reaches L.start
         String pullText = "";
@@ -833,6 +867,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             }
         });
         policy.alignmentTrust(trust);
+        policy.recordedHolds(recordedHolds); // before the first readiness: held from the start
         readiness.verified(trust.ready(), trust.detail());
         writerArchive = AeronArchive.connect(writerArchiveContext.clone().aeron(aeron).ownsAeronClient(false));
         writer = new ShadowWriter(aeron, writerArchive,
@@ -869,6 +904,12 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         return false;
     }
 
+    /** The recorded hold latched before anything was applied; false, for the bootstrap to return. */
+    private boolean holdOnRecord(final String text) {
+        fence(FenceFamily.MISMATCH, text);
+        return false;
+    }
+
     private void halt(final String text) {
         fence.fence(FenceFamily.FAULT, text, false, -1, null);
     }
@@ -889,7 +930,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             int work = 0;
             clearNotTakenWhenTheStreakEnded();
             if (image == null && subscription == null) {
-                if (maybeRebootstrap()) {
+                if (!recordedHolds.active() && maybeRebootstrap()) {
                     return;
                 }
                 work += tryAttach();
@@ -1387,6 +1428,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         final AlignmentTrust t = trust;
         if (t != null) {
             readiness.verified(t.ready(), t.detail()); // an ambiguity reads not ready
+            readiness.heldOnRecord(recordedHolds.readyText()); // null once every mismatch on record is settled
         }
         reportEdges(now, alive, rec, t);
     }
@@ -1598,9 +1640,30 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         return fence.family();
     }
 
-    /** {@code shadow_oracle_mismatch_latched}: in the oracle mismatch hold. */
+    /** {@code shadow_oracle_mismatch_latched}: in the oracle mismatch hold, latched now or on record. */
     public boolean holding() {
-        return fence.holding();
+        return fence.holding() || recordedHolds.active();
+    }
+
+    /** Held on a mismatch on record: its disputed copy may be a recording no RecordingLog entry names any more. */
+    boolean heldOnRecord() {
+        return recordedHolds.active();
+    }
+
+    /** The positions whose retrieved member sets housekeeping pins; null when the record names no position. */
+    java.util.Set<Long> pinnedPositions() {
+        if (recordedHolds.unreadable() != null) {
+            return null;
+        }
+        final java.util.Set<Long> pinned = new java.util.TreeSet<>();
+        for (final long p : recordedHolds.positions()) {
+            pinned.add(p);
+        }
+        final long latched = mismatchPosition();
+        if (latched >= 0) {
+            pinned.add(latched);
+        }
+        return pinned;
     }
 
     /** {@code shadow_oracle_hold_ms}: -1 when not holding. */
@@ -1616,7 +1679,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     /** The position of the latched byte mismatch (the retrieved set housekeeping pins), -1 when none. */
     public long mismatchPosition() {
         final AlignmentTrust t = trust;
-        return t == null || fence.family() != FenceFamily.MISMATCH ? -1 : t.mismatchAt();
+        final long latched = t == null || fence.family() != FenceFamily.MISMATCH ? -1 : t.mismatchAt();
+        return latched >= 0 ? latched : recordedHolds.first();
     }
 
     public long appliedPosition() {

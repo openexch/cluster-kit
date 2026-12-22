@@ -839,6 +839,22 @@ public class ShadowPullerTest {
         }
     }
 
+    /** A source whose listing never ends (a recording every 200 ms, listed first) fits inside it as well. */
+    @Test(timeout = 120_000)
+    public void anEndlessListingFitsInsideTheStartupDeadline() {
+        try (Pair p = new Pair(10);
+             RemoteListingTest.ScriptedArchive endless = new RemoteListingTest.ScriptedArchive(p.dst.aeron(), 200,
+                     Long.MAX_VALUE, "aeron:ipc?alias=x", i -> i)) {
+            final ShadowPuller.Report[] r = {null};
+            try (ShadowPuller once = p.puller(deadlineSettings(p, endless.port), GENESIS, () -> false, Set.of())) {
+                final long ms = timedPull(once, 3_000, r);
+                assertTrue("an endless listing held the startup pull " + ms + " ms against a 3000 ms deadline ("
+                        + r[0].text() + ")", ms <= 3_000 + DEADLINE_SLACK_MS);
+                assertEquals(1, once.counters().get(Counter.SOURCE_UNREACHABLE_TOTAL));
+            }
+        }
+    }
+
     /** One structural scan of {@code n}'s catalog with a fresh instance, in ms. */
     static long oneScanMs(final PullRig.Node n, final int expectedErrors) {
         final ShadowCatalog fresh = new ShadowCatalog(n.aeron(), n.archive(), ENGINE, 0, GENESIS, new ShadowVerdicts(),

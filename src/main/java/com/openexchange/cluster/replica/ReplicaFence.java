@@ -30,6 +30,10 @@ final class ReplicaFence {
         void refused(String reason);
 
         void abortWrite();
+
+        /** What of the hold's record is not on disk yet, null once it is. */
+        default void notOnRecord(final String text) {
+        }
     }
 
     /** The housekeeping thread's one-slot suspect purge. */
@@ -56,6 +60,8 @@ final class ReplicaFence {
     private volatile SuspectPurge purge;
     private volatile String reason;
     private volatile FenceFamily family;
+    /** The mismatch whose record is not on disk yet: written again on every housekeeping pass. */
+    private volatile AlignmentTrust.MismatchEvidence unrecorded;
     /** Test seam: a dump failure exits instead of holding (the rule this class must never have). */
     volatile boolean dumpFailureExits;
 
@@ -127,7 +133,7 @@ final class ReplicaFence {
             return;
         }
         if (dump != null && evidence != null) {
-            final boolean complete = dump.write(evidence);
+            final boolean complete = record(evidence);
             if (!complete && dumpFailureExits) {
                 halt.fatal("FATAL replica: mismatch dump failed (" + why + ")");
                 return;
@@ -138,6 +144,15 @@ final class ReplicaFence {
                 + " fenced, /metrics and the mismatch dump stay served until the operator stops the process"
                 + " (adjudicate offline, then wipe or keep; a restart re-latches)");
         halt.hold(why);
+    }
+
+    private boolean record(final AlignmentTrust.MismatchEvidence evidence) {
+        final boolean complete = dump.write(evidence);
+        final String missing = dump.missing();
+        effects.notOnRecord(missing == null ? null
+                : missing + ": do not restart this replica (retried on every housekeeping pass)");
+        unrecorded = missing == null ? null : evidence;
+        return complete;
     }
 
     private void history(final String why, final long purgeAbove) {
@@ -177,8 +192,16 @@ final class ReplicaFence {
         halt.fatal(why);
     }
 
-    /** Housekeeping pass: the hold's own bound. */
+    /** Housekeeping pass: the record of the hold until it is on disk, only then the hold's own bound. */
     void tickHold() {
+        final AlignmentTrust.MismatchEvidence evidence = unrecorded;
+        if (evidence != null) {
+            record(evidence);
+            if (unrecorded != null) {
+                return; // an exit now would lose the hold
+            }
+            System.err.println("[REPLICA] the hold at " + evidence.position() + " is on record now");
+        }
         hold.tick();
     }
 

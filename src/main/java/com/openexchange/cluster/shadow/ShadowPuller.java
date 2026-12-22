@@ -290,6 +290,8 @@ public final class ShadowPuller implements AutoCloseable {
     private long nextDiscoveryNs;
     private boolean wasLeader;
     private volatile boolean running = true;
+    /** The host's own stop during a startup pull. */
+    private BooleanSupplier hostRunning = () -> true;
     private Thread thread;
 
     // the stats of the pullOnce in progress (or of the steady state)
@@ -449,7 +451,8 @@ public final class ShadowPuller implements AutoCloseable {
     /**
      * Stops the thread, stops every in-flight replication and purges its partial copy, closes the clients. With a
      * thread, the thread does that itself when it leaves its loop; a thread that does not stop within
-     * {@code period + 5 s} is left to do it (logged), never raced from the caller.
+     * {@code period + 5 s} is left to do it (logged), never raced from the caller. A connect to a source or its listing
+     * in progress ends at once and no further pull starts, so a close never waits for a source that is gone.
      */
     @Override
     public void close() {
@@ -512,9 +515,9 @@ public final class ShadowPuller implements AutoCloseable {
 
     /**
      * {@link #pullOnce(Target, long, Runnable)} that also ends as soon as {@code hostRunning} reads false (the host
-     * is stopping): checked before every pass, so a stop waits for at most the pass in progress, never for the
-     * deadline. An in-flight replication is then stopped and its partial copy purged as at the deadline, and the
-     * report is NONE with the reason STOPPED.
+     * is stopping): checked before every pass and while a source is connected or listed, so a stop waits for at most
+     * the local work of the pass in progress, never for a source or for the deadline. An in-flight replication is then
+     * stopped and its partial copy purged as at the deadline, and the report is NONE with the reason STOPPED.
      */
     public Report pullOnce(final Target target, final long deadlineNs, final Runnable eachPass,
                            final BooleanSupplier hostRunning) {
@@ -525,6 +528,7 @@ public final class ShadowPuller implements AutoCloseable {
             return new Report(Report.Kind.DISABLED, 0, 0, 0, "disabled", Set.of(), null, null);
         }
         this.target = target;
+        this.hostRunning = hostRunning;
         seenCandidates.clear();
         seenGeneses.clear();
         refusedThisCall = 0;
@@ -579,6 +583,7 @@ public final class ShadowPuller implements AutoCloseable {
             return report(lastPulled != null ? Report.Kind.VERIFIED : Report.Kind.NONE);
         } finally {
             this.target = null;
+            this.hostRunning = () -> true;
             if (catalog != null) {
                 catalog.holdUnknown(false);
             }
@@ -641,7 +646,7 @@ public final class ShadowPuller implements AutoCloseable {
             nextDiscoveryNs = now + TimeUnit.MILLISECONDS.toNanos(settings.periodMs());
             final List<Candidate> candidates = discover(startupDeadlineNs);
             for (final Candidate c : candidates) {
-                if (inflight.size() >= settings.maxInflight() || past(startupDeadlineNs)) {
+                if (inflight.size() >= settings.maxInflight() || past(startupDeadlineNs) || stopping()) {
                     break;
                 }
                 start(c, startupDeadlineNs);
@@ -652,6 +657,11 @@ public final class ShadowPuller implements AutoCloseable {
     /** True when {@code deadlineNs} is set and passed. */
     private boolean past(final Long deadlineNs) {
         return deadlineNs != null && clock.nanoTime() - deadlineNs >= 0;
+    }
+
+    /** True once this puller or its host stops: nothing more is asked of a source. */
+    private boolean stopping() {
+        return !running || !hostRunning.getAsBoolean();
     }
 
     private ShadowCatalog.Scan scanLocal(final Long deadlineNs) {
@@ -768,8 +778,8 @@ public final class ShadowPuller implements AutoCloseable {
         }
         for (int i = 0; i < sources.size(); i++) {
             final Endpoint src = sources.get(i);
-            if (past(deadlineNs)) {
-                break; // the startup deadline: no source is listed past it
+            if (past(deadlineNs) || stopping()) {
+                break; // no source is listed past the startup deadline or a stop
             }
             if (deferred != null && deferred.equals(src.text())) {
                 counters.increment(Counter.SOURCE_SKIPPED_LEADER_TOTAL);
@@ -886,9 +896,10 @@ public final class ShadowPuller implements AutoCloseable {
     }
 
     /**
-     * Lists one source; false (counted, the client closed for a reconnect) when it did not answer. The connect wait and
-     * the client's message timeout are the period, or the time left before {@code deadlineNs} when that is shorter (a
-     * client created with a longer timeout than this listing's bound is replaced first, uncounted).
+     * Lists one source; false (counted, the client closed for a reconnect) when it did not answer, or answered outside
+     * the bounds of {@link RemoteListing}. The connect wait, the client's message timeout and then the whole listing are
+     * each bounded by the period, or the time left before {@code deadlineNs} when that is shorter (a client created with
+     * a longer timeout than this listing's bound is replaced first, uncounted).
      */
     private boolean list(final Endpoint src, final List<long[]> descriptors, final List<String> channels,
                          final Long deadlineNs) {
@@ -917,7 +928,7 @@ public final class ShadowPuller implements AutoCloseable {
                 }
                 final long deadline = clock.nanoTime() + boundNs;
                 while ((r.client = r.connecting.poll()) == null) {
-                    if (clock.nanoTime() - deadline >= 0) {
+                    if (clock.nanoTime() - deadline >= 0 || stopping()) {
                         return false; // still connecting: tried again next pass
                     }
                     sleep(1);
@@ -925,23 +936,21 @@ public final class ShadowPuller implements AutoCloseable {
                 r.connecting = null;
                 r.everConnected = true;
             }
-            long from = 0;
-            while (true) {
-                final int before = descriptors.size();
-                final int n = r.client.listRecordingsForUri(from, ShadowCatalog.DEFAULT_LIST_BATCH, prefix,
-                        ShadowAlias.STREAM_ID,
-                        (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
-                         stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
-                         streamId, strippedChannel, originalChannel, sourceIdentity) -> {
-                            descriptors.add(new long[] {recordingId, startPosition, stopPosition});
-                            channels.add(originalChannel);
-                        });
-                if (n < ShadowCatalog.DEFAULT_LIST_BATCH || descriptors.size() == before) {
-                    return true;
-                }
-                from = descriptors.get(descriptors.size() - 1)[0] + 1;
-            }
+            final long listNs = clock.nanoTime();
+            final long listDeadlineNs = deadlineNs == null ? listNs + periodNs
+                    : listNs + Math.min(periodNs, deadlineNs - listNs);
+            RemoteListing.list(r.client, prefix, ShadowAlias.STREAM_ID, clock, listDeadlineNs, () -> !stopping(),
+                    (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
+                     stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
+                     streamId, strippedChannel, originalChannel, sourceIdentity) -> {
+                        descriptors.add(new long[] {recordingId, startPosition, stopPosition});
+                        channels.add(originalChannel);
+                    });
+            return true;
         } catch (final RuntimeException unreachable) {
+            if (stopping()) {
+                return false; // the stop ended the listing: the clients close with the puller
+            }
             counters.increment(Counter.SOURCE_UNREACHABLE_TOTAL);
             System.err.println("[SHADOW-PULL] source " + src.text() + " did not answer its listing: " + unreachable);
             CloseHelper.quietCloseAll(r.connecting, r.client);

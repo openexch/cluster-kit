@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.63-runtime.20261221.backupqueryproof</version>
+    <version>0.1.67-runtime.20261222.closewithoutpeers</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

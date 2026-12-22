@@ -101,8 +101,7 @@ public final class BackupEvents implements ClusterBackupEventsListener {
             authRejected++;
             authRejectedSinceResponse = true;
             System.err.println("[REPLICA-BACKUP] AUTHENTICATION_REJECTED by a member (#" + authRejected + "): " + text
-                    + " (a REPLICA credential missing from the members' key table, a wrong backup proof, or a second"
-                    + " backup query inside a member's backup window)");
+                    + " (a REPLICA credential missing from the members' key table, or a wrong backup proof)");
         } else if (ex instanceof ArchiveException || text.contains(LIVE_LOG_REPLAY_FAILED)) {
             // the supplier's archive refused or failed the bounded replay: Aeron 1.53.1 and 1.54.3 wrap that refusal
             // in a ClusterException "Live log replay failed ..." (CBA:869, CBA:909-913), not an ArchiveException

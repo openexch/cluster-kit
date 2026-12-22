@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>An oracle mismatch HOLDS instead ({@code host.hold}): the endpoint, the metrics, the housekeeping thread and the
  * Aeron error handler stay up (driver loss still halts at once), the process exits on the operator's stop (143), on
  * driver loss (1) or when {@code REPLICA_MISMATCH_HOLD_MS} elapses (1). The mismatch dump dir is created and checked
- * writable before anything is launched ({@code REPLICA_MISMATCH_DIR is not writable: <path>}).</p>
+ * writable before anything is launched ({@code the mismatch directory is not writable: <path>}).</p>
  */
 public final class ReplicaProcess implements AutoCloseable {
 
@@ -185,9 +185,6 @@ public final class ReplicaProcess implements AutoCloseable {
         activity = new ReplicaActivity(cfg.activityCapacity(), org.agrona.concurrent.HighResolutionClock::epochMicros,
                 System.out::println);
         MismatchDump.requireWritable(cfg.mismatchDir()); // before any Aeron component
-        for (final String line : ReplicaContexts.windowWarnings(cfg)) {
-            System.err.println("[REPLICA] " + line);
-        }
         final boolean external = cfg.driverMode == ReplicaConfig.DriverMode.EXTERNAL;
         final ReplayImageWait.MapFailures replayMapFailures = new ReplayImageWait.MapFailures();
         final ErrorHandler errorHandler = t -> {

@@ -48,7 +48,17 @@ public final class ArchiveLossAck {
             }
             final StringBuilder at = new StringBuilder();
             final StringBuilder ends = new StringBuilder();
+            final StringBuilder missing = new StringBuilder();
             for (final String cut : cuts) {
+                if ("1".equals(ArchiveBoot.token(cut, "no_segment_file"))) {
+                    missing.append(missing.length() == 0 ? "" : "; ").append("recording ")
+                            .append(ArchiveBoot.token(cut, "recording")).append(" has no segment file");
+                    final String recorded = ArchiveBoot.token(cut, "recorded_position");
+                    if (recorded != null) {
+                        missing.append(" (the recording log holds position ").append(recorded).append(')');
+                    }
+                    continue;
+                }
                 final String c = ArchiveBoot.token(cut, "cut_position");
                 if (c != null) {
                     at.append(at.length() == 0 ? "" : ", ").append(c);
@@ -56,11 +66,21 @@ public final class ArchiveLossAck {
                     ends.append(ends.length() == 0 ? "" : ", ").append(ArchiveBoot.token(cut, "end_position"));
                 }
             }
+            if (at.length() == 0 && ends.length() == 0) {
+                return "started with possible loss of acknowledged data; " + missing;
+            }
             return "rejoined after host restart with possible loss of acknowledged data;"
                     + (at.length() > 0 ? " cut at " + at : "")
                     + (at.length() > 0 && ends.length() > 0 ? ";" : "")
-                    + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "");
+                    + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "")
+                    + (missing.length() > 0 ? "; " + missing : "");
         }
+    }
+
+    /** Whether the flag names a cut of the member's log after a host restart (and not another possible loss). */
+    static boolean logCut(final Status status) {
+        return status.cuts().stream().anyMatch(cut -> ArchiveBoot.token(cut, "cut_position") != null
+                && "log".equals(ArchiveBoot.token(cut, "kind")));
     }
 
     public static Path pendingFile(final File archiveDir) {

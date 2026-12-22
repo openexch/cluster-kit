@@ -193,16 +193,20 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
             archive = AeronArchive.connect(archiveContext.clone().aeron(aeron).ownsAeronClient(false));
         }
         if (housekeeping == null && !build()) {
+            if (follower.heldOnRecord()) {
+                trimRetrievedSets(); // may never know a genesis; the pins alone decide what stays
+            }
             return;
         }
         housekeeping.poll();
         final ShadowCatalog.Scan scan = housekeeping.scan();
         sweepCrashedWrites(scan);
         newestVerifiedPosition = newestVerified(scan);
-        final String gate = purgeGate(follower.bootstrapDone(), follower.clusterChecked(), follower.fenced());
+        final String waits = purgeGate(follower.bootstrapDone(), follower.clusterChecked(), follower.fenced());
+        final String gate = waits == null && follower.holding() ? "held on an oracle mismatch on record" : waits;
         if (gate != null) {
             refusedOnce("[REPLICA-HK] the log purge and the orphan purge wait: " + gate);
-            if (follower.holding()) {
+            if (follower.holding() && !follower.heldOnRecord()) {
                 // the hold freezes the log purge only: orphans are not an input of the disagreement
                 findOrphansAboveL();
                 purgeOrphans();
@@ -212,8 +216,15 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
             findOrphansAboveL();
             purgeOrphans();
         }
+        trimRetrievedSets();
+        reportCounters();
+    }
+
+    private void trimRetrievedSets() {
+        final Set<Long> pinned = pinned();
         final RetrievedSetTrim.Pass t = trim.apply(cfg.clusterDir(), archive,
-                !cfg.off.contains(ReplicaNegativeControl.SET_TRIM_OFF), pinned());
+                pinned != null && !cfg.off.contains(ReplicaNegativeControl.SET_TRIM_OFF),
+                pinned == null ? Set.of() : pinned);
         retrievedSets = t.setsPresent();
         retrievedBytes = t.bytesPresent();
         if (t.setsPurged() > 0) {
@@ -222,7 +233,6 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
                             + t.purgedRecordings() + "); kept " + t.setsPresent() + " at " + t.keptPositions()
                             + " (REPLICA_RETRIEVED_SETS_KEEP=" + cfg.retrievedSetsKeep + ")");
         }
-        reportCounters();
     }
 
     private boolean build() {
@@ -265,24 +275,32 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         crashedWrites.sweep(scan, follower.firstProducerSeq(), retention);
     }
 
-    /** The retrieved set an oracle mismatch disagreed with: never trimmed while the replica holds it. */
+    /**
+     * The retrieved sets an oracle mismatch disagreed with, latched now or on record: never trimmed while the replica
+     * holds them. Null when the record names no position: then nothing is trimmed.
+     */
     private Set<Long> pinned() {
-        final long p = follower.mismatchPosition();
-        if (p < 0 || cfg.off.contains(ReplicaNegativeControl.MISMATCH_PIN_OFF)) {
+        if (cfg.off.contains(ReplicaNegativeControl.MISMATCH_PIN_OFF)) {
             return Set.of();
+        }
+        final Set<Long> pinned = follower.pinnedPositions();
+        final long p = follower.mismatchPosition();
+        if (pinned == null || p < 0) {
+            return pinned;
         }
         if (pinnedLogged != p) {
             pinnedLogged = p;
             System.err.println("[REPLICA-HK] CRITICAL: the retrieved member set at " + p + " is pinned (the oracle"
                     + " disagreed with it); the log purge is frozen at " + logPurgePosition);
         }
-        return Set.of(p);
+        return pinned;
     }
 
     /** The bootstrap's orphans, once bootstrap is done and the follower is not fenced (or holds a mismatch). */
     private void purgeOrphans() {
         final java.util.Collection<Long> candidates = follower.orphanRecordings();
-        if (candidates.isEmpty() || !follower.holding() && purgeGate(follower.bootstrapDone(),
+        if (candidates.isEmpty() || follower.heldOnRecord()
+                || !follower.holding() && purgeGate(follower.bootstrapDone(),
                 follower.clusterChecked(), follower.fenced()) != null) {
             return;
         }

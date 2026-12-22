@@ -243,18 +243,61 @@ A byte mismatch is never adjudicated by the replica. It latches
 applying and writing, reads 503 with the readiness field `recovery=fenced:oracle mismatch at <P>: <detail>`, and
 keeps `/metrics`, the housekeeping thread and the evidence:
 
-- `REPLICA_MISMATCH_DIR/<P>/` (default `BASE_DIR/mismatch`): `replica.image`,
-  `member.image`, `report.txt` (positions, term, both geneses, lengths, first
-  differing byte, both SHA-256 digests, the member copy's recording id). Plain
-  files, never recordings. A dump I/O failure sets
-  `shadow_oracle_dump_incomplete 1` and never changes the hold.
+- `BASE_DIR/mismatch/<P>/`: `replica.image`, `member.image`, `report.txt`
+  (positions, term, both geneses, lengths, first differing byte, both SHA-256
+  digests, the member copy's recording id). Plain files, never recordings. A dump
+  I/O failure sets `shadow_oracle_dump_incomplete 1` and never changes the hold.
 - The retrieved set at P is pinned (never trimmed; `shadow_retrieved_sets` may
   read K+1) and the log purge of L is frozen, so an offline replay from the
   previous VERIFIED shadow to P stays possible.
 
+The hold survives a restart. The replica reads `BASE_DIR/mismatch` when it
+starts: every directory `<P>/` is a mismatch on record until it holds both a
+complete `report.txt` and `resolved.txt`. With one on record the replica is held
+from the start, before its first housekeeping pass:
+
+- `/ready` is 503 from the first probe on, with
+  `held: oracle mismatch at <P> on record in <dir>`;
+  `shadow_oracle_mismatch_latched` is 1 and `shadow_oracle_mismatch_position` is P.
+- The retrieved set at P stays pinned, other sets are trimmed to
+  `REPLICA_RETRIEVED_SETS_KEEP`. The log purge and the orphan purge stay frozen.
+- It restores from a shadow below P (or replays from genesis when it has none
+  and L starts at 0), applies up to P and compares there with the disputed copy:
+  the recording and the SHA-256 that `report.txt` names. Another copy at P,
+  retrieved later, is not compared. Until then no shadow is written, no other
+  ALIGNED is compared, no re-bootstrap is taken and `REPLICA_VERIFY_WAIT_MS`
+  does not run.
+- The same difference latches the hold again (the report gains a
+  `re-latched at` line). A compare that cannot run holds too, and the reason says
+  why: the report is missing, torn or unreadable, the disputed copy is gone, holds
+  other bytes or does not open, no shadow below P restores, the log has no
+  snapshot action at P. It never goes on to the next ALIGNED.
+- A mismatch directory that cannot be listed, or a directory in it whose name is
+  no position (`lost+found` aside), holds the replica without a position: nothing
+  is applied, written or trimmed. Plain files next to the `<P>/` directories are
+  ignored.
+
+One thing settles a mismatch: the compare with the disputed copy ran again and
+matched. The replica then writes `<P>/resolved.txt` and keeps the dump. A settled
+mismatch has no effect on later starts; a new one at the same P replaces the dump
+and opens the record again.
+
+A wipe of `BASE_DIR` takes the records with it. When only the archive is wiped or
+lost and the record is left, the replica stays held. That hold, and every other
+one whose compare cannot run, ends only when an operator stops the replica, moves
+`<P>/` out of `BASE_DIR/mismatch` and starts it again.
+
+When the record itself cannot be written (a full or read-only disk), the replica
+holds, writes it again on every housekeeping pass, and does not exit:
+`REPLICA_MISMATCH_HOLD_MS` counts for nothing until the record is on disk. Until
+then `/ready` says what is missing (`the hold is not on record` or `the report of
+the hold is not written`) and `do not restart this replica`.
+
+`REPLICA_MISMATCH_HOLD_MS` and `shadow_oracle_hold_ms` count from the moment the
+hold latches in this process.
+
 Runbook: read `/metrics`, copy the dump, adjudicate offline (replay the captured
-log with `LogSpliceRunner`), then stop and wipe or keep. A restart re-latches at
-the same P (the report gains a `re-latched at` line); it is harmless and useless.
+log with `LogSpliceRunner`), then stop and wipe or keep.
 
 Freshness: STANDBY and LOCAL are written only while the newest member snapshot
 the backup named or retrieved is at or below the last EQUAL position; otherwise
@@ -275,7 +318,6 @@ replica `/metrics` and subtracted:
 | Setting | Default | Range |
 |---|---|---|
 | `REPLICA_MISMATCH_HOLD_MS` | 0 (hold until stopped) | 0..604800000 |
-| `REPLICA_MISMATCH_DIR` | `BASE_DIR/mismatch` | a writable path, checked at boot |
 | `REPLICA_MISMATCH_DUMP_MAX_MB` | 2048 (per image file; 0 writes the report only) | 0..16384 |
 | `REPLICA_FENCE_PURGE_WAIT_MS` | 30000 | 1000..600000 |
 | `REPLICA_MEMBER_CADENCE_MS` | 0 (not checked) | 0..86400000; when set, `REPLICA_READY_SHADOW_AGE_MS` must cover it plus `REPLICA_VERIFY_WAIT_MS` |

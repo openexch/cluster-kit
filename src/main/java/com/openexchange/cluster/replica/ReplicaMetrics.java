@@ -162,7 +162,7 @@ public final class ReplicaMetrics {
         line(sb, "shadow_oracle_other_genesis_total", trust == null ? 0 : trust.otherGenesisTotal());
         line(sb, "shadow_oracle_pre_adopt_total", trust == null ? 0 : trust.preAdoptTotal());
         line(sb, "shadow_oracle_stale_named_total", trust == null ? 0 : trust.staleNamedTotal());
-        line(sb, "shadow_oracle_mismatch_position", trust == null ? -1 : trust.mismatchAt());
+        line(sb, "shadow_oracle_mismatch_position", follower.mismatchPosition());
         line(sb, "shadow_oracle_mismatch_latched", follower.holding() ? 1 : 0);
         line(sb, "shadow_oracle_hold_ms", follower.heldMs());
         line(sb, "shadow_oracle_dump_incomplete", follower.dumpIncomplete() ? 1 : 0);
@@ -265,7 +265,7 @@ public final class ReplicaMetrics {
                 .append(",\"verifiedPosition\":").append(trust == null ? -1 : trust.verifiedAt())
                 .append(",\"matchTotal\":").append(trust == null ? 0 : trust.equalTotal())
                 .append(",\"mismatchTotal\":").append(trust == null ? 0 : trust.mismatchTotal())
-                .append(",\"mismatchPosition\":").append(trust == null ? -1 : trust.mismatchAt())
+                .append(",\"mismatchPosition\":").append(follower.mismatchPosition())
                 .append(",\"held\":").append(p != null && p.holding())
                 .append(",\"lastVerdict\":");
         ReplicaActivity.string(sb, p == null ? null : p.lastVerdict());

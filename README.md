@@ -676,6 +676,20 @@ the start is refused with a named reason (exit 78, one
    journal whose continuity the engine has not shown, damage that is not a lost
    write, or a catalog stop older than the data on disk is refused instead. At
    level 1 or 2 only the one unforced block may be cut, without a flag.
+8. A member's log whose data on disk ends below what is known to have been recorded
+   is refused, on a process restart and after a host restart at every level: below
+   the last term base or the newest snapshot of the recording log, or below the
+   stop position of a cleanly stopped log. The reason is `LOG_DATA_MISSING`; after a
+   host restart at level 0 an active log keeps the reasons of item 7.
+9. Any other active recording without a segment file is flagged and the archive
+   starts: Aeron creates the first segment file before the first frame, so the
+   recording either stopped in that moment or lost its files, and the archive
+   cannot tell which. On a process restart and at levels 1 and 2 the entry carries
+   `no_segment_file=1`, with `recorded_position` where the recording log holds a
+   higher one; after a host restart at level 0 it is the entry of item 7, with its
+   `end_position`. Not flagged, only logged: a snapshot recording without a frame
+   that no recording log entry names (an unfinished snapshot), and files that this
+   boot's own interrupted cut deleted: that cut is finished under its own entry.
 
 Never run `ArchiveTool verify` on a member's archive: after a cut at a segment
 base it reports the stop as an invariant violation and marks the recording
@@ -687,8 +701,9 @@ the lock), calls `verifyAfterLaunch` once the archive runs, adds
 `TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
 and passes its archive directory to `EngineLifecycle.watchQuorum(context,
 archiveDir, peerArchiveCredentials)` so the catch-up watchdog exits 78
-(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START`) instead of 1 when a member that cut
-its log can no longer catch up.
+instead of 1 when a member with a pending loss flag can no longer catch up
+(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
+`FLAGGED_LOSS_BELOW_LEADER_LOG_START`).
 
 ## License
 

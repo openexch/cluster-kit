@@ -142,6 +142,36 @@ public class CatchupWatchdogTest {
         }
     }
 
+    /** A flag that names no cut of the log: exit 78 as well, without the claim that the member cut its log. */
+    @Test
+    public void belowTheLeadersLogStartWithAnotherFlaggedLossNamesThatLoss() throws Exception {
+        for (final String loss : List.of("recording=0 kind=log end_position=0 no_segment_file=1 recorded_position=512",
+                "recording=3 kind=money_journal cut_position=64 previous_end=96 bytes_removed=32")) {
+            final java.io.File dir = java.nio.file.Files.createTempDirectory("catchup-other-loss-").toFile();
+            logs.clear();
+            halts.clear();
+            try {
+                ArchiveLossAck.raise(dir, loss);
+                final EngineLifecycle lf = lifecycle();
+                final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+                        () -> ArchiveLossAck.status(dir));
+                for (int i = 0; i < 3; i++) {
+                    failedAttempt(w);
+                }
+                final List<String> critical = logs.stream().filter(l -> l.contains("CRITICAL")).toList();
+                assertEquals(logs.toString(), 1, critical.size());
+                assertTrue(critical.get(0), critical.get(0).contains("with a possible loss flagged on this member (")
+                        && critical.get(0).contains("reason=FLAGGED_LOSS_BELOW_LEADER_LOG_START")
+                        && !critical.get(0).contains("cut its log"));
+                lf.awaitStop();
+                lf.finish();
+                assertEquals(List.of(78), halts);
+            } finally {
+                org.agrona.IoUtil.delete(dir, true);
+            }
+        }
+    }
+
     /** Without a pending flag (acknowledged, or never raised) the exit stays 1. */
     @Test
     public void anAcknowledgedFlagLeavesTheExitAtOne() throws Exception {

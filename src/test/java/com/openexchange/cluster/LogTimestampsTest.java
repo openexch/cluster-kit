@@ -278,6 +278,132 @@ public class LogTimestampsTest {
         assertEquals("[TAG] größe 価格 ✓", lines()[0].substring(LogTimestamps.LENGTH + 1));
     }
 
+    /** What the journal's stream gets for {@code printed}, one print. */
+    private static String journaled(final String printed) {
+        final ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        LogTimestamps.starting(new PrintStream(sink, true, StandardCharsets.UTF_8), LogTimestamps.Mode.PRIORITY)
+            .print(printed);
+        return sink.toString(StandardCharsets.UTF_8);
+    }
+
+    private static void assertJournaled(final String expected, final String line) {
+        assertEquals(expected + "\n", journaled(line + "\n"));
+    }
+
+    @Test
+    public void inTheJournalALineStartsWithThePriorityOfItsLevel() {
+        assertJournaled("<6>AeronCluster - started", "[INFO ] AeronCluster - started");
+        assertJournaled("<4>AeronCluster - slow", "[WARN ] AeronCluster - slow");
+        assertJournaled("<3>AeronCluster - Aeron error #1", "[ERROR] AeronCluster - Aeron error #1");
+        assertJournaled("<7>AeronCluster - detail", "[DEBUG] AeronCluster - detail");
+        assertJournaled("<2>[RETENTION] CRITICAL: held", "[RETENTION] CRITICAL: held");
+        assertJournaled("<2>[shadow restore] CRITICAL: conflict", "[shadow restore] CRITICAL: conflict");
+        assertJournaled("<2>[ENGINE-CONFIG] CRITICAL (restore): x", "[ENGINE-CONFIG] CRITICAL (restore): x");
+        assertJournaled("<4>[CADENCE] both are set", "[CADENCE] WARNING: both are set");
+        assertJournaled("<4>[A] [B] both", "[A] [B] WARN: both");
+        assertJournaled("<2>CRITICAL: egress full", "CRITICAL: egress full");
+        assertJournaled("<2>CRITICAL order journal hole", "CRITICAL order journal hole");
+        assertJournaled("<2>FATAL replica: fenced", "FATAL replica: fenced");
+        assertJournaled("<2>FATAL: refused to start", "FATAL: refused to start");
+        assertJournaled("<4>Match limit reached", "WARNING: Match limit reached");
+        assertJournaled("<4>cannot write", "WARN: cannot write");
+        assertJournaled("<3>dropped bid", "ERROR: dropped bid");
+        assertJournaled("<3>order journal tail unreadable", "ERROR order journal tail unreadable");
+        assertJournaled("<6>[PRUNE] watching", "[PRUNE] watching");
+        assertJournaled("<6>plain text", "plain text");
+    }
+
+    @Test
+    public void inTheJournalAComponentNameMayStandBeforeTheLevel() {
+        assertJournaled("<2>SERVICE CRITICAL: did not start", "SERVICE CRITICAL: did not start");
+        assertJournaled("<4>BACKUP slow", "BACKUP WARNING: slow");
+        assertJournaled("<2>Match Engine node FATAL (exit 4): agent x", "Match Engine node FATAL (exit 4): agent x");
+    }
+
+    @Test
+    public void inTheJournalALevelWordDeeperInTheLineIsText() {
+        assertJournaled("<6>[TAG] the last CRITICAL: line", "[TAG] the last CRITICAL: line");
+        assertJournaled("<6>SERVICE onStart: ERROR: x", "SERVICE onStart: ERROR: x");
+        assertJournaled("<6>an ERROR: in lower case text", "an ERROR: in lower case text");
+        assertJournaled("<6>ERRORS: 3", "ERRORS: 3");
+        assertJournaled("<6>[ERROR handler] ready", "[ERROR handler] ready");
+        assertJournaled("<6>[ERROR]x", "[ERROR]x");
+        assertJournaled("<3>Name - CRITICAL: x", "[ERROR] Name - CRITICAL: x");
+        assertJournaled("<4>WARNING:", "WARNING:");
+    }
+
+    @Test
+    public void inTheJournalALinesOwnTimeIsTakenOff() {
+        assertJournaled("<4>AeronCluster - slow", "2026-11-27T11:44:31.654Z [WARN ] AeronCluster - slow");
+        assertJournaled("<6>text", "2026-11-27T11:44:31.654Z text");
+    }
+
+    @Test
+    public void inTheJournalAContinuationHasThePriorityOfItsHeadAndAnEmptyLineStaysEmpty() {
+        assertEquals("<3>Name - failed\n<3>\tat a.b(C.java:1)\n<3>Suppressed: s\n<3>Caused by: ERROR: x\n\n<3>  more\n"
+            + "<6>[NEXT] head\n<6>\tdetail\n",
+            journaled("[ERROR] Name - failed\n\tat a.b(C.java:1)\nSuppressed: s\nCaused by: ERROR: x\n\n  more\n"
+                + "[NEXT] head\n\tdetail\n"));
+    }
+
+    @Test
+    public void inTheJournalOutAndErrKeepTheirOwnPriority() {
+        final ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        final PrintStream below = new PrintStream(sink, true, StandardCharsets.UTF_8);
+        final PrintStream o = LogTimestamps.starting(below, LogTimestamps.Mode.PRIORITY);
+        final PrintStream e = LogTimestamps.starting(below, LogTimestamps.Mode.PRIORITY);
+        e.print("[ERROR] Name - failed\n");
+        o.print("[TAG] fine\n");
+        e.print("\tat a.b(C.java:1)\n");
+        assertEquals("<3>Name - failed\n<6>[TAG] fine\n<3>\tat a.b(C.java:1)\n", sink.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void inTheJournalALineIsOneWriteAndALongLineHasOnePriority() {
+        final java.util.List<String> writes = new java.util.ArrayList<>();
+        final PrintStream o = LogTimestamps.starting(new PrintStream(new java.io.OutputStream() {
+            @Override
+            public void write(final int b) {
+                writes.add(String.valueOf((char) b));
+            }
+
+            @Override
+            public void write(final byte[] b, final int off, final int len) {
+                writes.add(new String(b, off, len, StandardCharsets.UTF_8));
+            }
+        }, true, StandardCharsets.UTF_8), LogTimestamps.Mode.PRIORITY);
+        o.print("[CADENCE] WARN");
+        o.print("ING: in ");
+        o.println("parts");
+        assertEquals(java.util.List.of("<4>[CADENCE] in parts\n"), writes);
+        writes.clear();
+        final String text = "x".repeat(3 * LogTimestamps.LINE_BUFFER + 17);
+        o.println("[LONG] WARNING: " + text);
+        assertEquals("<4>[LONG] " + text + "\n", String.join("", writes));
+        assertEquals(4, writes.size());
+    }
+
+    /** The variable alone is not enough: it must name the stream itself, by device and inode. */
+    @Test
+    public void aStreamIsTheJournalOnlyWhenTheVariableNamesIt() throws Exception {
+        final java.nio.file.Path stream = java.nio.file.Files.createTempFile("log-stream-", "");
+        final java.nio.file.Path other = java.nio.file.Files.createTempFile("log-stream-", "");
+        final java.nio.file.Path gone = stream.resolveSibling(stream.getFileName() + "-gone");
+        try {
+            final String name = java.nio.file.Files.getAttribute(stream, "unix:dev") + ":"
+                + java.nio.file.Files.getAttribute(stream, "unix:ino");
+            assertTrue(LogTimestamps.isJournal(name, stream));
+            assertFalse("inherited, but the stream goes elsewhere", LogTimestamps.isJournal(name, other));
+            assertFalse("not set", LogTimestamps.isJournal(null, stream));
+            assertFalse("empty", LogTimestamps.isJournal("", stream));
+            assertFalse("not of the form", LogTimestamps.isJournal("journal", stream));
+            assertFalse("a stream that cannot be looked at", LogTimestamps.isJournal(name, gone));
+        } finally {
+            java.nio.file.Files.delete(stream);
+            java.nio.file.Files.delete(other);
+        }
+    }
+
     @Test
     public void installWrapsBothStreamsOnce() {
         final PrintStream savedOut = System.out;

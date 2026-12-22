@@ -306,6 +306,11 @@ final class FloorRig implements AutoCloseable {
         return ArchiveHousekeeping.purgeBelow(clusterDir, archive(), floor.getAsLong());
     }
 
+    /** A purge pass with the watermark given. */
+    ArchiveHousekeeping.Result purgeBelow(final long watermark) {
+        return ArchiveHousekeeping.purgeBelow(clusterDir, archive(), watermark);
+    }
+
     @Override
     public void close() {
         rig.close();

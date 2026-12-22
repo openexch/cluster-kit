@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.ArchiveHousekeeping;
 import com.openexchange.cluster.shadow.ShadowCatalog.Answer;
 import com.openexchange.cluster.shadow.ShadowCatalog.Scan;
 import com.openexchange.cluster.shadow.ShadowEntry.State;
@@ -57,6 +58,25 @@ public class ShadowFloorPrunerTest {
             assertEquals("no shadow: the log stays whole", 0, r.logStart());
             assertEquals(P_CM, r.hk.get(ShadowHousekeeping.Counter.FLOOR_LAG_BYTES));
             ShadowRig.green("11.7 no shadow -> floor 0, log start 0");
+        }
+    }
+
+    /** A watermark below the log's start purges nothing, and the result says where the log really starts. */
+    @Test
+    public void aWatermarkBelowTheLogStartReportsTheStartTheLogHas() {
+        try (FloorRig r = new FloorRig()) {
+            final ArchiveHousekeeping.Result purged = r.purgeBelow(Long.MAX_VALUE);
+            final long start = r.logStart();
+            assertTrue("the log starts above 0: " + start, start > 0);
+            assertEquals(start, purged.newStartPosition);
+            assertEquals(start, purged.logBytesReclaimed);
+
+            final ArchiveHousekeeping.Result held = r.purgeBelow(0);
+            assertEquals(start, r.logStart());
+            assertEquals(start, held.previousStartPosition);
+            assertEquals(start, held.newStartPosition);
+            assertEquals(0, held.logBytesReclaimed);
+            assertEquals(0, held.segmentsPurged);
         }
     }
 

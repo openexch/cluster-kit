@@ -576,11 +576,24 @@ The counters are read once a second on the object's own daemon thread
 thread: one volatile read per source (14, and two per archive agent) and no
 allocation.
 
-### Log line times
+### The start of a log line
 
 `LogTimestamps.install()`, called first in a process's `main`, wraps
-`System.out` and `System.err` so every line starts with its time in ISO-8601
-UTC with milliseconds: `2026-11-27T11:44:31.654Z [SNAPSHOT] ...`. A line that
+`System.out` and `System.err`. What a line starts with is decided for each of
+the two streams on its own.
+
+A stream that goes to the systemd journal (`JOURNAL_STREAM` names the device
+and inode of the stream itself; the variable alone is not enough, a child
+inherits it): the line starts with its priority, `<4>[CADENCE] ...`, which
+systemd takes off and stores. The time is not written, the journal has it. The
+priority comes from the level at the start of the line, after its own time and
+its tags: `CRITICAL` and `FATAL` 2, `ERROR` 3, `WARN` and `WARNING` 4, `INFO`
+6, `DEBUG` 7, none 6. `CRITICAL` and `FATAL` stay in the text, the other words
+go. A continuation line gets the priority of the line above it.
+
+Any other stream (a terminal, a file, a container's log): every line starts
+with its time in ISO-8601 UTC with milliseconds:
+`2026-11-27T11:44:31.654Z [SNAPSHOT] ...`. A line that
 already starts with a time in that format (a logger that stamps its own lines
 with `LogTimestamps.now()`), a continuation line (it starts with a tab, a
 space, `Caused by: ` or `Suppressed: `) and an empty line are left as they

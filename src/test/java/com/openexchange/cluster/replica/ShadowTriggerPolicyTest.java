@@ -3,8 +3,8 @@ package com.openexchange.cluster.replica;
 
 import com.openexchange.cluster.log.LogCursor;
 import com.openexchange.cluster.shadow.ShadowHeader;
-import com.openexchange.cluster.shadow.ShadowIdentitySource;
 import com.openexchange.cluster.shadow.ShadowImageBuffer;
+import com.openexchange.cluster.shadow.ShadowIdentitySource;
 import com.openexchange.cluster.shadow.ShadowKind;
 import com.openexchange.cluster.shadow.ShadowWriter;
 import com.openexchange.cluster.shadow.ShadowWriterThread;
@@ -90,7 +90,7 @@ public class ShadowTriggerPolicyTest {
     };
 
     ShadowTriggerPolicy policy(final Set<ReplicaNegativeControl> off) {
-        final ShadowImageBuffer image = new ShadowImageBuffer(new UnsafeBuffer(new byte[ShadowHeader.LENGTH + 1024]));
+        final ShadowImageBuffer image = new ShadowImageBuffer(new UnsafeBuffer(new byte[ShadowImageBuffer.OVERHEAD + 1024]));
         final ShadowTriggerPolicy p = new ShadowTriggerPolicy(image, ShadowHeader.ENGINE_TEST, () -> cursor,
                 new ShadowIdentitySource() {
                     @Override
@@ -340,7 +340,7 @@ public class ShadowTriggerPolicyTest {
      */
     @Test
     public void aWrappedOverflowFencesWithTheBufferText() {
-        final ShadowImageBuffer image = new ShadowImageBuffer(new UnsafeBuffer(new byte[ShadowHeader.LENGTH + 1024]));
+        final ShadowImageBuffer image = new ShadowImageBuffer(new UnsafeBuffer(new byte[ShadowImageBuffer.OVERHEAD + 1024]));
         final ShadowTriggerPolicy p = new ShadowTriggerPolicy(image, ShadowHeader.ENGINE_TEST, () -> cursor,
                 new ShadowIdentitySource() {
                     @Override

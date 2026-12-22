@@ -7,12 +7,16 @@ import org.agrona.concurrent.UnsafeBuffer;
 import java.util.Objects;
 
 /**
- * One host-owned buffer (off-heap, reused, sized by the host) with a {@value ShadowHeader#LENGTH}-byte header slot in
- * front: the host calls {@code container.serialize(image.payloadView())}, so the image lands behind the
- * slot with no copy, then {@link #setPayloadLength}. Ownership: the writer's from {@code write} entry until the result
+ * One host-owned buffer (off-heap, reused, sized by the host: the largest engine image plus {@link #OVERHEAD}) with
+ * the header slot and the {@link ShadowImageBlock} slot in front, both filled by the writer: the host calls
+ * {@code container.serialize(image.payloadView())}, so the engine image lands behind the slots with no copy, then
+ * {@link #setPayloadLength}. Ownership: the writer's from {@code write} entry until the result
  * (or the thread wrapper's listener callback).
  */
 public final class ShadowImageBuffer {
+
+    /** The bytes in front of the engine image: the header slot and the block slot. */
+    public static final int OVERHEAD = ShadowHeader.LENGTH + ShadowImageBlock.LENGTH;
 
     private final MutableDirectBuffer buffer;
     private final UnsafeBuffer payload;
@@ -20,18 +24,19 @@ public final class ShadowImageBuffer {
 
     public ShadowImageBuffer(final MutableDirectBuffer buffer) {
         this.buffer = Objects.requireNonNull(buffer, "buffer");
-        if (buffer.capacity() <= ShadowHeader.LENGTH) {
+        if (buffer.capacity() <= OVERHEAD) {
             throw new IllegalArgumentException("buffer capacity " + buffer.capacity() + " leaves no payload room");
         }
-        this.payload = new UnsafeBuffer(buffer, ShadowHeader.LENGTH, buffer.capacity() - ShadowHeader.LENGTH);
+        this.payload = new UnsafeBuffer(buffer, OVERHEAD, buffer.capacity() - OVERHEAD);
     }
 
-    /** The whole buffer: header slot at 0, payload at {@value ShadowHeader#LENGTH}. */
+    /** The whole buffer: header slot at 0, block at {@value ShadowHeader#LENGTH}, engine image at
+     * {@link #OVERHEAD}. */
     public MutableDirectBuffer buffer() {
         return buffer;
     }
 
-    /** {@code [128, capacity)}: hand this to {@code serialize}. */
+    /** The engine image, {@code [OVERHEAD, capacity)}: hand this to {@code serialize}. */
     public UnsafeBuffer payloadView() {
         return payload;
     }

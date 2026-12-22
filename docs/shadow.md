@@ -14,7 +14,8 @@ use `ShadowAlias.REPLAY_STREAM_ID` (4302).
 
 ```
 message 0     ShadowHeader, 128 B (one 160 B frame), CRC32C over [0, 124)
-message 1..n  the engine's enveloped image, chunks of publication.maxMessageLength() for T
+message 1..n  the payload: ShadowImageBlock, 80 B, then the engine's enveloped image, in chunks of
+              publication.maxMessageLength() for T
 message n+1   ShadowTrailer, 64 B (one 96 B frame), offered only after every chunk is recorded
 ```
 
@@ -28,12 +29,32 @@ recommended value. Every replay of a shadow, on every host, uses the
 recording's term length.
 
 **Payload digest.** The header and trailer carry `payloadDigest`: the first 8
-bytes of SHA-256 over the payload bytes as stored, the engine envelope included.
+bytes of SHA-256 over the payload bytes as stored, the image block and the
+engine envelope included.
 Content agreement, the deep read and the loader compare this digest. It is never
 a CRC32C: an engine image that ends with the CRC32C of what precedes it has the
 same CRC32C for every image of one length (the CRC residue), so a CRC cannot
 tell two self-consistent states apart. CRC32C guards only the header and trailer
 bytes.
+
+**Image block.** The first 80 bytes of the payload say what the image is an
+image of: engine, cluster, genesis, log position, term, term base, cluster time,
+journal flag and seq, image length. The writer seals them with the image; every
+full read (deep read and loader) compares them with the header field by field,
+before a host sees the image. A difference is refused as
+`IMAGE_LABEL_MISMATCH(<field>): header <a>, image <b>`: the copy is CORRUPT, the
+loader answers `LABEL_MISMATCH`, `shadow_image_label_mismatch_total` counts it.
+The block holds no producer, seq or kind: those belong to one copy, and two
+producers of one position must have one digest.
+
+The digest has no key. The block ties a label to its image; it does not prove
+who wrote the recording. A host that writes a whole consistent recording of its
+own, block included, is believed.
+
+**Version.** Header version 2. There is no reader for another version: such a
+recording is listed as HEADER_INVALID with the reason
+`HEADER_VERSION_UNSUPPORTED`, counted by the gauge
+`shadow_catalog_version_unsupported`, and never offered to a restore.
 
 ## States
 
@@ -65,7 +86,7 @@ FOREIGN, CONFLICT, COMPLETE, VERIFIED, CORRUPT.
    answers UNKNOWN (`-1`). Do not raise the floor on UNKNOWN.
 3. **Restore order.** Follow these steps, in this order. All of them are
    mandatory.
-   1. `ShadowImageLoader.load` (full read, payload digest).
+   1. `ShadowImageLoader.load` (full read, payload digest, image block).
    2. `ShadowIdentity.check` under the host's policy. STRICT is the default.
       ALLOW_UNVERIFIED_HISTORY also accepts HISTORY_UNVERIFIED.
       BOOTSTRAP_ADOPT is for replica bootstrap only.
@@ -124,9 +145,22 @@ capture fails: the snapshot holds nothing to restore).
 - `SHADOW_ANCHOR_RULE` `two-producers` (default) or `any-verified` (CRITICAL
   at boot): under `two-producers` only an ALIGNED shadow whose payload digest
   two distinct producers wrote anchors a purge below `P_cm`. Two copies of one
-  producer are one witness. One producer's shadow still restores and can be the
+  producer are one witness, and a producer's name counts only from its own
+  archive (see below). One producer's shadow still restores and can be the
   margin. Covering shadows without a witness evaluate `NO_WITNESS` (purge
   nothing, `shadow_floor_no_witness_total`, `shadow_anchor_witnesses`).
+
+**Origins.** `ShadowOrigins` records which local copies came straight from
+their producer's archive: `F<id>` from the archive the members table names for
+member `id` (or this member's own writer), `R<slot>` from a source that is no
+member's. A copy another archive relayed restores, can be the margin, and is no
+witness; one archive is one witness, whatever names it offers. The host sets the
+same `ShadowOrigins` on the floor, the attestor, the alarm, the puller and the
+writer; a floor without one counts no witness, a steady-state puller without one
+does not start. The record is in memory, like the verdicts: copies an earlier
+process fetched, and the one a startup pull fetched, are no witnesses, so a
+restarted member counts witnesses again from the next snapshot on. A replica
+source is told from another by its `host:port` text: list each archive once.
 
 A floor lower than the log's current start is counted
 `shadow_floor_regressed_total` and changes nothing on disk.
@@ -165,7 +199,10 @@ holds usable ALIGNED copies of, all from one producer, is pulled when another
 producer wrote it. That copy is the second witness the two-producer anchor
 needs. Once two producers are held at a position, nothing more is pulled there.
 Positions below the newest VERIFIED one that the node never held are not
-pulled.
+pulled. In steady state only a producer's own archive is asked for its copies: a
+relayed one is left out (`shadow_pull_relayed_skipped_total`), because it would
+be no witness and would hide the producer's own copy, whose alias is the same. A
+startup pull takes a relayed copy too: any verified copy restores.
 
 A copy is complete only after SYNC, or after it ended with the source's
 length, and it is judged only once the local recording's stop position is
@@ -351,7 +388,7 @@ two-producer anchor depends on other producers), `SHADOW_TERM_LENGTH` 4m
 
 `WitnessAlarm`, evaluated by every follower's floor after each scan under
 `two-producers`: when the newest VERIFIED position holding an ALIGNED copy has
-fewer than two producers for longer than the host's window, one CRITICAL line
+fewer than two witnesses for longer than the host's window, one CRITICAL line
 per window, `no two-producer anchor for <n> min: newest ALIGNED at P=<p> has
 producers [<list>]; missing kind <R (replica)|F (designated follower)>`, and
 `shadow_floor_witness_missing{kind}` reads 1 while it holds. The first

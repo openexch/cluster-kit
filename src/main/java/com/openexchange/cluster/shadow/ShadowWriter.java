@@ -148,6 +148,7 @@ public final class ShadowWriter {
     private final ShadowCounters counters;
     private final Faults faults;
     private final Set<NegativeControl> off;
+    private volatile ShadowOrigins origins;
     // An abort names the write in flight; with none in flight it is a no-op (the next write is not lost)
     private final java.util.concurrent.atomic.AtomicLong inFlight = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong abortedWrite = new java.util.concurrent.atomic.AtomicLong();
@@ -255,6 +256,12 @@ public final class ShadowWriter {
         }
     }
 
+    /** Records every finished write as this producer's own copy (the witness rule); set before the first write. */
+    public ShadowWriter origins(final ShadowOrigins origins) {
+        this.origins = Objects.requireNonNull(origins, "origins");
+        return this;
+    }
+
     public ShadowProducer producer() {
         return producer;
     }
@@ -297,6 +304,10 @@ public final class ShadowWriter {
         try {
             final WriteResult r = doWrite(image, engineId, kind, at, id);
             if (r.ok()) {
+                final ShadowOrigins o = origins;
+                if (o != null) {
+                    o.written(r.recordingId(), ShadowAlias.parse(r.alias()));
+                }
                 counters.incrementWriteTotal(kind);
                 counters.set(ShadowCounters.Counter.WRITE_BYTES_LAST, r.bytes());
                 counters.set(ShadowCounters.Counter.WRITE_OFFER_NS_LAST, r.offerNs());
@@ -347,7 +358,8 @@ public final class ShadowWriter {
         final ShadowHeader draft = new ShadowHeader(engineId, producer.clusterId(), kind == null ? 0 : kind.code(),
                 producer.kind().code(), producer.producerId(), producerSeq, genesisId, at.logPosition(),
                 at.leadershipTermId(), at.termBaseLogPosition(), at.clusterTime(), id.journalEnabled() ? 1 : 0,
-                id.journalSeq(), payloadLength, 0, chunkLength, id.payloadLayoutHint());
+                id.journalSeq(), payloadLength <= 0 ? payloadLength : (long)ShadowImageBlock.LENGTH + payloadLength, 0,
+                chunkLength, id.payloadLayoutHint());
         final ShadowHeader.Problem problem = draft.validate(ShadowHeader.Options.forEngine(engineId));
         final boolean cursorOff = off.contains(NegativeControl.CURSOR_CHECK_OFF) && problem != null
                 && ("clusterTime".equals(problem.field()) || "term".equals(problem.field())
@@ -366,10 +378,14 @@ public final class ShadowWriter {
         final DirectBuffer payload = image.payloadView();
         final boolean selfCheckLate = off.contains(NegativeControl.SELF_CHECK_AFTER_FIRST_OFFER);
         // W4
-        // The image's identity is the SHA-256 payload digest, computed before and after the self-check
-        final long digestBefore = digestOf(payload, payloadLength);
+        // The image's identity is the SHA-256 payload digest over the block and the engine image, computed before and
+        // after the self-check (which sees the engine image alone)
+        final int bodyLength = ShadowImageBlock.LENGTH + payloadLength;
+        final DirectBuffer body = new UnsafeBuffer(image.buffer(), ShadowHeader.LENGTH, bodyLength);
+        ShadowImageBlock.encode(draft, image.buffer(), ShadowHeader.LENGTH);
+        final long digestBefore = digestOf(body, bodyLength);
         if (!selfCheckLate) {
-            final WriteResult refused = selfCheck(payload, payloadLength, digestBefore);
+            final WriteResult refused = selfCheck(payload, payloadLength, body, digestBefore);
             if (refused != null) {
                 return refused;
             }
@@ -426,7 +442,7 @@ public final class ShadowWriter {
             try {
                 offer(publication, image.buffer(), 0, ShadowHeader.LENGTH, 0);
                 if (selfCheckLate) {
-                    final WriteResult refused = selfCheck(payload, payloadLength, digestBefore);
+                    final WriteResult refused = selfCheck(payload, payloadLength, body, digestBefore);
                     if (refused != null) {
                         return cleanup(publication, channel, recordingId, refused.reason(), null, refused.detail(),
                                 alias);
@@ -434,7 +450,7 @@ public final class ShadowWriter {
                 }
                 for (int i = 0; i < chunks; i++) {
                     final int offset = ShadowHeader.LENGTH + i * chunkLength;
-                    final int length = Math.min(chunkLength, payloadLength - i * chunkLength);
+                    final int length = Math.min(chunkLength, bodyLength - i * chunkLength);
                     offer(publication, image.buffer(), offset, length, 1 + i);
                 }
             } catch (final Abort a) {
@@ -528,7 +544,8 @@ public final class ShadowWriter {
         return PayloadDigest.of(payload, 0, payloadLength);
     }
 
-    private WriteResult selfCheck(final DirectBuffer payload, final int payloadLength, final long digestBefore) {
+    private WriteResult selfCheck(final DirectBuffer payload, final int payloadLength, final DirectBuffer body,
+                                  final long digestBefore) {
         boolean passed;
         String why = null;
         try {
@@ -541,7 +558,7 @@ public final class ShadowWriter {
             counters.increment(ShadowCounters.Counter.SELFCHECK_FAILURES_TOTAL);
             return WriteResult.refused(Reason.SELF_CHECK_FAILED, why);
         }
-        final long digestAfter = digestOf(payload, payloadLength);
+        final long digestAfter = digestOf(body, body.capacity());
         if (digestAfter != digestBefore) {
             counters.increment(ShadowCounters.Counter.SELFCHECK_MUTATIONS_TOTAL);
             return WriteResult.refused(Reason.SELF_CHECK_MUTATED_BUFFER,

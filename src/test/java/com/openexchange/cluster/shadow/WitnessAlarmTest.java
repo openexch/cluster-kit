@@ -25,10 +25,13 @@ public class WitnessAlarmTest {
     static final long MIN = TimeUnit.MINUTES.toNanos(1);
     static final long WINDOW = 120 * MIN; // 2 x a 60 min snapshot interval
 
+    static final ShadowOrigins ORIGINS = ShadowRig.origins();
+
     static ShadowEntry copy(final ShadowProducer p, final long position, final ShadowKind kind,
                             final ShadowEntry.State state) {
         final byte[] payload = FloorRig.payload(position);
         final ShadowHeader h = ShadowRig.header(p, 1, kind, position, ShadowRig.GENESIS, 0, payload);
+        ORIGINS.pulled(position + p.producerId(), h.alias(), ShadowRig.archiveOf(h.alias()));
         return new ShadowEntry(1, position + p.producerId(), 0, 1000, "", h.alias(), h, null, 0, null, state, null, -1);
     }
 
@@ -50,7 +53,7 @@ public class WitnessAlarmTest {
 
     /** The replica is dead: three hours of F-only positions. */
     static List<String> replicaDown(final Set<NegativeControl> off) {
-        final WitnessAlarm a = new WitnessAlarm(WINDOW, off);
+        final WitnessAlarm a = new WitnessAlarm(WINDOW, ORIGINS, off);
         final List<String> lines = new ArrayList<>();
         long now = 0;
         for (int hour = 1; hour <= 4; hour++) {
@@ -86,7 +89,7 @@ public class WitnessAlarmTest {
 
     @Test
     public void twoProducersClearAndOnlyVerifiedAlignedCopiesWitness() {
-        final WitnessAlarm a = new WitnessAlarm(WINDOW);
+        final WitnessAlarm a = new WitnessAlarm(WINDOW, ORIGINS);
         final long p = 5_000_000;
         final ShadowCatalog.Scan rOnly = scan(group(p, copy(R3, p, ShadowKind.ALIGNED, ShadowEntry.State.VERIFIED),
                 copy(F1, p, ShadowKind.ALIGNED, ShadowEntry.State.COMPLETE),
@@ -111,7 +114,7 @@ public class WitnessAlarmTest {
 
     @Test
     public void noAlignedShadowAtAllMissesBothAndAnUnknownScanChangesNothing() {
-        final WitnessAlarm a = new WitnessAlarm(WINDOW);
+        final WitnessAlarm a = new WitnessAlarm(WINDOW, ORIGINS);
         final ShadowCatalog.Scan empty = scan();
         a.observe(0, empty);
         final WitnessAlarm.Result r = a.observe(WINDOW, empty);

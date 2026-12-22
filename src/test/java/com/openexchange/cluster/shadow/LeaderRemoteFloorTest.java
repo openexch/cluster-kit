@@ -189,7 +189,7 @@ public class LeaderRemoteFloorTest {
 
         FloorAttestor attestor(final int minWitnesses, final Set<NegativeControl> off) {
             return new FloorAttestor(rig.archive(), ENGINE, 0, GENESIS, memberId, minWitnesses, ShadowRig.CLOCK,
-                    ShadowRig.TIMEOUT_NS, rig.hk, off.isEmpty() ? EnumSet.noneOf(NegativeControl.class)
+                    ShadowRig.TIMEOUT_NS, rig.hk, rig.origins, off.isEmpty() ? EnumSet.noneOf(NegativeControl.class)
                     : EnumSet.copyOf(off));
         }
 

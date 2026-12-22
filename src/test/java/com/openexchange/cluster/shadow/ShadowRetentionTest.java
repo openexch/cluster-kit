@@ -60,14 +60,14 @@ public class ShadowRetentionTest {
         final byte[] body = FloorRig.payload(P_140);
         final ShadowHeader h = new ShadowHeader(ShadowRig.ENGINE, 0, ShadowKind.ALIGNED.code(),
                 ShadowRig.R3.kind().code(), ShadowRig.R3.producerId(), 900, ShadowRig.GENESIS, P_140, 3, 0,
-                1_000 + P_140, 1, SAFE_SEQ, body.length, ShadowRig.digest(body), ShadowRig.CHUNK, 7);
-        final long corrupt = r.rig.raw(h, body, ShadowRig.Raw.flip(10)).recordingId();
+                1_000 + P_140, 1, SAFE_SEQ, 0, 0, ShadowRig.CHUNK, 7);
+        final long corrupt = r.rig.raw(ShadowRig.sealed(h, body), body, ShadowRig.Raw.flip(10)).recordingId();
         final long foreign = r.shadow(P_180, SAFE_SEQ, FloorRig.payload(P_180), ShadowRig.GENESIS + 1);
         final byte[] torn = FloorRig.payload(P_120);
         final ShadowHeader th = new ShadowHeader(ShadowRig.ENGINE, 0, ShadowKind.ALIGNED.code(),
                 ShadowRig.R3.kind().code(), ShadowRig.R3.producerId(), 901, ShadowRig.GENESIS, P_120, 3, 0,
-                1_000 + P_120, 1, SAFE_SEQ, torn.length, ShadowRig.digest(torn), ShadowRig.CHUNK, 7);
-        final long noTrailer = r.rig.raw(th, torn, ShadowRig.Raw.NO_TRAILER).recordingId();
+                1_000 + P_120, 1, SAFE_SEQ, 0, 0, ShadowRig.CHUNK, 7);
+        final long noTrailer = r.rig.raw(ShadowRig.sealed(th, torn), torn, ShadowRig.Raw.NO_TRAILER).recordingId();
         final ShadowCatalog c = r.rig.catalog();
         c.verifyAllComplete();
         final ShadowFloor floor = r.floor();

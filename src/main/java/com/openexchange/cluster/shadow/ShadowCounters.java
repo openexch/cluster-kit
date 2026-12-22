@@ -24,7 +24,11 @@ public final class ShadowCounters {
         /** A Throwable from a write or the listener on the writer thread. */
         WRITER_THREAD_ERRORS_TOTAL,
         /** A crashed write of this host's producer from before this process, purged by {@link CrashedWriteSweep}. */
-        CRASHED_WRITES_PURGED_TOTAL;
+        CRASHED_WRITES_PURGED_TOTAL,
+        /** Copies refused because their image is not the one their header names ({@link ShadowImageBlock}). */
+        IMAGE_LABEL_MISMATCH_TOTAL,
+        /** Recordings of another shadow format version in the last scan: refused, never read (a gauge). */
+        CATALOG_VERSION_UNSUPPORTED;
 
         /** The exported name, {@code shadow_<lower>}. */
         public String metricName() {

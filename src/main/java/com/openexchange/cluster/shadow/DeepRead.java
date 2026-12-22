@@ -11,7 +11,7 @@ import org.agrona.concurrent.UnsafeBuffer;
  * message 0 byte-equal to the header the scan read, messages {@code 1..chunkCount} the chunks (each exactly
  * {@code chunkLength} but the last), folded into the SHA-256 payload digest and optionally copied to {@code into} at 0, then exactly one
  * trailer that passes T1-T5 against the header, then nothing. Total length, chunk count and payload digest must equal the
- * header's. An archive refusal or timeout is ERROR (unknown is not corrupt).
+ * header's, and the {@link ShadowImageBlock} the payload starts with must say what the header says. An archive refusal or timeout is ERROR (unknown is not corrupt).
  */
 final class DeepRead {
 
@@ -24,13 +24,15 @@ final class DeepRead {
     private DeepRead() {
     }
 
+    /** @param labelUnchecked the negative control {@link NegativeControl#IMAGE_LABEL_UNCHECKED} */
     static Outcome read(final ShadowReplay replay, final ShadowEntry e, final MutableDirectBuffer into,
-                        final long deadlineNs, final ShadowCounters counters) {
+                        final long deadlineNs, final ShadowCounters counters, final boolean labelUnchecked) {
         final ShadowHeader h = e.header();
         final long chunkCount = h.chunkCount();
         final UnsafeBuffer expectedHeader = new UnsafeBuffer(e.headerBytes());
         final PayloadDigest digest = new PayloadDigest(); // SHA-256, never the envelope's CRC32C
         final long[] payload = {0};
+        final UnsafeBuffer block = new UnsafeBuffer(new byte[ShadowImageBlock.LENGTH]);
         final long[] message = {0};
         final boolean[] trailerSeen = {false};
         // a fragment handler must not throw (Aeron's subscriber error handler may swallow it): the first corruption
@@ -54,6 +56,10 @@ final class DeepRead {
                                 { corrupt[0] = "chunk " + index + " is " + length + " bytes, expected " + expected; return; }
                             }
                             digest.update(buffer, offset, length);
+                            if (payload[0] < ShadowImageBlock.LENGTH) {
+                                block.putBytes((int)payload[0], buffer, offset,
+                                        (int)Math.min(length, ShadowImageBlock.LENGTH - payload[0]));
+                            }
                             if (into != null) {
                                 into.putBytes((int)payload[0], buffer, offset, length);
                             }
@@ -95,6 +101,10 @@ final class DeepRead {
         if (actual != h.payloadDigest()) {
             return new Outcome(Kind.CORRUPT, String.format("payload digest %016x, header says %016x", actual,
                     h.payloadDigest()), -1);
+        }
+        final String label = ShadowImageBlock.mismatch(h, block, 0);
+        if (label != null && !labelUnchecked) {
+            return new Outcome(Kind.CORRUPT, label, -1);
         }
         return Outcome.OK;
     }

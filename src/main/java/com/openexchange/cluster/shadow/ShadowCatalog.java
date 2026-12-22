@@ -713,6 +713,8 @@ public final class ShadowCatalog {
                 + s.count(State.ALIAS_MISMATCH) + s.count(State.ALIAS_UNPARSEABLE));
         counters.add(ShadowCounters.Counter.CATALOG_CONFLICT_TOTAL, s.conflicts().size());
         counters.set(ShadowCounters.Counter.CATALOG_CORRUPT, s.count(State.CORRUPT));
+        counters.set(ShadowCounters.Counter.CATALOG_VERSION_UNSUPPORTED,
+                s.all().stream().filter(ShadowEntry::versionUnsupported).count());
         counters.set(ShadowCounters.Counter.CATALOG_FOREIGN, s.foreign());
         counters.add(ShadowCounters.Counter.CATALOG_SEQ_REUSE_TOTAL, s.seqReuse());
         counters.set(ShadowCounters.Counter.CATALOG_STARTUP_PASS_DONE, s.startupPassDone() ? 1 : 0);
@@ -740,7 +742,8 @@ public final class ShadowCatalog {
                     ? new DeepResult(DeepResult.Kind.VERIFIED, null, -1)
                     : new DeepResult(DeepResult.Kind.CORRUPT, known.reason(), -1);
         }
-        final DeepRead.Outcome o = DeepRead.read(replay, e, null, clock.nanoTime() + replayTimeoutNs, counters);
+        final DeepRead.Outcome o = DeepRead.read(replay, e, null, clock.nanoTime() + replayTimeoutNs, counters,
+                off.contains(NegativeControl.IMAGE_LABEL_UNCHECKED));
         return record(verdicts, counters, e, o);
     }
 
@@ -758,6 +761,11 @@ public final class ShadowCatalog {
                 verdicts.put(e.key(), ShadowVerdicts.Verdict.corrupt(o.reason()));
                 if (before == null || before.kind() != ShadowVerdicts.Kind.CORRUPT) {
                     counters.increment(ShadowCounters.Counter.CATALOG_CORRUPT_TOTAL);
+                    if (ShadowImageBlock.isMismatch(o.reason())) {
+                        counters.increment(ShadowCounters.Counter.IMAGE_LABEL_MISMATCH_TOTAL);
+                        System.err.println("[SHADOW] CRITICAL: rec=" + e.recordingId() + " P=" + e.header().logPosition()
+                                + " " + e.producer() + " refused: " + o.reason());
+                    }
                 }
                 return new DeepResult(DeepResult.Kind.CORRUPT, o.reason(), -1);
             }

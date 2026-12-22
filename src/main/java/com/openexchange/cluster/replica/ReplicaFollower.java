@@ -823,7 +823,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         firstProducerSeq = maxSeq + 1;
         final long bufferBytes = (long)cfg.shadowBufferMb * 1024 * 1024;
         imageBuffer = new ShadowImageBuffer(new UnsafeBuffer(ByteBuffer.allocateDirect(
-                (int)Math.min(Integer.MAX_VALUE, bufferBytes + ShadowHeader.LENGTH))));
+                (int)Math.min(Integer.MAX_VALUE, bufferBytes + ShadowImageBuffer.OVERHEAD))));
         policy = new ShadowTriggerPolicy(imageBuffer, cfg.engineId, () -> container.cursor(), binding.identity(),
                 dst -> container.serialize(dst), clock, ReplicaContexts.idle(cfg),
                 TimeUnit.MILLISECONDS.toNanos(cfg.alignedWaitMs), cfg.clusterTime, cfg.standbyFallbackMs,

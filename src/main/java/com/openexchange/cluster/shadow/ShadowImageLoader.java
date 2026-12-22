@@ -21,12 +21,14 @@ import java.util.Objects;
  */
 public final class ShadowImageLoader {
 
-    /** The payload at {@code into[0, length)} and the cursor the header carries. */
+    /** The engine image (behind the {@link ShadowImageBlock}) as {@code payload[0, length)} and the header's cursor. */
     public record LoadedShadow(ShadowHeader header, DirectBuffer payload, int length, LogCursor cursor) {
     }
 
     public record LoadResult(Kind kind, LoadedShadow loaded, String reason, int code) {
-        public enum Kind { LOADED, REFUSED, REFUSED_TOO_LARGE, CORRUPT, SCAN_ERROR }
+        public enum Kind { LOADED, REFUSED, REFUSED_TOO_LARGE, CORRUPT,
+            /** Intact bytes under a header that is not the image's own ({@link ShadowImageBlock}). */
+            LABEL_MISMATCH, SCAN_ERROR }
 
         public boolean ok() {
             return kind == Kind.LOADED;
@@ -53,7 +55,8 @@ public final class ShadowImageLoader {
 
     /**
      * @param entry a COMPLETE or VERIFIED entry from a scan of the same archive
-     * @param into  the host buffer; the payload lands at 0
+     * @param into  the host buffer, at least the header's {@code payloadLength}; the block lands at 0, the engine image
+     *              behind it
      */
     public LoadResult load(final ShadowEntry entry, final MutableDirectBuffer into) {
         if (!entry.state().usable() || entry.header() == null) {
@@ -61,22 +64,29 @@ public final class ShadowImageLoader {
         }
         final ShadowVerdicts.Verdict known = verdicts.get(entry.key());
         if (known != null && known.kind() == ShadowVerdicts.Kind.CORRUPT) {
-            return new LoadResult(LoadResult.Kind.CORRUPT, null, known.reason(), -1);
+            return corrupt(known.reason());
         }
         final ShadowHeader h = entry.header();
         if (h.payloadLength() > into.capacity()) {
             return new LoadResult(LoadResult.Kind.REFUSED_TOO_LARGE, null,
                     "payload " + h.payloadLength() + " bytes, buffer " + into.capacity(), -1);
         }
-        final DeepRead.Outcome o = DeepRead.read(replay, entry, into, clock.nanoTime() + readTimeoutNs, counters);
+        final DeepRead.Outcome o = DeepRead.read(replay, entry, into, clock.nanoTime() + readTimeoutNs, counters,
+                false);
         final ShadowCatalog.DeepResult r = ShadowCatalog.record(verdicts, counters, entry, o);
+        final int imageLength = (int)h.payloadLength() - ShadowImageBlock.LENGTH;
         return switch (r.kind()) {
             case VERIFIED -> new LoadResult(LoadResult.Kind.LOADED, new LoadedShadow(h,
-                    new UnsafeBuffer(into, 0, (int)h.payloadLength()), (int)h.payloadLength(),
+                    new UnsafeBuffer(into, ShadowImageBlock.LENGTH, imageLength), imageLength,
                     new LogCursor(h.logPosition(), h.clusterTime(), h.leadershipTermId(), h.termBaseLogPosition())),
                     null, -1);
-            case CORRUPT -> new LoadResult(LoadResult.Kind.CORRUPT, null, r.reason(), -1);
+            case CORRUPT -> corrupt(r.reason());
             default -> new LoadResult(LoadResult.Kind.SCAN_ERROR, null, r.reason(), r.code());
         };
+    }
+
+    private static LoadResult corrupt(final String reason) {
+        return new LoadResult(ShadowImageBlock.isMismatch(reason) ? LoadResult.Kind.LABEL_MISMATCH
+                : LoadResult.Kind.CORRUPT, null, reason, -1);
     }
 }

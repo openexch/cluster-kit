@@ -54,6 +54,7 @@ public final class FloorAttestor {
     private final long timeoutNs;
     private final ShadowHousekeeping.Counters counters;
     private final Set<NegativeControl> off;
+    private final ShadowOrigins origins;
     private Facts lastObserved;
     private boolean settled;
     private boolean cleared;
@@ -65,17 +66,20 @@ public final class FloorAttestor {
      * @param minWitnesses the fewest distinct producers a position needs before it is attested: 2 under
      *                     {@code two-producers}, 1 under {@code any-verified}
      * @param timeoutNs    the bound of each archive wait of one marker write
+     * @param origins      where this member's copies came from (the witness rule)
      */
     public FloorAttestor(final AeronArchive archive, final int engineId, final int clusterId, final long genesisId,
                          final int memberId, final int minWitnesses, final NanoClock clock, final long timeoutNs,
-                         final ShadowHousekeeping.Counters counters) {
-        this(archive, engineId, clusterId, genesisId, memberId, minWitnesses, clock, timeoutNs, counters,
+                         final ShadowHousekeeping.Counters counters, final ShadowOrigins origins) {
+        this(archive, engineId, clusterId, genesisId, memberId, minWitnesses, clock, timeoutNs, counters, origins,
                 EnumSet.noneOf(NegativeControl.class));
     }
 
     FloorAttestor(final AeronArchive archive, final int engineId, final int clusterId, final long genesisId,
                   final int memberId, final int minWitnesses, final NanoClock clock, final long timeoutNs,
-                  final ShadowHousekeeping.Counters counters, final Set<NegativeControl> off) {
+                  final ShadowHousekeeping.Counters counters, final ShadowOrigins origins,
+                  final Set<NegativeControl> off) {
+        this.origins = Objects.requireNonNull(origins, "origins");
         this.archive = Objects.requireNonNull(archive, "archive");
         this.engineId = engineId;
         this.clusterId = clusterId;
@@ -98,13 +102,14 @@ public final class FloorAttestor {
      *
      * @param readUsable the negative control: COMPLETE copies count like VERIFIED ones
      */
-    static Facts facts(final Scan scan, final int minWitnesses, final boolean readUsable) {
+    static Facts facts(final Scan scan, final int minWitnesses, final ShadowOrigins origins,
+                       final boolean readUsable) {
         final List<LogicalShadow> source = readUsable ? scan.usable() : scan.verified();
         LogicalShadow anchor = null;
         int witnesses = 0;
         for (final LogicalShadow v : source) {
             final Set<String> producers = new TreeSet<>();
-            ShadowFloor.witnessCopies(v, false, producers);
+            ShadowFloor.witnessCopies(v, false, origins, false, producers);
             final int w = readUsable ? usableProducers(v) : producers.size();
             if (w >= minWitnesses && (anchor == null || v.logPosition() > anchor.logPosition())) {
                 anchor = v;
@@ -156,7 +161,7 @@ public final class FloorAttestor {
         if (scan == null || (!scan.known() && !off.contains(NegativeControl.ATTEST_UNKNOWN_SCAN))) {
             return;
         }
-        final Facts facts = facts(scan, minWitnesses, off.contains(NegativeControl.ATTEST_READS_USABLE));
+        final Facts facts = facts(scan, minWitnesses, origins, off.contains(NegativeControl.ATTEST_READS_USABLE));
         if (settled && Objects.equals(facts, lastObserved)) {
             return;
         }

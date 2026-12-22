@@ -19,10 +19,10 @@ import static org.junit.Assert.assertTrue;
  */
 public class DualProducerDigestTest {
 
-    static ShadowFloor floor() {
+    static ShadowFloor floor(final Scan s) {
         return new ShadowFloor(() -> 800, () -> ShadowFloor.NewestImage.STUB, h -> true,
                 ShadowFloor.Margin.NONE, ShadowFloor.AnchorRule.TWO_PRODUCERS, () -> 0,
-                new ShadowHousekeeping.Counters());
+                new ShadowHousekeeping.Counters()).origins(ShadowRig.fromTheirProducers(s));
     }
 
     static Scan verified(final ShadowRig rig) {
@@ -40,7 +40,7 @@ public class DualProducerDigestTest {
             final Answer at = s.equalAt(800);
             assertEquals(Answer.Kind.FOUND, at.kind());
             assertEquals(at.shadow().toString(), 2, at.shadow().producers().size());
-            final ShadowFloor f = floor();
+            final ShadowFloor f = floor(s);
             assertEquals(2, f.witnesses(at.shadow()));
             assertEquals(ShadowFloor.Evaluation.Kind.FLOOR, f.evaluate(800, s).kind());
             ShadowRig.green("dual producer: R3 + F1 one digest -> 2 witnesses " + at.shadow());
@@ -53,8 +53,8 @@ public class DualProducerDigestTest {
                         ShadowRig.CLOCK), image, ShadowKind.ALIGNED, ShadowRig.cursor(800));
             }
             final Scan s = verified(rig);
-            assertEquals("R3 twice is one witness", 1, floor().witnesses(s.equalAt(800).shadow()));
-            assertEquals(ShadowFloor.Evaluation.Kind.NO_WITNESS, floor().evaluate(800, s).kind());
+            assertEquals("R3 twice is one witness", 1, floor(s).witnesses(s.equalAt(800).shadow()));
+            assertEquals(ShadowFloor.Evaluation.Kind.NO_WITNESS, floor(s).evaluate(800, s).kind());
         }
     }
 

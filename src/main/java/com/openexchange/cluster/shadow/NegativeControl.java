@@ -123,5 +123,9 @@ enum NegativeControl {
     /** Leader floor: a marker whose recording is not stopped counts. */
     REMOTE_FLOOR_ACTIVE_ACCEPTED,
     /** Attestor: a marker found at arming (written by an earlier process) is kept until the first known scan. */
-    ATTEST_KEEPS_STALE
+    ATTEST_KEEPS_STALE,
+    /** Deep read: the block inside the digested payload is not compared with the header. */
+    IMAGE_LABEL_UNCHECKED,
+    /** Witness rule: a producer's name counts whatever archive its copy came from. */
+    WITNESS_ORIGIN_IGNORED
 }

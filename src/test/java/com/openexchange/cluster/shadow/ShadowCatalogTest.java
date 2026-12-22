@@ -376,12 +376,12 @@ public class ShadowCatalogTest {
                     GENESIS, verdicts, 100, ShadowRig.CLOCK, ShadowRig.TIMEOUT_NS, new ShadowCounters());
             final Scan s = remote.verifyAllComplete();
             assertEquals(State.VERIFIED, s.entry(copy).state());
-            final UnsafeBuffer into = new UnsafeBuffer(ByteBuffer.allocateDirect(LEN));
+            final UnsafeBuffer into = new UnsafeBuffer(ByteBuffer.allocateDirect(LEN + ShadowImageBlock.LENGTH));
             final ShadowImageLoader.LoadResult load = new ShadowImageLoader(staging.aeron(), staging.archive.archive(),
                     verdicts, ShadowRig.CLOCK, ShadowRig.TIMEOUT_NS, new ShadowCounters()).load(s.entry(copy), into);
             assertTrue(load.ok());
             final byte[] got = new byte[LEN];
-            into.getBytes(0, got);
+            load.loaded().payload().getBytes(0, got);
             assertArrayEquals(payload(image(LEN, 1)), got);
 
             // late arrival: a partial copy stopped at a frame boundary inside chunk 2, then extended to the end

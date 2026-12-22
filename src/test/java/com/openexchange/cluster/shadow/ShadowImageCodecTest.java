@@ -25,7 +25,7 @@ public class ShadowImageCodecTest {
         return new ShadowHeader(r.nextBoolean() ? 1 : 2, r.nextInt(100), 1 + r.nextInt(4), 1 + r.nextInt(2),
                 r.nextInt(10), 1 + r.nextInt(1_000), 1 + (r.nextLong() & 0x7FFF_FFFF_FFFFL), 1_000_000 + r.nextInt(1 << 20),
                 r.nextInt(50), r.nextInt(1_000_000), r.nextLong() & 0xFFFF_FFFFFFFL, r.nextInt(2),
-                r.nextLong() & 0xFFFF_FFFFL, 1 + r.nextInt(400_000_000), r.nextLong(), 1 << (16 + r.nextInt(5)),
+                r.nextLong() & 0xFFFF_FFFFL, ShadowImageBlock.LENGTH + 1 + r.nextInt(400_000_000), r.nextLong(), 1 << (16 + r.nextInt(5)),
                 r.nextInt());
     }
 
@@ -117,7 +117,7 @@ public class ShadowImageCodecTest {
         assertEquals(ShadowHeader.Reason.HEADER_LENGTH_MISMATCH,
                 ShadowHeader.decode(big, 0, 129, ShadowHeader.Options.PRODUCTION).problem().reason());
         assertEquals("H1 magic", "HEADER_CORRUPT", rule(b -> putInt(b, ShadowHeader.O_MAGIC, 0x4F585349)).toString());
-        assertEquals("H2", "HEADER_VERSION_UNSUPPORTED", rule(b -> putInt(b, ShadowHeader.O_VERSION, 2)).toString());
+        assertEquals("H2", "HEADER_VERSION_UNSUPPORTED", rule(b -> putInt(b, ShadowHeader.O_VERSION, 1)).toString());
         assertEquals("H3", "HEADER_CORRUPT", rule(b -> putInt(b, ShadowHeader.O_HEADER_LENGTH, 112)).toString());
         assertEquals("HEADER_FIELD_INVALID(engineId)", rule(b -> putInt(b, ShadowHeader.O_ENGINE, 99)).toString());
         assertEquals("HEADER_FIELD_INVALID(engineId)", rule(b -> putInt(b, ShadowHeader.O_ENGINE, 3)).toString());

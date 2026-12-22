@@ -41,8 +41,9 @@ import java.util.function.Supplier;
  *
  * <p>The anchor rule ({@code SHADOW_ANCHOR_RULE}): below P_cm a member purges only behind an ALIGNED shadow whose
  * payload digest two distinct producers wrote (two copies of one producer are one witness; a STANDBY agreed by two is
- * no anchor). One producer's shadow still restores and still counts as the margin; it never anchors. A producer is a
- * configured slot ({@code R<slot>}, {@code F<memberId>}), not a proof of independence.</p>
+ * no anchor). One producer's shadow still restores and still counts as the margin; it never anchors. A producer
+ * ({@code R<slot>}, {@code F<memberId>}) counts only on a copy that came from its own archive, and one archive is one
+ * witness whatever names it offers ({@link ShadowOrigins}, set with {@link #origins}; without it nothing counts).</p>
  *
  * <p>{@code restorable} mirrors the restore order exactly: SKIP tries only the newest usable position
  * above P_cm and abandons SKIP for the boot when it is CONFLICT, not skip-safe or refused, so an older VERIFIED shadow
@@ -208,6 +209,7 @@ public final class ShadowFloor implements LongSupplier {
     private volatile RemoteFloor remote;
     private volatile BooleanSupplier leaderNow = () -> false;
     private volatile String lastRemoteLine;
+    private volatile ShadowOrigins origins;
 
     /**
      * @param latestSnapshotPosition P_cm: this node's newest valid CM snapshot position, or -1 (the host reads its
@@ -245,6 +247,12 @@ public final class ShadowFloor implements LongSupplier {
         this.counters = Objects.requireNonNull(counters, "counters");
         this.off = off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off);
         counters.set(ShadowHousekeeping.Counter.FLOOR_UNKNOWN, 1);
+    }
+
+    /** Where this member's copies came from: the witness rule counts no copy without it. */
+    public ShadowFloor origins(final ShadowOrigins origins) {
+        this.origins = Objects.requireNonNull(origins, "origins");
+        return this;
     }
 
     public Margin margin() {
@@ -308,27 +316,43 @@ public final class ShadowFloor implements LongSupplier {
     }
 
     /**
-     * The witnesses of one position group: the distinct producers among its VERIFIED ALIGNED copies (two copies of one
-     * producer are one witness).
+     * The witnesses of one position group: the distinct producers among its VERIFIED ALIGNED copies, each read from its
+     * own archive (two copies of one producer are one witness).
      */
     int witnesses(final LogicalShadow v) {
         final Set<String> producers = new java.util.TreeSet<>();
-        final int recordings = witnessCopies(v, off.contains(NegativeControl.ANCHOR_ANY_KIND), producers);
+        final int recordings = witnessCopies(v, off.contains(NegativeControl.ANCHOR_ANY_KIND), origins,
+                off.contains(NegativeControl.WITNESS_ORIGIN_IGNORED), producers);
         return off.contains(NegativeControl.WITNESS_BY_RECORDING) ? recordings : producers.size();
     }
 
     /**
-     * The witness rule: VERIFIED copies with a header, ALIGNED only unless {@code anyKind}; their producers
-     * ({@code R3}, {@code F1}) go into {@code producers}. Returns the number of such copies.
+     * The witness rule: VERIFIED copies with a header, ALIGNED only unless {@code anyKind}, that came from their
+     * producer's own archive ({@code origins}; null: none did); their producers ({@code R3}, {@code F1}) go into
+     * {@code producers}, one per archive. Returns the number of such copies.
+     *
+     * @param byName the negative control: a name counts whatever archive its copy came from
      */
-    static int witnessCopies(final LogicalShadow v, final boolean anyKind, final Set<String> producers) {
+    static int witnessCopies(final LogicalShadow v, final boolean anyKind, final ShadowOrigins origins,
+                             final boolean byName, final Set<String> producers) {
         int recordings = 0;
+        final Set<String> archives = new java.util.HashSet<>();
         for (final ShadowEntry e : v.copies()) {
             if (e.state() != ShadowEntry.State.VERIFIED || e.header() == null) {
                 continue;
             }
             if (e.header().kind() != ShadowKind.ALIGNED.code() && !anyKind) {
                 continue;
+            }
+            if (!byName) {
+                final String origin = origins == null ? null : origins.of(e);
+                if (origin == null) {
+                    continue;
+                }
+                if (!archives.add(origin)) {
+                    recordings++;
+                    continue; // one archive is one witness, whatever other name it offers
+                }
             }
             producers.add(e.producer());
             recordings++;

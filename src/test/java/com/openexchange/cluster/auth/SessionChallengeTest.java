@@ -9,7 +9,7 @@ import static org.junit.Assert.*;
 public class SessionChallengeTest {
     private static final String SPEC = "1:ADMIN:" + "ab".repeat(32);
     private final ClusterCredentials credentials = ClusterCredentials.fromSpec(SPEC);
-    private final ClusterAuthenticator auth = ClusterAuthenticator.forSessions(
+    private final TimedAuthenticator auth = TimedAuthenticator.forSessions(
             AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE), 2, () -> 100L);
 
     private static class Proxy implements SessionProxy {
@@ -72,7 +72,7 @@ public class SessionChallengeTest {
     }
 
     @Test public void archiveProofUsesSeparateDomainAndNeverAcceptsBackupCredentials() {
-        var archive = ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE));
+        var archive = TimedAuthenticator.forArchive(AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE));
         var client = credentials.archiveSupplier();
         Proxy p = new Proxy();
         archive.onConnectRequest(11, client.encodedCredentials(), 0);

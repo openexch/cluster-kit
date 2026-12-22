@@ -51,10 +51,13 @@ A login ends in one of these ways:
 | What happens | Result |
 |---|---|
 | the right proof arrives | authenticated |
-| a wrong proof arrives | counted (`wrongProofCount`); the login stays open for the right one |
+| a wrong proof or an empty answer arrives | counted (`wrongProofCount`, `emptyAnswerCount`); the login stays open for the right one |
 | 3 s after the first wrong proof, still no right one (`WRONG_PROOF_GRACE_MS`) | rejected; further wrong proofs neither shorten nor extend this |
 | the session timeout plus 1 s after the connect request | rejected, whatever arrived meanwhile |
 | 1024 newer logins are pending (`DEFAULT_MAX_PENDING`) | the oldest is dropped (`pendingDroppedCount`) and rejected; logins past their time leave first |
+
+These times run on the process's monotonic clock. A wall clock that is set back
+or forward while a login is pending neither ends it nor keeps it open.
 
 A client with a wrong secret is therefore told so after 3 s, inside the 5 s
 connect timeout of Aeron's clients. A client that waits less sees a timeout.
@@ -119,8 +122,8 @@ The key id and secret never travel; a network observer sees the hello, one
 challenge and its proof. What the observer can still do:
 
 - delay a backup: each other query that is connected and unanswered costs it up
-  to 250 ms per known key id, so several at once can outlast the backup's
-  response timeout, and the backup retries;
+  to 500 ms, so four in a row outlast the backup's 2 s response timeout, and the
+  backup retries;
 - relay: send its own query, pass the challenge to the backup's consensus
   channel and copy the backup's answer back. This needs both injection and
   reading on the cluster network, and wins one BackupResponse: the member
@@ -202,13 +205,23 @@ another shape refuses the boot) and gives one session at a time the turn:
   wrong proof without the right one (`BACKUP_WRONG_PROOF_GRACE_MS`), or after
   the session timeout plus 1 s (`backupWindowMsFor`; the default
   `DEFAULT_BACKUP_REQUEST_WINDOW_MS` is 11 000 ms). The last two reject;
-- while another session waits, the turn also ends after 250 ms per known key id
-  (`BACKUP_TURN_MS`, `backupTurnsLostCount`), even when its session no longer has a
-  response channel;
 - a request does not say which session it became, so the session is asked for
-  each key id a request named in that time, REPLICA keys first, one per 250 ms.
-  At most one entry per configured key is kept. When none was named, the session
-  is rejected.
+  each key id a request named in that time, REPLICA keys first. A replica
+  answers a challenge for another key with an empty answer
+  (`emptyAnswerCount`), so the next key is asked for when an answer arrives, or
+  after 500 ms without one (`BACKUP_ANSWER_MS`). At most one entry per
+  configured key is kept. When none was named, the session is rejected;
+- while another session waits, the turn also ends when an answer is 500 ms late,
+  whatever the number of keys, or 500 ms after a proven session's response
+  channel is gone (`backupTurnsLostCount`);
+- a backup accepts only the response to its own last answer. A session that was
+  asked for further keys before its right proof arrived is authenticated once it
+  answered those too, at the latest 750 ms after the proof
+  (`BACKUP_LAST_ANSWER_MS`).
+
+Two replicas with different keys that query one member at the same moment are
+both answered inside the 2 s response timeout up to a round trip of about
+340 ms; a single replica, with another key remembered, up to about 460 ms.
 
 Two backups, or two queries of one backup, inside the session timeout are both
 answered. Aeron credits an answer to the last-listed challenged session, so a

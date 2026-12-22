@@ -30,9 +30,9 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     private static final ClusterCredentials REPLICA = ClusterCredentials.fromSpec("7:REPLICA:" + SA);
 
-    private static ClusterAuthenticator authenticator() {
-        return ClusterAuthenticator.forSessions(AuthKeyTable.fromSpec("7:REPLICA:" + SA + "::users=*", ME),
-                ClusterAuthenticator.DEFAULT_MAX_PENDING, () -> WINDOW_MS, proxy -> proxy);
+    private static TimedAuthenticator authenticator() {
+        return TimedAuthenticator.forSessions(AuthKeyTable.fromSpec("7:REPLICA:" + SA + "::users=*", ME),
+                ClusterAuthenticator.DEFAULT_MAX_PENDING, () -> WINDOW_MS);
     }
 
     private static ClusterAuthenticatorTest.Proxy backupSession() {
@@ -44,7 +44,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
     }
 
     /** The whole round of one backup query at {@code now}: query, challenge, the requester's answer, the next cycle. */
-    private static ClusterAuthenticatorTest.Proxy round(final ClusterAuthenticator a, final CredentialsSupplier s,
+    private static ClusterAuthenticatorTest.Proxy round(final io.aeron.security.Authenticator a, final CredentialsSupplier s,
                                                         final long now) {
         a.onConnectRequest(BACKUP_SESSION_ID, s.encodedCredentials(), now);
         final ClusterAuthenticatorTest.Proxy p = backupSession();
@@ -60,7 +60,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void aValidProofIsAcceptedOnce() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final ClusterAuthenticatorTest.Proxy backup = round(a, replica(), 1_000);
         assertFalse(backup.rejected);
         assertEquals(7, ClusterPrincipal.classCodeOf(backup.principal));
@@ -75,7 +75,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void theStaticV1CredentialIsRefusedAndNeverChallenged() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, REPLICA.encode(), 1_000); // key id and secret in clear, 38 bytes
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_001);
@@ -90,7 +90,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void theSameProofBytesSentAgainAreRefused() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy first = backupSession();
         a.onConnectedSession(first, 1_000);
@@ -112,7 +112,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
         assertTrue(replay.rejected);
         assertNull(replay.principal);
         // the recorded proof injected again inside the first window, after the first session was served: refused too
-        final ClusterAuthenticator b = authenticator();
+        final TimedAuthenticator b = authenticator();
         final ClusterAuthenticatorTest.Proxy served = round(b, replica(), 5_000);
         assertNotNull(served.principal);
         b.onChallengeResponse(BACKUP_SESSION_ID, replica().onChallenge(served.challenge), 5_001);
@@ -125,7 +125,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void aWrongAnswerIsCountedAndTheRightOneStillWins() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_000);
@@ -150,7 +150,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
         for (final CredentialsSupplier s : new CredentialsSupplier[] {
             ClusterCredentials.fromSpec("7:REPLICA:" + "ee".repeat(32)).backupSupplier(),
             new io.aeron.security.NullCredentialsSupplier()}) {
-            final ClusterAuthenticator fresh = authenticator();
+            final TimedAuthenticator fresh = authenticator();
             final ClusterAuthenticatorTest.Proxy p = backupSession();
             fresh.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
             fresh.onConnectedSession(p, 1_000);
@@ -167,7 +167,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void aProofOlderThanTheWindowIsRefused() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_000);
@@ -177,7 +177,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
         assertTrue(backup.rejected);
         assertNull(backup.principal);
         // answered in time, but the session cycles only after the window: refused as well
-        final ClusterAuthenticator b = authenticator();
+        final TimedAuthenticator b = authenticator();
         b.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy late = backupSession();
         b.onConnectedSession(late, 1_000);
@@ -189,7 +189,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void proofsOfOtherDomainsNeverAnswerABackupChallengeAndBackToFront() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_000);
@@ -205,7 +205,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void whileTheAnswerIsOnItsWayTheSessionWaits() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_000);
@@ -221,7 +221,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void aCredentialLessBackupRequestNeverReceivesTheReplicaPrincipal() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         // 1. an unauthenticated peer sends BackupQuery; its response channel is not connected yet
         a.onConnectRequest(BACKUP_SESSION_ID, null, 1_000);
         // 2. the real backup sends BackupQuery with the REPLICA hello
@@ -234,7 +234,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
         assertNull("one challenge at a time", backup.challenge);
         assertFalse(backup.rejected);
         // 4. the peer never answers: the backup takes the turn and proves its key; the peer's session gets nothing
-        final long next = 1_002 + ClusterAuthenticator.BACKUP_TURN_MS;
+        final long next = 1_002 + ClusterAuthenticator.BACKUP_ANSWER_MS;
         a.onConnectedSession(backup, next);
         a.onChallengeResponse(BACKUP_SESSION_ID, replica().onChallenge(backup.challenge), next + 1);
         a.onChallengedSession(peer, next + 2); // the peer cycles first after the right proof arrived
@@ -248,7 +248,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
     @Test
     public void anotherRequestDuringTheRoundDoesNotStopTheBackup() {
         for (final byte[] other : new byte[][] {null, new byte[0], REPLICA.encode(), replica().encodedCredentials()}) {
-            final ClusterAuthenticator a = authenticator();
+            final TimedAuthenticator a = authenticator();
             a.onConnectRequest(BACKUP_SESSION_ID, other, 1_000); // its response channel never connects
             a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_001);
             final ClusterAuthenticatorTest.Proxy backup = backupSession();
@@ -263,7 +263,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void oneOtherRequestPerWindowNeverStopsTheBackup() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         for (int window = 0; window < 20; window++) {
             final long now = 1_000 + window * WINDOW_MS;
             a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), now);
@@ -287,7 +287,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void aSessionAloneKeepsItsTurnUntilTheWindow() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         a.onConnectedSession(backup, 1_000);
@@ -302,9 +302,9 @@ public class ClusterAuthenticatorBackupSessionIdTest {
     @Test
     public void everyKeyNamedInTheWindowIsAskedForReplicaKeysFirst() {
         final String other = "cd".repeat(32);
-        final ClusterAuthenticator a = ClusterAuthenticator.forSessions(AuthKeyTable.fromSpec("1:ADMIN:" + other
+        final TimedAuthenticator a = TimedAuthenticator.forSessions(AuthKeyTable.fromSpec("1:ADMIN:" + other
                 + "::users=*;7:REPLICA:" + SA + "::users=*;8:REPLICA:" + other + "::users=*", ME),
-                ClusterAuthenticator.DEFAULT_MAX_PENDING, () -> WINDOW_MS, proxy -> proxy);
+                ClusterAuthenticator.DEFAULT_MAX_PENDING, () -> WINDOW_MS);
         final CredentialsSupplier second = ClusterCredentials.fromSpec("8:REPLICA:" + other).backupSupplier();
         a.onConnectRequest(BACKUP_SESSION_ID, ClusterCredentials.fromSpec("1:ADMIN:" + other).backupSupplier()
                 .encodedCredentials(), 1_000);
@@ -317,9 +317,11 @@ public class ClusterAuthenticatorBackupSessionIdTest {
         a.onConnectedSession(p, 1_000);
         assertEquals("the first REPLICA key is asked for first", 32, replica().onChallenge(p.challenge).length);
         a.onChallengeResponse(BACKUP_SESSION_ID, second.onChallenge(p.challenge), 1_001); // not its key: empty
-        a.onChallengedSession(p, 1_000 + ClusterAuthenticator.BACKUP_TURN_MS);
-        a.onChallengeResponse(BACKUP_SESSION_ID, second.onChallenge(p.challenge), 1_251);
-        a.onChallengedSession(p, 1_252);
+        a.onChallengedSession(p, 1_002); // the answer is what the next key waits for
+        a.onChallengeResponse(BACKUP_SESSION_ID, second.onChallenge(p.challenge), 1_003);
+        a.onChallengedSession(p, 1_004);
+        assertEquals(1, a.emptyAnswerCount());
+        assertEquals(0, a.wrongProofCount());
         assertEquals(8, ClusterPrincipal.decode(p.principal).identity());
     }
 
@@ -334,7 +336,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void anAuthenticateNotYetPossibleIsRetriedUnderTheSameRule() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, replica().encodedCredentials(), 1_000);
         final ClusterAuthenticatorTest.Proxy backup = backupSession();
         backup.refuseAuthenticateOnce = true;
@@ -349,7 +351,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
 
     @Test
     public void clientSessionsAreUnaffectedByBackupRequests() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         a.onConnectRequest(BACKUP_SESSION_ID, null, 1_000);
         a.onConnectRequest(BACKUP_SESSION_ID, null, 1_001);
         final ClusterAuthenticatorTest.Proxy client = new ClusterAuthenticatorTest.Proxy(5);
@@ -392,7 +394,7 @@ public class ClusterAuthenticatorBackupSessionIdTest {
             ClusterCredentials.fromSpec("7:REPLICA:" + "ee".repeat(32)).backupSupplier(),
             ClusterCredentials.fromSpec("7:ADMIN:" + SA).backupSupplier()};
         for (int round = 0; round < 2_000; round++) {
-            final ClusterAuthenticator a = authenticator();
+            final TimedAuthenticator a = authenticator();
             final int others = r.nextInt(4);
             final int validAt = r.nextInt(others + 1);
             final java.util.List<Live> live = new java.util.ArrayList<>();

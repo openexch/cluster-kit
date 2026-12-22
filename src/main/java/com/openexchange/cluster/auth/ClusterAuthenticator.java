@@ -25,7 +25,8 @@ import java.util.function.LongSupplier;
  * without the right one (rejected, so a client with a wrong secret is told so before its own connect timeout); the
  * window since its connect request (rejected, whatever arrived meanwhile); or the cap below. A session id is no
  * secret, so a wrong proof may come from another process: it is counted, never ends the login by itself, and more of
- * them neither shorten nor extend it. A repeated connect request for an id replaces its challenge. The pending map
+ * them neither shorten nor extend it. An empty answer is what a client sends to a challenge that is not its own; it is
+ * treated the same and counted apart. A repeated connect request for an id replaces its challenge. The pending map
  * holds {@code maxPending} logins; past that the oldest is dropped (counted) and its session rejected. An entry whose
  * window passed is removed first.</p>
  *
@@ -39,12 +40,20 @@ import java.util.function.LongSupplier;
  *   <li>any other session waits, unanswered; Aeron ends it at its session timeout. Nothing is stored for it;</li>
  *   <li>a turn ends when its session proves its key (authenticated), {@link #BACKUP_WRONG_PROOF_GRACE_MS} after a
  *       wrong proof without the right one, or at the window (both rejected). When another session waits it also ends
- *       after {@link #BACKUP_TURN_MS} per known hello, whether or not its session is still connected (counted; the
+ *       once {@link #BACKUP_ANSWER_MS} passed without an answer to its first challenge or to one sent after an answer,
+ *       or, with the key proven, without Aeron cycling the session, whose response channel is then gone (counted; the
  *       session is rejected if it is seen again);</li>
  *   <li>a request does not say which session it became, so the turn's session is asked for each key named by a request
- *       inside the window, REPLICA keys first, one per {@link #BACKUP_TURN_MS}; a client answers only for its own key.
- *       At most one hello per configured key is remembered. With none, the session is rejected.</li>
+ *       inside the window, REPLICA keys first. A client answers every challenge, with an empty answer when the key is
+ *       not its own, so the next key is asked for when an answer arrives, or after {@link #BACKUP_ANSWER_MS} without
+ *       one. At most one hello per configured key is remembered. With none, the session is rejected;</li>
+ *   <li>Aeron sends its response under the id of the session's last answer, and a client accepts only the response to
+ *       its own last answer. After the right proof the session is therefore authenticated once its answers to the
+ *       challenges sent later arrived, or {@link #BACKUP_LAST_ANSWER_MS} after the proof.</li>
  * </ul>
+ *
+ * <p>All times are measured on the process's monotonic clock. Aeron passes the wall clock, which an operator or NTP may
+ * set back or forward while a login is pending; it is not read.</p>
  *
  * <p>Runs on the consensus module or archive agent thread; the counters may be read from any thread.</p>
  */
@@ -59,8 +68,17 @@ public final class ClusterAuthenticator implements Authenticator {
     public static final long WRONG_PROOF_GRACE_MS = 3_000;
     /** The same for a backup-style request; shorter than the replica's 2 s response timeout. */
     public static final long BACKUP_WRONG_PROOF_GRACE_MS = 1_000;
-    /** How long a backup-style session may keep others waiting, per key it is asked for. */
-    public static final long BACKUP_TURN_MS = 250;
+    /**
+     * How long an answer of a backup-style session may take before it is asked for the next key without one, or loses
+     * its turn to a waiting session. Above a slow round trip or a pause of the member; three silent sessions in a row
+     * fit the replica's 2 s response timeout.
+     */
+    public static final long BACKUP_ANSWER_MS = 500;
+    /**
+     * How long a proven backup-style session waits for its answers to the challenges sent after the proven one. Longer
+     * than {@link #BACKUP_ANSWER_MS}, the distance of two challenges sent without an answer between them.
+     */
+    public static final long BACKUP_LAST_ANSWER_MS = 750;
     /** Aeron's default consensus-module session timeout (10 s) plus a 1 s margin. */
     public static final long DEFAULT_BACKUP_REQUEST_WINDOW_MS = 11_000;
     /** The id Aeron gives every backup-style session. */
@@ -82,17 +100,30 @@ public final class ClusterAuthenticator implements Authenticator {
     private static final class BackupTurn {
         final Object session;
         final long startedMs;
-        /** Challenge per key asked for; the last one may still be unsent. */
+        /** Challenge per key asked for, in the order sent; the last one may still be unsent. */
         final LinkedHashMap<AuthKeyTable.Key, SessionChallenge.Pending> asked = new LinkedHashMap<>();
         SessionChallenge.Pending last;
         long lastSentMs;
+        /** An answer arrived since the last challenge was sent. */
+        boolean answered;
+        /** Every remembered hello was asked for; cleared when a new one is remembered. */
+        boolean askedAll;
+        /** Since when the session owes an answer. A challenge sent without an answer before it does not renew this. */
+        long owesSinceMs;
         SessionChallenge.Pending proven;
+        long provenMs;
+        /** Answers still to come to challenges sent after the proven one. */
+        int answersBehind;
+        /** When Aeron last handed the session over; it does so every cycle while the response channel is connected. */
+        long seenMs;
         boolean wrongSeen;
         long firstWrongMs;
 
         BackupTurn(final Object session, final long startedMs) {
             this.session = session;
             this.startedMs = startedMs;
+            this.owesSinceMs = startedMs;
+            this.seenMs = startedMs;
         }
     }
 
@@ -103,6 +134,8 @@ public final class ClusterAuthenticator implements Authenticator {
     private final int maxPending;
     private final LongSupplier backupWindowMs;
     private final Function<SessionProxy, Object> sessionOf;
+    /** Monotonic milliseconds; only differences mean something. */
+    private final LongSupplier clockMs;
     /** One entry per configured key at most. */
     private final LinkedHashMap<AuthKeyTable.Key, BackupHello> backupHellos = new LinkedHashMap<>();
     private BackupTurn turn;
@@ -110,6 +143,7 @@ public final class ClusterAuthenticator implements Authenticator {
     private final AtomicLong rejected = new AtomicLong();
     private final AtomicLong pendingDropped = new AtomicLong();
     private final AtomicLong wrongProofs = new AtomicLong();
+    private final AtomicLong emptyAnswers = new AtomicLong();
     private final AtomicLong backupTurnsLost = new AtomicLong();
     private boolean warnedEmptyTable;
 
@@ -124,24 +158,38 @@ public final class ClusterAuthenticator implements Authenticator {
      */
     public static ClusterAuthenticator forSessions(final AuthKeyTable keys, final int maxPending,
                                                    final LongSupplier backupWindowMs) {
-        return forSessions(keys, maxPending, backupWindowMs, aeronSessionOf());
+        return forSessions(keys, maxPending, backupWindowMs, aeronSessionOf(), ClusterAuthenticator::monotonicMs);
     }
 
-    /** As above with the session behind a proxy told by {@code sessionOf} (tests); null rejects a backup session. */
+    /**
+     * As above with the session behind a proxy told by {@code sessionOf} (null rejects a backup session) and time by
+     * {@code clockMs}; for tests.
+     */
     static ClusterAuthenticator forSessions(final AuthKeyTable keys, final int maxPending,
                                             final LongSupplier backupWindowMs,
-                                            final Function<SessionProxy, Object> sessionOf) {
-        return new ClusterAuthenticator(keys, maxPending, backupWindowMs, false, sessionOf);
+                                            final Function<SessionProxy, Object> sessionOf,
+                                            final LongSupplier clockMs) {
+        return new ClusterAuthenticator(keys, maxPending, backupWindowMs, false, sessionOf, clockMs);
     }
 
     /** An archive's authenticator: every session takes the {@code OE-ARCH2} challenge; -1 has no special meaning. */
     public static ClusterAuthenticator forArchive(final AuthKeyTable keys) {
+        return forArchive(keys, ClusterAuthenticator::monotonicMs);
+    }
+
+    /** As above with time told by {@code clockMs}; for tests. */
+    static ClusterAuthenticator forArchive(final AuthKeyTable keys, final LongSupplier clockMs) {
         return new ClusterAuthenticator(keys, DEFAULT_MAX_PENDING, () -> DEFAULT_BACKUP_REQUEST_WINDOW_MS, true,
-                proxy -> null);
+                proxy -> null, clockMs);
+    }
+
+    private static long monotonicMs() {
+        return System.nanoTime() / 1_000_000;
     }
 
     private ClusterAuthenticator(final AuthKeyTable keys, final int maxPending, final LongSupplier backupWindowMs,
-                                 final boolean archive, final Function<SessionProxy, Object> sessionOf) {
+                                 final boolean archive, final Function<SessionProxy, Object> sessionOf,
+                                 final LongSupplier clockMs) {
         if (keys == null) {
             throw new IllegalArgumentException("a key table is required (an empty one rejects everyone)");
         }
@@ -157,6 +205,7 @@ public final class ClusterAuthenticator implements Authenticator {
         this.maxPending = maxPending;
         this.backupWindowMs = backupWindowMs;
         this.sessionOf = sessionOf;
+        this.clockMs = clockMs;
     }
 
     /**
@@ -197,22 +246,17 @@ public final class ClusterAuthenticator implements Authenticator {
     }
 
     @Override
-    public void onConnectRequest(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
+    public void onConnectRequest(final long sessionId, final byte[] encodedCredentials, final long wallClockMs) {
+        final long nowMs = clockMs.getAsLong();
         if (isBackup(sessionId)) {
-            final AuthKeyTable.Key key = SessionChallenge.keyOf(keys, encodedCredentials);
-            if (key == null) {
-                warnIfEmpty();
-            } else {
-                backupHellos.computeIfAbsent(key, k -> new BackupHello(encodedCredentials, k)).seenMs = nowMs;
-            }
+            onBackupHello(encodedCredentials, nowMs);
             return;
         }
         challenges.remove(sessionId);
         final SessionChallenge.Pending entry = SessionChallenge.begin(keys, sessionId, encodedCredentials, nowMs,
                 random, archive ? SessionChallenge.Domain.ARCHIVE : SessionChallenge.Domain.SESSION);
         if (entry != null) {
-            final long window = backupWindowMs.getAsLong();
-            while (!challenges.isEmpty() && nowMs - challenges.firstEntry().getValue().started > window) {
+            while (!challenges.isEmpty() && expired(challenges.firstEntry().getValue().started, nowMs)) {
                 challenges.pollFirstEntry(); // it can only be rejected any more, with or without its entry
             }
             if (challenges.size() >= maxPending) {
@@ -225,6 +269,23 @@ public final class ClusterAuthenticator implements Authenticator {
         }
     }
 
+    private void onBackupHello(final byte[] hello, final long nowMs) {
+        final AuthKeyTable.Key key = SessionChallenge.keyOf(keys, hello);
+        if (key == null) {
+            warnIfEmpty();
+            return;
+        }
+        BackupHello known = backupHellos.get(key);
+        if (known == null) {
+            known = new BackupHello(hello, key);
+            backupHellos.put(key, known);
+            if (turn != null) {
+                turn.askedAll = false;
+            }
+        }
+        known.seenMs = nowMs;
+    }
+
     private void warnIfEmpty() {
         if (keys.size() == 0 && !warnedEmptyTable) {
             warnedEmptyTable = true;
@@ -235,53 +296,65 @@ public final class ClusterAuthenticator implements Authenticator {
     }
 
     @Override
-    public void onChallengeResponse(final long sessionId, final byte[] encodedCredentials, final long nowMs) {
+    public void onChallengeResponse(final long sessionId, final byte[] encodedCredentials, final long wallClockMs) {
+        final long nowMs = clockMs.getAsLong();
         if (isBackup(sessionId)) {
             onBackupAnswer(encodedCredentials, nowMs);
             return;
         }
         final SessionChallenge.Pending entry = challenges.get(sessionId);
         if (entry != null && !entry.verified && !entry.answer(encodedCredentials, nowMs)) {
-            wrongProofs.incrementAndGet();
+            countUnproven(encodedCredentials);
         }
     }
 
+    private void countUnproven(final byte[] answer) {
+        (answer == null || answer.length == 0 ? emptyAnswers : wrongProofs).incrementAndGet();
+    }
+
     /** An answer names no session; the challenge it proves does. */
-    private void onBackupAnswer(final byte[] proof, final long nowMs) {
+    private void onBackupAnswer(final byte[] answer, final long nowMs) {
         if (turn != null) {
             if (turn.proven != null) {
+                turn.answersBehind--;
                 return;
             }
             for (final SessionChallenge.Pending asked : turn.asked.values()) {
-                if (asked.answer(proof, nowMs)) {
+                if (turn.proven != null) {
+                    turn.answersBehind += asked.sent ? 1 : 0;
+                } else if (asked.answer(answer, nowMs)) {
                     turn.proven = asked;
-                    return;
+                    turn.provenMs = nowMs;
                 }
             }
+            if (turn.proven != null) {
+                return;
+            }
+            turn.answered = true;
             if (!turn.wrongSeen) {
                 turn.wrongSeen = true;
                 turn.firstWrongMs = nowMs;
             }
         }
-        wrongProofs.incrementAndGet();
+        countUnproven(answer);
     }
 
     @Override
-    public void onConnectedSession(final SessionProxy sessionProxy, final long nowMs) {
+    public void onConnectedSession(final SessionProxy sessionProxy, final long wallClockMs) {
         if (isBackup(sessionProxy.sessionId())) {
-            onConnectedBackupSession(sessionProxy, nowMs);
+            onConnectedBackupSession(sessionProxy, clockMs.getAsLong());
             return;
         }
-        advance(sessionProxy, nowMs, false);
+        advance(sessionProxy, clockMs.getAsLong(), false);
     }
 
     @Override
-    public void onChallengedSession(final SessionProxy sessionProxy, final long nowMs) {
+    public void onChallengedSession(final SessionProxy sessionProxy, final long wallClockMs) {
         if (isBackup(sessionProxy.sessionId())) {
-            onChallengedBackupSession(sessionProxy, nowMs);
+            onChallengedBackupSession(sessionProxy, clockMs.getAsLong());
             return;
         }
-        advance(sessionProxy, nowMs, true);
+        advance(sessionProxy, clockMs.getAsLong(), true);
     }
 
     private void onConnectedBackupSession(final SessionProxy sessionProxy, final long nowMs) {
@@ -300,6 +373,7 @@ public final class ClusterAuthenticator implements Authenticator {
         if (turn == null) {
             turn = new BackupTurn(session, nowMs);
         }
+        turn.seenMs = nowMs;
         if (!ask(sessionProxy, nowMs)) {
             endTurn(sessionProxy);
         }
@@ -309,31 +383,36 @@ public final class ClusterAuthenticator implements Authenticator {
         final Object session = sessionOf.apply(sessionProxy);
         if (session == null || turn == null || turn.session != session) {
             reject(sessionProxy); // it lost its turn
-        } else if (expired(turn.startedMs, nowMs)) {
+            return;
+        }
+        turn.seenMs = nowMs;
+        if (expired(turn.startedMs, nowMs)) {
             endTurn(sessionProxy);
         } else if (turn.proven != null) {
-            if (sessionProxy.authenticate(turn.proven.principal)) {
+            if ((turn.answersBehind <= 0 || nowMs - turn.provenMs >= BACKUP_LAST_ANSWER_MS)
+                    && sessionProxy.authenticate(turn.proven.principal)) {
                 turn = null;
                 accepted.incrementAndGet();
             } // not yet: retried next cycle
-        } else if ((!turn.last.sent || nowMs - turn.lastSentMs >= BACKUP_TURN_MS) && !ask(sessionProxy, nowMs)
-                && turn.wrongSeen && nowMs - Math.max(turn.firstWrongMs, turn.lastSentMs)
-                        >= BACKUP_WRONG_PROOF_GRACE_MS) {
+        } else if ((!turn.last.sent || turn.answered || nowMs - turn.lastSentMs >= BACKUP_ANSWER_MS)
+                && !ask(sessionProxy, nowMs) && turn.wrongSeen
+                && nowMs - Math.max(turn.firstWrongMs, turn.lastSentMs) >= BACKUP_WRONG_PROOF_GRACE_MS) {
             endTurn(sessionProxy);
         }
     }
 
     /** Whether a waiting session may take the turn from the one that has it. */
     private boolean turnMayPass(final long nowMs) {
-        return expired(turn.startedMs, nowMs) || turn.proven == null
-                && nowMs - turn.startedMs >= BACKUP_TURN_MS * Math.max(1, backupHellos.size());
+        return expired(turn.startedMs, nowMs) || nowMs - (turn.proven == null ? turn.owesSinceMs
+                : Math.max(turn.provenMs, turn.seenMs)) >= BACKUP_ANSWER_MS;
     }
 
     /** Sends the turn's session the challenge of the next key, or false when there is none left to ask for. */
     private boolean ask(final SessionProxy sessionProxy, final long nowMs) {
         if (turn.last == null || turn.last.sent) {
-            final BackupHello next = nextHello(nowMs);
+            final BackupHello next = turn.askedAll ? null : nextHello(nowMs);
             if (next == null) {
+                turn.askedAll = true;
                 return false;
             }
             turn.last = SessionChallenge.begin(keys, BACKUP_SESSION_ID, next.hello, nowMs, random,
@@ -343,6 +422,10 @@ public final class ClusterAuthenticator implements Authenticator {
         turn.last.sent = sessionProxy.challenge(turn.last.challenge); // not sent: the same one next cycle
         if (turn.last.sent) {
             turn.lastSentMs = nowMs;
+            if (turn.answered || turn.asked.size() == 1) {
+                turn.owesSinceMs = nowMs;
+            }
+            turn.answered = false;
         }
         return true;
     }
@@ -372,9 +455,9 @@ public final class ClusterAuthenticator implements Authenticator {
         sessionProxy.reject();
     }
 
-    /** The window since {@code sinceMs} has passed, or the clock went back behind it. */
+    /** The window since {@code sinceMs} has passed. */
     private boolean expired(final long sinceMs, final long nowMs) {
-        return nowMs < sinceMs || nowMs - sinceMs > backupWindowMs.getAsLong();
+        return nowMs - sinceMs > backupWindowMs.getAsLong();
     }
 
     private void advance(SessionProxy proxy, long nowMs, boolean challenged) {
@@ -409,9 +492,20 @@ public final class ClusterAuthenticator implements Authenticator {
         return pendingDropped.get();
     }
 
-    /** Answers that proved no pending challenge. One without a rejection next to it did not come from the client. */
+    /**
+     * Answers with a proof that is not the right one: a client with a wrong secret, an answer that came after its
+     * challenge was over, or another process. Empty answers are not in it ({@link #emptyAnswerCount}).
+     */
     public long wrongProofCount() {
         return wrongProofs.get();
+    }
+
+    /**
+     * Answers without a proof. A replica sends one for each key it is asked for that is not its own, so some are normal
+     * where replicas with different keys query the same member.
+     */
+    public long emptyAnswerCount() {
+        return emptyAnswers.get();
     }
 
     /** Backup-style sessions that lost their turn to a waiting one before they proved a key. */

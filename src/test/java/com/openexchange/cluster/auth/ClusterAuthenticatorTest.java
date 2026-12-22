@@ -52,17 +52,17 @@ public class ClusterAuthenticatorTest {
         public void reject() { rejected = true; }
     }
 
-    private static ClusterAuthenticator authenticator(final int maxPending) {
-        return ClusterAuthenticator.forSessions(AuthKeyTable.fromSpec("1:ADMIN:" + SECRET + "::users=*;2:TREASURY:"
+    private static TimedAuthenticator authenticator(final int maxPending) {
+        return TimedAuthenticator.forSessions(AuthKeyTable.fromSpec("1:ADMIN:" + SECRET + "::users=*;2:TREASURY:"
                 + SECRET + ":9:users=7", CORE), maxPending, () -> ClusterAuthenticator.DEFAULT_BACKUP_REQUEST_WINDOW_MS);
     }
 
-    private static ClusterAuthenticator authenticator() {
+    private static TimedAuthenticator authenticator() {
         return authenticator(ClusterAuthenticator.DEFAULT_MAX_PENDING);
     }
 
     /** One client session through the whole round: hello, challenge, the client's answer, the challenged cycle. */
-    static Proxy connect(final ClusterAuthenticator a, final long id, final String spec, final long now) {
+    static Proxy connect(final io.aeron.security.Authenticator a, final long id, final String spec, final long now) {
         final io.aeron.security.CredentialsSupplier client = ClusterCredentials.fromSpec(spec).sessionSupplier();
         final Proxy p = new Proxy(id);
         a.onConnectRequest(id, client.encodedCredentials(), now);
@@ -76,7 +76,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void aKnownKeyMintsItsPrincipalIntoTheSession() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final Proxy p = connect(a, 11, "2:TREASURY:" + SECRET, 1_000);
         assertFalse(p.rejected);
         final ClusterPrincipal minted = ClusterPrincipal.decode(p.principal);
@@ -89,7 +89,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void unknownKeyWrongSecretMissingCredentialsAndTheStaticFrameAreRejected() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final Proxy unknown = connect(a, 1, "5:ADMIN:" + SECRET, 0);
         assertTrue(unknown.rejected);
         assertNull("an unknown key is never challenged", unknown.challenge);
@@ -117,7 +117,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void anAuthenticateThatIsNotYetPossibleIsRetriedOnTheNextCycle() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final io.aeron.security.CredentialsSupplier client =
                 ClusterCredentials.fromSpec("1:ADMIN:" + SECRET).sessionSupplier();
         final Proxy p = new Proxy(5);
@@ -139,7 +139,7 @@ public class ClusterAuthenticatorTest {
         final ByteArrayOutputStream err = new ByteArrayOutputStream();
         System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
         try {
-            final ClusterAuthenticator a = ClusterAuthenticator.forSessions(AuthKeyTable.empty(ME),
+            final TimedAuthenticator a = TimedAuthenticator.forSessions(AuthKeyTable.empty(ME),
                     ClusterAuthenticator.DEFAULT_MAX_PENDING, () -> 11_000L);
             for (int i = 0; i < 3; i++) {
                 assertTrue(connect(a, 6 + i, "1:ADMIN:" + SECRET, 0).rejected);
@@ -153,7 +153,7 @@ public class ClusterAuthenticatorTest {
     }
 
     /** A login of key 1 that was challenged at 0. */
-    private static Proxy challenged(final ClusterAuthenticator a, final long id) {
+    private static Proxy challenged(final TimedAuthenticator a, final long id) {
         final Proxy p = new Proxy(id);
         a.onConnectRequest(id, ADMIN.encodedCredentials(), 0);
         a.onConnectedSession(p, 0);
@@ -165,7 +165,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void wrongProofsAreCountedAndDoNotEndTheLogin() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final Proxy p = challenged(a, 5);
         for (int i = 0; i < 1_000; i++) {
             a.onChallengeResponse(5, i % 2 == 0 ? new byte[32] : new byte[0], 1);
@@ -177,13 +177,14 @@ public class ClusterAuthenticatorTest {
         a.onChallengedSession(p, 3);
         assertFalse(p.rejected);
         assertEquals(ClusterSessionClass.ADMIN, ClusterPrincipal.decode(p.principal).sessionClass());
-        assertEquals(1_000, a.wrongProofCount());
+        assertEquals(500, a.wrongProofCount());
+        assertEquals(500, a.emptyAnswerCount());
         assertEquals(0, a.pendingCount());
     }
 
     @Test
     public void aLoginWithOnlyWrongProofsEndsAFixedTimeAfterTheFirst() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final Proxy p = challenged(a, 5);
         long now = 100;
         for (; !p.rejected && now < 60_000; now += 10) {
@@ -203,9 +204,52 @@ public class ClusterAuthenticatorTest {
         assertNull(late.principal);
     }
 
+    /** Aeron passes the wall clock, which can be set back while a login is pending. */
+    @Test
+    public void aClockThatStepsBackDoesNotRejectALogin() {
+        final ClusterAuthenticator a = ClusterAuthenticator.forSessions(AuthKeyTable.fromSpec("1:ADMIN:" + SECRET
+                + "::users=*", CORE), 8, () -> ClusterAuthenticator.DEFAULT_BACKUP_REQUEST_WINDOW_MS);
+        final ClusterAuthenticator archive = ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec("1:ADMIN:" + SECRET
+                + "::users=*", CORE));
+        for (final ClusterAuthenticator each : new ClusterAuthenticator[] {a, archive}) {
+            final io.aeron.security.CredentialsSupplier client = each == a ? ADMIN
+                    : ClusterCredentials.fromSpec("1:ADMIN:" + SECRET).archiveSupplier();
+            final Proxy p = new Proxy(5);
+            each.onConnectRequest(5, client.encodedCredentials(), 10_000);
+            each.onConnectedSession(p, 9_995);
+            assertFalse("rejected after a step of 5 ms", p.rejected);
+            each.onChallengeResponse(5, new byte[32], 9_990);
+            each.onChallengedSession(p, 9_000);
+            each.onChallengedSession(p, 100_000_000); // nor does a step forward
+            assertFalse(p.rejected);
+            each.onChallengeResponse(5, client.onChallenge(p.challenge), 8_000);
+            each.onChallengedSession(p, 7_000);
+            assertNotNull(p.principal);
+        }
+    }
+
+    @Test
+    public void aClockThatKeepsSteppingBackDoesNotKeepALoginOpen() {
+        final TimedAuthenticator a = authenticator();
+        a.wallStepMs = -50;
+        final Proxy silent = challenged(a, 5);
+        final Proxy wrong = challenged(a, 6);
+        a.onChallengeResponse(6, new byte[32], 100);
+        for (long now = 100; now <= 11_010; now += 10) {
+            if (!wrong.rejected) {
+                a.onChallengedSession(wrong, now);
+            }
+            if (!silent.rejected) {
+                a.onChallengedSession(silent, now);
+            }
+            assertEquals("at " + now, now >= 100 + ClusterAuthenticator.WRONG_PROOF_GRACE_MS, wrong.rejected);
+            assertEquals("at " + now, now > ClusterAuthenticator.DEFAULT_BACKUP_REQUEST_WINDOW_MS, silent.rejected);
+        }
+    }
+
     @Test
     public void aLoginWhoseWindowPassedGivesUpItsPlaceBeforeAnotherOneDoes() {
-        final ClusterAuthenticator a = authenticator(2);
+        final TimedAuthenticator a = authenticator(2);
         challenged(a, 1); // never answers and is never cycled again
         a.onConnectRequest(2, ADMIN.encodedCredentials(), 11_001);
         a.onConnectRequest(3, ADMIN.encodedCredentials(), 11_001);
@@ -215,7 +259,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void aRepeatedRequestReplacesThePendingChallenge() {
-        final ClusterAuthenticator a = authenticator();
+        final TimedAuthenticator a = authenticator();
         final io.aeron.security.CredentialsSupplier admin =
                 ClusterCredentials.fromSpec("1:ADMIN:" + SECRET).sessionSupplier();
         a.onConnectRequest(7, admin.encodedCredentials(), 0);
@@ -228,7 +272,7 @@ public class ClusterAuthenticatorTest {
 
     @Test
     public void thePendingMapIsCappedOldestDropped() {
-        final ClusterAuthenticator a = authenticator(3);
+        final TimedAuthenticator a = authenticator(3);
         final io.aeron.security.CredentialsSupplier admin =
                 ClusterCredentials.fromSpec("1:ADMIN:" + SECRET).sessionSupplier();
         for (long id = 1; id <= 5; id++) {

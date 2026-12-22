@@ -676,6 +676,12 @@ the start is refused with a named reason (exit 78, one
    journal whose continuity the engine has not shown, damage that is not a lost
    write, or a catalog stop older than the data on disk is refused instead. At
    level 1 or 2 only the one unforced block may be cut, without a flag.
+8. An active recording without any segment file raises the same flag at every level
+   and on a process restart too (`no_segment_file=1`), and the archive starts.
+   Aeron creates the first segment file before the first frame, so the recording
+   either stopped in that moment or lost its files, and the archive cannot tell
+   which. For a member's log, `recorded_position` names a higher position the
+   recording log still holds: then data is missing.
 
 Never run `ArchiveTool verify` on a member's archive: after a cut at a segment
 base it reports the stop as an invariant violation and marks the recording

@@ -48,7 +48,13 @@ public final class ArchiveLossAck {
             }
             final StringBuilder at = new StringBuilder();
             final StringBuilder ends = new StringBuilder();
+            final StringBuilder missing = new StringBuilder();
             for (final String cut : cuts) {
+                if ("1".equals(ArchiveBoot.token(cut, "no_segment_file"))) {
+                    missing.append(missing.length() == 0 ? "" : "; ").append("recording ")
+                            .append(ArchiveBoot.token(cut, "recording")).append(" has no segment file");
+                    continue;
+                }
                 final String c = ArchiveBoot.token(cut, "cut_position");
                 if (c != null) {
                     at.append(at.length() == 0 ? "" : ", ").append(c);
@@ -56,10 +62,14 @@ public final class ArchiveLossAck {
                     ends.append(ends.length() == 0 ? "" : ", ").append(ArchiveBoot.token(cut, "end_position"));
                 }
             }
+            if (at.length() == 0 && ends.length() == 0) {
+                return "started with possible loss of acknowledged data; " + missing;
+            }
             return "rejoined after host restart with possible loss of acknowledged data;"
                     + (at.length() > 0 ? " cut at " + at : "")
                     + (at.length() > 0 && ends.length() > 0 ? ";" : "")
-                    + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "");
+                    + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "")
+                    + (missing.length() > 0 ? "; " + missing : "");
         }
     }
 

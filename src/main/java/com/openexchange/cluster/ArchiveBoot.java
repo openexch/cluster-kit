@@ -77,6 +77,9 @@ import java.util.regex.Pattern;
  * nothing was found to cut (a lost suffix reads as a clean end), and the end position is checked like a cut. A stopped
  * recording whose catalog stop is older than the data on disk is refused ({@code HOST_RESTART_CATALOG_STALE}).</p>
  *
+ * <p>An active recording without any segment file is flagged on every path, a process restart and levels 1 and 2
+ * included, and the archive still starts: it either never recorded a frame or lost its files.</p>
+ *
  * <p><b>Never run {@code ArchiveTool verify} on a member's archive.</b> After a cut at a segment base the segment at
  * the stop is deleted (as Aeron's own truncate does); verify calls that stop an invariant violation and marks the
  * recording INVALID, although Aeron launches it. Its "y" answer also removes a complete last frame that may be
@@ -942,6 +945,8 @@ public final class ArchiveBoot {
         long bytesRemoved;
         String extra = "";
         boolean verified;
+        /** An active recording without any segment file (process restart, or host restart at level 1 or 2). */
+        boolean noSegments;
         /** Judged after a host restart at effective level 0: the loss flag is raised whatever the outcome. */
         boolean hostLevel0;
         /** Where the log of this recording ends after this boot (the cut, or the end of the walk). */
@@ -982,6 +987,7 @@ public final class ArchiveBoot {
         p.endPosition = d.startPosition();
         if (segs.isEmpty()) {
             p.cls = "EMPTY";
+            p.noSegments = true;
             return p;
         }
         final long base = segs.lastKey();
@@ -1172,6 +1178,8 @@ public final class ArchiveBoot {
         final NavigableMap<Long, File> segs = segmentsOf(d);
         if (segs.isEmpty()) {
             p.cls = "EMPTY";
+            p.endPosition = d.startPosition();
+            p.noSegments = true;
             return p;
         }
         final long segLen = d.segmentFileLength();
@@ -1440,6 +1448,9 @@ public final class ArchiveBoot {
                     + p.kind + " end_position=" + p.endPosition + ": rejoining after a host restart at sync level 0;"
                     + " a lost suffix of acknowledged log cannot be seen");
         }
+        if (p.noSegments && !seams.flagOff) {
+            flagNoSegments(p);
+        }
         if (p.verified) {
             report.verifications.merge(p.kind, 1L, Long::sum);
             log.accept(HOST_LOG + " VERIFIED archive=" + role.text() + " recording=" + d.recordingId() + " kind="
@@ -1519,6 +1530,37 @@ public final class ArchiveBoot {
                 : "stop-set " + p.stop;
         log.accept(line(p, action) + (p.tailRepair || p.cut ? p.extra + " " + evidence : ""));
         completePendingIntents(p, "rerun");
+    }
+
+    /**
+     * An active recording without any segment file. Aeron creates the first segment file before the first frame, so
+     * the recording was either stopped in the moment between its catalog entry and that file, or it lost its files:
+     * the archive cannot tell which, and the loss stays possible. For a member's log the recording log may still hold
+     * a position above the start (the last term base, the newest snapshot), which shows that data is missing.
+     */
+    private void flagNoSegments(final Plan p) throws IOException {
+        final long recorded = recordedLogPosition(p.d);
+        final String evidence = recorded > p.endPosition ? " recorded_position=" + recorded : "";
+        ArchiveLossAck.raise(dir, "recording=" + p.d.recordingId() + " kind=" + p.kind + " end_position="
+                + p.endPosition + " no_segment_file=1" + evidence + " host_restart=" + (report.hostRestart ? 1 : 0)
+                + " boot_id_now=" + bootId + " at_epoch_ms=" + options.clock.getAsLong());
+        log.accept(LOG + " FLAGGED archive=" + role.text() + " recording=" + p.d.recordingId() + " kind=" + p.kind
+                + " end_position=" + p.endPosition + " no_segment_file=1" + evidence + ": "
+                + (evidence.isEmpty() ? "it never recorded a frame, or its segment files are lost"
+                        : "the recording log holds a higher position, its segment files are lost"));
+    }
+
+    /** The highest log position the recording log holds for the member's log recording, or -1. */
+    private long recordedLogPosition(final ArchiveCatalogFile.Descriptor d) {
+        if (!role.member() || options.clusterDir == null
+                || !new File(options.clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists() || !logRecording(d)) {
+            return -1;
+        }
+        try (RecordingLog recordingLog = new RecordingLog(options.clusterDir, false)) {
+            final RecordingLog.Entry snapshot = recordingLog.getLatestSnapshot(ConsensusModule.Configuration.SERVICE_ID);
+            final RecordingLog.Entry term = recordingLog.findLastTerm();
+            return Math.max(snapshot == null ? -1 : snapshot.logPosition, term == null ? -1 : term.termBaseLogPosition);
+        }
     }
 
     private String cutLine(final long recordingId, final String kind, final long cut, final long previousEnd,

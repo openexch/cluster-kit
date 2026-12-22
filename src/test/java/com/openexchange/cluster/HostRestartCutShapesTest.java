@@ -205,4 +205,84 @@ public class HostRestartCutShapesTest {
         assertEquals("HOST_RESTART_CATALOG_STALE", r.reason());
         assertTrue(r.line(), r.line().contains("segment_file_above_stop=" + segs.get(2).file().getName()));
     }
+
+    /** A recording that filled a segment and more, then lost every segment file; its descriptor is still active. */
+    private void loseEverySegment() throws Exception {
+        build(1, a.term);
+        for (final ArchiveTestSupport.Segment s : segs) {
+            s.write();
+            Files.delete(s.file().toPath());
+        }
+    }
+
+    private void assertFlaggedWithoutSegments(final ArchiveBoot.TailReport r) {
+        assertEquals("EMPTY", r.classes().get(id));
+        assertEquals("nothing is cut", 0, r.hostRestartCuts());
+        final ArchiveLossAck.Status flag = ArchiveLossAck.status(a.dir);
+        assertTrue("flagged: " + a.lines, flag.pending());
+        assertTrue(flag.healthText(), flag.healthText().contains("recording " + id + " has no segment file"));
+        assertNull("the archive still launches", a.bootAeron());
+        a.prepare();
+        assertEquals("one flag for one loss", 1, ArchiveLossAck.status(a.dir).cuts().size());
+    }
+
+    @Test
+    public void level1FlagsAnActiveRecordingWithoutAnySegmentFile() throws Exception {
+        a.durability = ArchiveTestSupport.durability(1);
+        loseEverySegment();
+        a.hostRestart();
+        assertFlaggedWithoutSegments(a.prepare());
+    }
+
+    @Test
+    public void level2FlagsAnActiveRecordingWithoutAnySegmentFile() throws Exception {
+        a.durability = ArchiveTestSupport.durability(2);
+        loseEverySegment();
+        a.hostRestart();
+        assertFlaggedWithoutSegments(a.prepare());
+    }
+
+    @Test
+    public void aProcessRestartFlagsAnActiveRecordingWithoutAnySegmentFile() throws Exception {
+        loseEverySegment();
+        final ArchiveBoot.TailReport r = a.prepare();
+        assertFalse("the host stayed up", r.hostRestart());
+        final String text = ArchiveLossAck.status(a.dir).healthText();
+        assertFlaggedWithoutSegments(r);
+        assertFalse("the host did not restart: " + text, text.contains("host restart"));
+    }
+
+    @Test
+    public void aRecordingWhoseSegmentFileHoldsNoFrameIsNotFlagged() throws Exception {
+        a.firstBoot();
+        id = a.addRecording(0);
+        a.segment(id, 0, 0).write(); // the archive creates the file before the first frame
+        final ArchiveBoot.TailReport r = a.prepare();
+        assertEquals("EMPTY", r.classes().get(id));
+        assertFalse(a.lines.toString(), ArchiveLossAck.status(a.dir).pending());
+    }
+
+    @Test
+    public void aFreshArchiveRaisesNoFlag() {
+        a.firstBoot();
+        assertFalse(ArchiveLossAck.status(a.dir).pending());
+        a.prepare();
+        assertFalse(ArchiveLossAck.status(a.dir).pending());
+    }
+
+    @Test
+    public void theFlagNamesTheLogPositionTheRecordingLogStillHolds() throws Exception {
+        a.durability = ArchiveTestSupport.durability(1);
+        a.role = ArchiveRole.CORE;
+        a.clusterDir = new File(a.root, "cluster");
+        assertTrue(a.clusterDir.mkdirs());
+        loseEverySegment();
+        try (RecordingLog rl = new RecordingLog(a.clusterDir, true)) {
+            rl.appendTerm(id, 0, 0, 1);
+            rl.appendTerm(id, 1, a.term, 2);
+        }
+        a.prepare();
+        final String cut = ArchiveLossAck.status(a.dir).cuts().get(0);
+        assertEquals(cut, String.valueOf(a.term), ArchiveBoot.token(cut, "recorded_position"));
+    }
 }

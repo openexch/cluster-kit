@@ -255,8 +255,8 @@ public class ShadowRetentionTest {
 
     /**
      * Under the two-producer anchor rule the pins are the witnessed anchor (every copy of it), the margin and the
-     * newest VERIFIED; a single-producer newest VERIFIED stays pinned as the newest. Control: the anchor pin off,
-     * retention purges the only witness pair.
+     * newest VERIFIED; a single-producer newest VERIFIED stays pinned as the newest. Control: the anchor pin and the
+     * restore base pin off (an anchor at P_cm is the base too), retention purges the only witness pair.
      */
     static void witnessPairPinned(final Set<NegativeControl> off) {
         try (FloorRig r = new FloorRig()) {
@@ -289,10 +289,77 @@ public class ShadowRetentionTest {
         }
     }
 
+    static final long[] ABOVE = {804_096, 808_192, 812_288};
+
+    /**
+     * Retain 3 with three newer positions this node cannot SKIP to: the restore base (P_cm, and P_2 below it) is
+     * outside the newest three. {@code restarted}: P_cm has both witnesses, then the origins are gone; else P_cm has
+     * one producer from the start. Older positions go in both cases.
+     */
+    static void restoreBasePinned(final boolean restarted, final Set<NegativeControl> off) {
+        try (FloorRig r = new FloorRig()) {
+            r.shadow(P_100, SAFE_SEQ);
+            r.shadow(P_1, SAFE_SEQ);
+            r.shadow(P_2, SAFE_SEQ);
+            final byte[] image = FloorRig.payload(P_CM);
+            r.shadow(P_CM, SAFE_SEQ, image, ShadowRig.R3, ShadowKind.ALIGNED);
+            if (restarted) {
+                r.shadow(P_CM, SAFE_SEQ, image, ShadowRig.F1, ShadowKind.ALIGNED);
+            }
+            for (final long p : ABOVE) {
+                r.shadow(p, FloorRig.UNSAFE_SEQ);
+            }
+            final ShadowCatalog c = r.rig.catalog();
+            c.verifyAllComplete();
+            final ShadowFloor floor = r.floor(ShadowFloor.Margin.PREVIOUS_VERIFIED,
+                    ShadowFloor.AnchorRule.TWO_PRODUCERS, Set.of());
+            final ShadowRetention retention = new ShadowRetention(c, floor, 3, r.hk,
+                    off.isEmpty() ? java.util.EnumSet.noneOf(NegativeControl.class) : java.util.EnumSet.copyOf(off));
+            try {
+                final Set<Long> base = Set.of(P_2, P_CM, ABOVE[2]);
+                if (restarted) {
+                    final ShadowFloor.Evaluation before = floor.evaluate(c.scan());
+                    assertEquals(before.toString(), ShadowFloor.Evaluation.Kind.FLOOR, before.kind());
+                    assertEquals("the pins before the restart", base, retention.pins(c.scan(), before));
+                    floor.origins(ShadowRig.origins());
+                }
+                final ShadowFloor.Evaluation e = floor.evaluate(c.scan());
+                assertEquals(e.toString(), ShadowFloor.Evaluation.Kind.NO_WITNESS, e.kind());
+                assertEquals("the purge rule is untouched: no witness, no log purge", 0, e.floor());
+                final ShadowRetention.Pass pass = retention.apply(c.scan());
+                final List<Long> left = c.scan().usable().stream().map(LogicalShadow::logPosition).sorted().toList();
+                if (!left.contains(P_CM) || !left.contains(P_2)) {
+                    throw new AssertionError("the restore base was purged by retention: left " + left);
+                }
+                assertEquals("bounded: retain 3 plus the base", List.of(P_2, P_CM, ABOVE[0], ABOVE[1], ABOVE[2]), left);
+                assertEquals(base, pass.pinnedPositions());
+                ShadowRig.green("retention with no witness (" + (restarted ? "restarted" : "one producer") + "): left "
+                        + left);
+            } finally {
+                retention.close();
+            }
+        }
+    }
+
+    @Test
+    public void theRestoreBaseStaysPinnedAfterARestart() {
+        restoreBasePinned(true, Set.of());
+        nc("RETENTION_BASE_PIN_OFF", "the restore base was purged by retention",
+                () -> restoreBasePinned(true, Set.of(NegativeControl.RETENTION_BASE_PIN_OFF)));
+    }
+
+    @Test
+    public void theRestoreBaseStaysPinnedWithOneProducer() {
+        restoreBasePinned(false, Set.of());
+        nc("RETENTION_BASE_PIN_OFF", "the restore base was purged by retention",
+                () -> restoreBasePinned(false, Set.of(NegativeControl.RETENTION_BASE_PIN_OFF)));
+    }
+
     @Test
     public void theWitnessPairIsPinnedUnderTwoProducers() {
         witnessPairPinned(Set.of());
         nc("RETENTION_ANCHOR_PIN_OFF", "the only witness pair was purged by retention",
-                () -> witnessPairPinned(Set.of(NegativeControl.RETENTION_ANCHOR_PIN_OFF)));
+                () -> witnessPairPinned(Set.of(NegativeControl.RETENTION_ANCHOR_PIN_OFF,
+                        NegativeControl.RETENTION_BASE_PIN_OFF)));
     }
 }

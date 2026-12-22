@@ -6,6 +6,7 @@ import com.openexchange.cluster.shadow.ShadowCatalog.Scan;
 import com.openexchange.cluster.shadow.ShadowEntry.State;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  *   <li><b>Pinned</b> (never purged by retention; {@link #purge} refuses them with {@link #PURGE_CODE_PINNED} unless
  *       {@code force}): the floor's anchor and margin shadow (9.1), every restorable VERIFIED shadow between them,
- *       and the newest VERIFIED shadow (the anchor rule, which {@link ShadowCatalog#purge} also enforces). Under the
+ *       the newest VERIFIED shadow (the anchor rule, which {@link ShadowCatalog#purge} also enforces), and the restore
+ *       base: the newest VERIFIED position at or below P_cm and the one below it, witnessed or not. The floor has no
+ *       anchor while the witnesses are not counted (after a restart, with one producer); the base this node restores
+ *       from does not depend on that. At most three positions are pinned: an anchor above P_cm is the newest
+ *       position, an anchor at P_cm is the base. Under the
  *       two-producer anchor rule the anchor is the witnessed position (every copy of it is kept), while a
  *       single-producer newest VERIFIED stays pinned as the newest.
  *       Pins are recomputed from each scan (C4).</li>
@@ -42,7 +47,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ShadowRetention implements AutoCloseable {
 
-    /** {@code PURGE_REFUSED(PINNED)}: an anchor, margin or between-shadow of the floor, or the newest VERIFIED. */
+    /** {@code PURGE_REFUSED(PINNED)}: an anchor, margin or between-shadow of the floor, the restore
+     * base, or the newest VERIFIED. */
     public static final int PURGE_CODE_PINNED = -1004;
 
     private static final Set<Long> OWNED_ARCHIVES = ConcurrentHashMap.newKeySet();
@@ -116,6 +122,11 @@ public final class ShadowRetention implements AutoCloseable {
                     pins.add(v.logPosition());
                 }
             }
+        }
+        if (e.latestSnapshotPosition() >= 0 && !off.contains(NegativeControl.RETENTION_BASE_PIN_OFF)) {
+            scan.verified().stream().mapToLong(LogicalShadow::logPosition)
+                    .filter(p -> p <= e.latestSnapshotPosition())
+                    .boxed().sorted(Comparator.reverseOrder()).limit(2).forEach(pins::add);
         }
         return pins;
     }

@@ -54,6 +54,8 @@ enum NegativeControl {
     RETENTION_PURGES_CONFLICT,
     /** Retention does not pin the floor's anchor position (the witnessed pair is purged like any other). */
     RETENTION_ANCHOR_PIN_OFF,
+    /** Retention does not pin the restore base at or below P_cm: without an anchor only the newest is pinned. */
+    RETENTION_BASE_PIN_OFF,
     /** The floor's anchor rule is read as any-verified whatever the setting says. */
     ANCHOR_RULE_IGNORED,
     /** Witnesses are counted per recording instead of per distinct producer. */

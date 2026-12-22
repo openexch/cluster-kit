@@ -21,7 +21,9 @@ import java.nio.ByteOrder;
  *  40 termBaseLogPosition  48 clusterTime  56 journalEnabled  60 reserved (0)  64 journalSeq  72 imageLength
  * </pre>
  *
- * <p>The digest is unkeyed: the block binds the label to the image, it does not authenticate the producer.</p>
+ * <p>The digest is unkeyed: the block binds the label to the image, it does not authenticate the producer. The writer
+ * fills block and header from one cursor, so a producer that pairs an image with a wrong cursor writes two labels that
+ * agree; only another producer's digest of that position shows it (CONFLICT).</p>
  */
 public final class ShadowImageBlock {
 

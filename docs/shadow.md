@@ -173,8 +173,12 @@ position appeared or the floor rose. The startup pass gates purging only, not
 `/ready`.
 
 `ShadowRetention` keeps the `SHADOW_RETAIN_N` (1..1000) newest usable
-positions plus the pins (the floor's anchor and margin shadows, every
-restorable VERIFIED shadow between them, and the newest VERIFIED shadow). It
+positions plus the pins: the floor's anchor and margin shadows, every
+restorable VERIFIED shadow between them, the newest VERIFIED shadow, and the
+restore base, which is the newest VERIFIED position at or below `P_cm` and the
+one below it, witnessed or not. The base stays pinned while the floor has no
+anchor (after a restart, or with one producer). The pins are at most three
+positions, so retention keeps at most `SHADOW_RETAIN_N` + 3 positions. It
 never purges CONFLICT, FOREIGN, CORRUPT, HEADER_INVALID, TRAILER_MISMATCH,
 TRAILER_VERSION_UNSUPPORTED, ALIAS_*, SCAN_ERROR, ACTIVE, TOO_SHORT or
 NO_TRAILER copies; those are counted `shadow_retention_skipped_non_usable` and

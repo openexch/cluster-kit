@@ -886,9 +886,10 @@ public final class ShadowPuller implements AutoCloseable {
     }
 
     /**
-     * Lists one source; false (counted, the client closed for a reconnect) when it did not answer. The connect wait and
-     * the client's message timeout are the period, or the time left before {@code deadlineNs} when that is shorter (a
-     * client created with a longer timeout than this listing's bound is replaced first, uncounted).
+     * Lists one source; false (counted, the client closed for a reconnect) when it did not answer, or answered outside
+     * the bounds of {@link RemoteListing}. The connect wait, the client's message timeout and then the whole listing are
+     * each bounded by the period, or the time left before {@code deadlineNs} when that is shorter (a client created with
+     * a longer timeout than this listing's bound is replaced first, uncounted).
      */
     private boolean list(final Endpoint src, final List<long[]> descriptors, final List<String> channels,
                          final Long deadlineNs) {
@@ -925,22 +926,17 @@ public final class ShadowPuller implements AutoCloseable {
                 r.connecting = null;
                 r.everConnected = true;
             }
-            long from = 0;
-            while (true) {
-                final int before = descriptors.size();
-                final int n = r.client.listRecordingsForUri(from, ShadowCatalog.DEFAULT_LIST_BATCH, prefix,
-                        ShadowAlias.STREAM_ID,
-                        (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
-                         stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
-                         streamId, strippedChannel, originalChannel, sourceIdentity) -> {
-                            descriptors.add(new long[] {recordingId, startPosition, stopPosition});
-                            channels.add(originalChannel);
-                        });
-                if (n < ShadowCatalog.DEFAULT_LIST_BATCH || descriptors.size() == before) {
-                    return true;
-                }
-                from = descriptors.get(descriptors.size() - 1)[0] + 1;
-            }
+            final long listNs = clock.nanoTime();
+            final long listDeadlineNs = deadlineNs == null ? listNs + periodNs
+                    : listNs + Math.min(periodNs, deadlineNs - listNs);
+            RemoteListing.list(r.client, prefix, ShadowAlias.STREAM_ID, clock, listDeadlineNs,
+                    (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
+                     stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
+                     streamId, strippedChannel, originalChannel, sourceIdentity) -> {
+                        descriptors.add(new long[] {recordingId, startPosition, stopPosition});
+                        channels.add(originalChannel);
+                    });
+            return true;
         } catch (final RuntimeException unreachable) {
             counters.increment(Counter.SOURCE_UNREACHABLE_TOTAL);
             System.err.println("[SHADOW-PULL] source " + src.text() + " did not answer its listing: " + unreachable);

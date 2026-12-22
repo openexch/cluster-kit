@@ -102,6 +102,10 @@ public final class BundleCapture {
     /** D19 refusals since this class was loaded ({@code bundle_stub_refused_total}). */
     private static final java.util.concurrent.atomic.AtomicLong STUB_REFUSED = new java.util.concurrent.atomic.AtomicLong();
 
+    /** Captures refused for a snapshot without a service image since this class was loaded. */
+    private static final java.util.concurrent.atomic.AtomicLong UNKNOWN_REFUSED =
+            new java.util.concurrent.atomic.AtomicLong();
+
     /** How long the D19 payload peek may take for one staged service recording. */
     private static final long PEEK_TIMEOUT_NS = TimeUnit.MINUTES.toNanos(1);
 
@@ -329,7 +333,8 @@ public final class BundleCapture {
                     if (entry.serviceId == ConsensusModule.Configuration.SERVICE_ID) {
                         continue;
                     }
-                    if (isStubSnapshot(staging, stagedSnapshotRecordings.get(i), schema)) {
+                    final StubPeek.Kind kind = snapshotKind(staging, stagedSnapshotRecordings.get(i));
+                    if (kind != StubPeek.Kind.FULL) {
                         for (final long staged : stagedSnapshotRecordings) {
                             try {
                                 staging.purgeRecording(staged);
@@ -337,6 +342,11 @@ public final class BundleCapture {
                                 System.out.println("[BUNDLE] could not delete staged snapshot recording "
                                         + staged + ", the next successful capture sweeps it: " + e);
                             }
+                        }
+                        if (kind == StubPeek.Kind.UNKNOWN) {
+                            UNKNOWN_REFUSED.incrementAndGet();
+                            throw new IllegalStateException("[BUNDLE] REFUSED (serviceId=" + entry.serviceId + "): "
+                                    + unknownRefusal(selection.logPosition));
                         }
                         STUB_REFUSED.incrementAndGet();
                         final String reason = stubRefusal(selection.logPosition);
@@ -490,6 +500,17 @@ public final class BundleCapture {
                 + "the covering shadow, which BundleCapture cannot capture yet";
     }
 
+    /** The refusal text of a service snapshot that holds no service image. */
+    static String unknownRefusal(final long snapshotPosition) {
+        return "snapshot at " + snapshotPosition + " holds no service image (no service message after its container"
+                + " frames); a bundle of it could not be restored";
+    }
+
+    /** Captures refused because a service snapshot of the newest group holds no service image. */
+    public static long unknownSnapshotRefusals() {
+        return UNKNOWN_REFUSED.get();
+    }
+
     /** {@code bundle_stub_refused_total}: captures refused because the newest snapshot was a stub. */
     public static long stubRefusals() {
         return STUB_REFUSED.get();
@@ -501,16 +522,17 @@ public final class BundleCapture {
      * (snapshot marker BEGIN, client sessions, marker END), and look at the first service message. A stub is
      * exactly {@link ShadowStub#ENVELOPED_LENGTH} bytes behind the kit envelope with {@code schema.stubTag()} as its
      * first payload long; the envelope CRC is checked when the whole stub is in hand. The read stops at the first
-     * service message, so a full image is never read past its first chunk.
+     * service message, so a full image is never read past its first chunk. A recording without one is
+     * {@link StubPeek.Kind#UNKNOWN}, which is refused as well: nothing shows that it restores.
      */
-    static boolean isStubSnapshot(final StagingArchive staging, final long recordingId, final EngineSchema schema) {
+    static StubPeek.Kind snapshotKind(final StagingArchive staging, final long recordingId) {
         final StagingArchive.Descriptor d = staging.describe(recordingId);
         if (d == null) {
             throw new IllegalStateException("[BUNDLE] no catalog entry for staged snapshot recording " + recordingId);
         }
         return StubPeek.peek(staging.archive().context().aeron(), staging.archive(), SystemNanoClock.INSTANCE,
                 recordingId, d.startPosition(), d.stopPosition(), SystemNanoClock.INSTANCE.nanoTime()
-                        + PEEK_TIMEOUT_NS) == StubPeek.Kind.STUB;
+                        + PEEK_TIMEOUT_NS);
     }
 
     // ---- recording.log ----

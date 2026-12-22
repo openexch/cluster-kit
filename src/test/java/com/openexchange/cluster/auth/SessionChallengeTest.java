@@ -9,7 +9,7 @@ import static org.junit.Assert.*;
 public class SessionChallengeTest {
     private static final String SPEC = "1:ADMIN:" + "ab".repeat(32);
     private final ClusterCredentials credentials = ClusterCredentials.fromSpec(SPEC);
-    private final ClusterAuthenticator auth = ClusterAuthenticator.forSessions(
+    private final TimedAuthenticator auth = TimedAuthenticator.forSessions(
             AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE), 2, () -> 100L);
 
     private static class Proxy implements SessionProxy {
@@ -44,6 +44,8 @@ public class SessionChallengeTest {
         assertFalse(java.util.Arrays.equals(p.challenge, next.challenge));
         auth.onChallengeResponse(11, proof, 5);
         auth.onChallengedSession(next, 6);
+        assertNull(next.principal);
+        auth.onChallengedSession(next, 101);
         assertTrue(next.rejected);
     }
 
@@ -70,7 +72,7 @@ public class SessionChallengeTest {
     }
 
     @Test public void archiveProofUsesSeparateDomainAndNeverAcceptsBackupCredentials() {
-        var archive = ClusterAuthenticator.forArchive(AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE));
+        var archive = TimedAuthenticator.forArchive(AuthKeyTable.fromSpec(SPEC + "::users=*", AuthTestPolicies.CORE));
         var client = credentials.archiveSupplier();
         Proxy p = new Proxy();
         archive.onConnectRequest(11, client.encodedCredentials(), 0);
@@ -87,6 +89,8 @@ public class SessionChallengeTest {
         archive.onConnectedSession(next, 5);
         archive.onChallengeResponse(11, proof, 6);
         archive.onChallengedSession(next, 7);
+        assertNull(next.principal);
+        archive.onChallengedSession(next, 6 + ClusterAuthenticator.WRONG_PROOF_GRACE_MS);
         assertTrue(next.rejected);
         Proxy backup = new Proxy() { public long sessionId() { return -1; } };
         archive.onConnectRequest(-1, credentials.encode(), 8);

@@ -609,6 +609,73 @@ public class ReplicaProcessSmokeTest {
                 + " snapshot recording(s) retrieved with the REPLICA credential");
     }
 
+    /**
+     * Another process queries the same member every three seconds with the REPLICA key's hello, takes each challenge
+     * and never answers; every second one also drops its response channel. The replica still gets its answer.
+     */
+    @Test(timeout = 180_000)
+    public void otherBackupQueriesDoNotStopTheReplica() throws Exception {
+        protectedMember = true;
+        replicaCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier();
+        backupCredentials = com.openexchange.cluster.ArchiveCredentialsRig.PEER.backupSupplier();
+        startMember();
+        send(20);
+        final io.aeron.Aeron aeron = client.context().aeron();
+        final java.util.concurrent.atomic.AtomicInteger challenged = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        final String responseChannel = "aeron:udp?endpoint=localhost:" + com.openexchange.cluster.TestPorts.freeUdpPort();
+        final Thread other = new Thread(() -> {
+            final UnsafeBuffer buffer = new UnsafeBuffer(new byte[512]);
+            final byte[] hello = backupCredentials.encodedCredentials();
+            final List<io.aeron.Subscription> open = new java.util.ArrayList<>();
+            try (io.aeron.ExclusivePublication consensus = aeron.addExclusivePublication(
+                    "aeron:udp?endpoint=" + ep(3), ConsensusModule.Configuration.consensusStreamId())) {
+                for (int i = 0; !stop.get(); i++) {
+                    final int stream = 7_000 + i;
+                    final io.aeron.Subscription responses = aeron.addSubscription(responseChannel,
+                            stream);
+                    open.add(responses);
+                    final io.aeron.cluster.codecs.BackupQueryEncoder q =
+                            new io.aeron.cluster.codecs.BackupQueryEncoder();
+                    q.wrapAndApplyHeader(buffer, 0, new io.aeron.cluster.codecs.MessageHeaderEncoder())
+                            .correlationId(aeron.nextCorrelationId()).responseStreamId(stream)
+                            .version(AeronCluster.Configuration.PROTOCOL_SEMANTIC_VERSION)
+                            .responseChannel(responseChannel)
+                            .putEncodedCredentials(hello, 0, hello.length);
+                    final int length = io.aeron.cluster.codecs.MessageHeaderEncoder.ENCODED_LENGTH
+                            + q.encodedLength();
+                    while (consensus.offer(buffer, 0, length) < 0 && !stop.get()) {
+                        Thread.yield();
+                    }
+                    final long until = System.currentTimeMillis() + 3_000;
+                    while (System.currentTimeMillis() < until && !stop.get()) {
+                        if (responses.poll((b, o, l, h) -> challenged.incrementAndGet(), 1) > 0 && i % 2 == 1) {
+                            responses.close();
+                            break;
+                        }
+                        Thread.yield();
+                    }
+                    while (System.currentTimeMillis() < until && !stop.get()) {
+                        Thread.yield();
+                    }
+                }
+            } finally {
+                CloseHelper.quietCloseAll(open);
+            }
+        }, "other-backup-queries");
+        other.start();
+        try {
+            await("the other process is challenged", () -> challenged.get() >= 1, 30_000);
+            replica = startReplica(new Binding());
+            await("a backup response", () -> replica.events().responses() >= 1 || !fatals.isEmpty(), 30_000);
+        } finally {
+            stop.set(true);
+            other.join(10_000);
+        }
+        assertTrue("fatal: " + fatals, fatals.isEmpty());
+        assertEquals("only the replica proved a key", 1, memberAuthenticator.acceptedCount() - clientSessions());
+    }
+
     /** The same member archive with the REPLICA key id and a wrong secret: no replay, no snapshot, nothing applied. */
     @Test(timeout = 180_000)
     public void aProtectedMemberArchiveRefusesAWrongReplicaCredential() throws IOException {

@@ -67,9 +67,11 @@ final class SessionChallenge {
         final byte[] principal;
         final byte[] challenge;
         final long started;
-        private byte[] expected;
+        private final byte[] expected;
         boolean sent;
         boolean verified;
+        private boolean wrongSeen;
+        private long firstWrongMs;
 
         Pending(AuthKeyTable.Key key, byte[] challenge, long now) {
             this.principal = key.principal().encode();
@@ -78,24 +80,40 @@ final class SessionChallenge {
             this.expected = sign(key.secret(), challenge);
         }
 
-        /** One answer per challenge: the first one decides, a later one is never compared. */
-        void answer(byte[] proof) {
-            verified = sent && expected != null && proof != null && proof.length == 32 &&
-                    MessageDigest.isEqual(expected, proof);
-            expected = null;
+        /**
+         * Compares one answer. The right proof decides and nothing after it changes that; a wrong one leaves the
+         * challenge open for the right one and is only noted. Constant work: the expected proof was computed once.
+         *
+         * @return true when the challenge has its right proof
+         */
+        boolean answer(byte[] proof, long now) {
+            if (!verified) {
+                verified = sent && proof != null && proof.length == expected.length &&
+                        MessageDigest.isEqual(expected, proof);
+                if (!verified && !wrongSeen) {
+                    wrongSeen = true;
+                    firstWrongMs = now;
+                }
+            }
+            return verified;
         }
 
-        boolean answered() {
-            return expected == null;
+        /** A wrong proof came {@code graceMs} or longer ago and the right one has not followed. */
+        boolean wrongFor(long graceMs, long now) {
+            return !verified && wrongSeen && now - firstWrongMs >= graceMs;
         }
     }
 
-    static Pending begin(AuthKeyTable keys, long session, byte[] hello, long now, SecureRandom random, Domain domain) {
+    /** The key a hello names, or null when it is not a hello or names no key of the table. */
+    static AuthKeyTable.Key keyOf(AuthKeyTable keys, byte[] hello) {
         if (hello == null || hello.length != HELLO || hello[0] != VERSION) {
             return null;
         }
-        final int id = ByteBuffer.wrap(hello).order(ByteOrder.LITTLE_ENDIAN).getInt(2);
-        final AuthKeyTable.Key key = keys.sessionKey(id, hello[1]);
+        return keys.sessionKey(ByteBuffer.wrap(hello).order(ByteOrder.LITTLE_ENDIAN).getInt(2), hello[1]);
+    }
+
+    static Pending begin(AuthKeyTable keys, long session, byte[] hello, long now, SecureRandom random, Domain domain) {
+        final AuthKeyTable.Key key = keyOf(keys, hello);
         if (key == null) {
             return null;
         }

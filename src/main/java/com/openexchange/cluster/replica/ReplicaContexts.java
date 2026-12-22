@@ -280,27 +280,4 @@ public final class ReplicaContexts {
                 .errorHandler(Objects.requireNonNull(errorHandler, "errorHandler"))
                 .terminationHook(Objects.requireNonNull(terminationHook, "terminationHook"));
     }
-
-    /**
-     * A cool-down or query interval below the members' backup window locks a reset loop out
-     * (one {@code -1} request per member per window, CA:46-47, CA:173-189). Settings, not limits: the hazard is
-     * a CRITICAL line, never a refusal. Returns the lines (empty when none).
-     */
-    public static java.util.List<String> windowWarnings(final ReplicaConfig c) {
-        final java.util.List<String> lines = new java.util.ArrayList<>();
-        // the window plus one second, as the default cool-down: 12 000 with the 11 000 window
-        final long minimum = c.memberBackupWindowMs + 1_000;
-        if (c.backupCooldownMs < minimum) {
-            lines.add("CRITICAL: REPLICA_BACKUP_COOLDOWN_MS=" + c.backupCooldownMs
-                    + " below the members' backup window (REPLICA_MEMBER_BACKUP_WINDOW_MS=" + c.memberBackupWindowMs
-                    + " + 1000): a backup reset loop re-queries a member inside its window and is AUTHENTICATION_REJECTED"
-                    + " (locked out)");
-        }
-        if (c.backupQueryIntervalMs < minimum) {
-            lines.add("CRITICAL: REPLICA_BACKUP_QUERY_INTERVAL_MS=" + c.backupQueryIntervalMs
-                    + " below the members' backup window (REPLICA_MEMBER_BACKUP_WINDOW_MS=" + c.memberBackupWindowMs
-                    + " + 1000): steady-state queries become ambiguous");
-        }
-        return lines;
-    }
 }

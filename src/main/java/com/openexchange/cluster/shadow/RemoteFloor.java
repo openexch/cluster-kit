@@ -392,6 +392,9 @@ public final class RemoteFloor implements AutoCloseable {
                         + " listing again");
             }
         } catch (final RuntimeException unreachable) {
+            if (!running) {
+                return; // the close ended the listing: the loop closes the clients
+            }
             CloseHelper.quietCloseAll(s.connecting, s.client);
             s.connecting = null;
             s.client = null;
@@ -414,7 +417,7 @@ public final class RemoteFloor implements AutoCloseable {
         final boolean foreign = off.contains(NegativeControl.REMOTE_FLOOR_FOREIGN_ACCEPTED);
         final FloorAttestation[] best = {null};
         RemoteListing.list(s.client, FloorAttestation.prefix(engineId), FloorAttestation.STREAM_ID, clock,
-                clock.nanoTime() + periodNs,
+                clock.nanoTime() + periodNs, () -> running,
                 (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition,
                  stopPosition, initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId,
                  streamId, strippedChannel, originalChannel, sourceIdentity) -> {
@@ -450,8 +453,9 @@ public final class RemoteFloor implements AutoCloseable {
     }
 
     /**
-     * Stops the listing thread (it closes its clients on its way out; a thread that does not stop within a period
-     * plus 5 s is left to, logged) and drops every listing.
+     * Stops the listing thread and drops every listing. A connect or a listing in progress ends at once, whether its
+     * source answers or not, and the thread closes its clients on its way out (one that does not stop within a period
+     * plus 5 s is left to, logged).
      */
     @Override
     public void close() {

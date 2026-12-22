@@ -326,6 +326,22 @@ checks again after the same number of further failures. A leader archive that
 refuses the member's credential is named as such (`CRITICAL ... authentication
 rejected`), never as a timeout.
 
+A member checks the version (`MemberCompat`, generation and level) of every
+leadership term message, log and snapshot before it applies anything from it,
+and stops on one it cannot share a cluster with:
+
+| Where the version came from | Exit | Why |
+|---|---|---|
+| Its own log or snapshot at start, `member-compat.seen`, its own wiring | 78 | A restart finds the same. The units leave it down until a compatible build is installed. |
+| A message or the live log of another member while it runs | 1 | The next start may hear otherwise. The units restart it. |
+
+```
+Core node FATAL (exit 1): member version incompatible: this build is g8.0 (build abc1234), another member sent g9.0; a cluster runs level N and N-1 of one generation; nothing was applied, this member restarts and checks again; if this repeats, install a compatible build - node exiting, ...
+```
+
+A member of another version stops this way after every start for as long as the
+cluster runs the other one; the unit's restart delay is the pace.
+
 Both the pruner and the watchdogs open their own Aeron clients on the member's
 driver directory, so they behave the same with an embedded driver and an
 external one. The pruner takes that directory from the live Aeron client of
@@ -700,10 +716,10 @@ The engine keeps the returned `TailReport` for the life of the process (it holds
 the lock), calls `verifyAfterLaunch` once the archive runs, adds
 `TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
 and passes its archive directory to `EngineLifecycle.watchQuorum(context,
-archiveDir, peerArchiveCredentials)` so the catch-up watchdog exits 78
-instead of 1 when a member with a pending loss flag can no longer catch up
-(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
-`FLAGGED_LOSS_BELOW_LEADER_LOG_START`).
+archiveDir, peerArchiveCredentials)` so the catch-up watchdog's line names the
+loss and the reseed when a member with a pending loss flag can no longer catch
+up (`reason=HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
+`FLAGGED_LOSS_BELOW_LEADER_LOG_START`). The exit is 1, as without a flag.
 
 ## License
 

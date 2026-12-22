@@ -150,9 +150,10 @@ public final class EngineLifecycle {
     public static final int EXIT_RESTART = 3;
     /**
      * Status of a node-local refusal a restart cannot fix: this build cannot run what the cluster recorded (a member
-     * version outside the window, a behaviour the jar lacks, a jar below the recorded wire ceiling) or a removed
-     * setting is present. The units never restart it ({@code RestartPreventExitStatus=78}); the recovery is a
-     * compatible build or the setting removed.
+     * version outside the window in this member's own log, snapshot or {@code seen} file, a behaviour the jar lacks, a
+     * jar below the recorded wire ceiling) or a removed setting is present. What another member sends while this one
+     * runs never leads to it: that exits {@link #EXIT_FATAL} ({@link MemberCompat.Origin}). The units never restart it
+     * ({@code RestartPreventExitStatus=78}); the recovery is a compatible build or the setting removed.
      */
     public static final int EXIT_CONFIG = 78;
 
@@ -445,8 +446,8 @@ public final class EngineLifecycle {
 
     /**
      * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context, io.aeron.security.CredentialsSupplier)}, with
-     * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog exits
-     * {@link #EXIT_CONFIG} naming the cut instead of {@link #EXIT_FATAL}.
+     * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog's line names
+     * the loss and the reseed.
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
                                       final java.io.File archiveDir,

@@ -102,6 +102,10 @@ final class ThreeMemberCluster implements AutoCloseable {
          * (module state INIT) until the service acknowledges its start.
          */
         volatile java.util.concurrent.CountDownLatch startGate;
+        /** The member version of the next start, wired as the engines do; null: Aeron's defaults, no refusal. */
+        MemberCompat compat;
+        /** Whose version check the next start takes from the kit; the other side accepts every version. */
+        CheckedBy checkedBy = CheckedBy.BOTH;
 
         Node(final int id) {
             this.id = id;
@@ -127,6 +131,9 @@ final class ThreeMemberCluster implements AutoCloseable {
             return log.stream().anyMatch(l -> l.contains(text));
         }
     }
+
+    /** Which component of a member asks the kit's validator ({@link Node#checkedBy}). */
+    enum CheckedBy { BOTH, SERVICE_ONLY, NONE }
 
     /** The consensus module's idle strategy, with the {@link Node#holdAfterVote} hold. */
     static final class HoldingIdleStrategy implements IdleStrategy {
@@ -354,6 +361,30 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .leaderHeartbeatTimeoutNs(TimeUnit.SECONDS.toNanos(1))
                 .terminationTimeoutNs(TimeUnit.SECONDS.toNanos(2))
                 .errorHandler(n.errors::add);
+        final ClusteredServiceContainer.Context serviceContext = new ClusteredServiceContainer.Context()
+                .aeronDirectoryName(aeronDir(id))
+                .archiveContext(localArchive(id))
+                .clusterDir(clusterDir)
+                .clusteredService(n.service)
+                .serviceId(0)
+                .idleStrategySupplier(BackoffIdleStrategy::new)
+                .errorHandler(n.errors::add);
+        if (n.compat != null) {
+            final org.agrona.ErrorHandler toLifecycle = t -> {
+                n.errors.add(t);
+                lifecycle.onError(t, false);
+            };
+            consensusContext.errorHandler(toLifecycle);
+            serviceContext.errorHandler(toLifecycle);
+            MemberCompat.install(consensusContext, List.of(serviceContext), n.compat,
+                    MemberCompat.fatalOnRefusal(lifecycle, new BuildInfo("1.0", "abc1234")));
+            if (n.checkedBy != CheckedBy.BOTH) {
+                consensusContext.appVersionValidator((own, other) -> true);
+            }
+            if (n.checkedBy == CheckedBy.NONE) {
+                serviceContext.appVersionValidator((own, other) -> true);
+            }
+        }
         if (standAloneDriver) {
             n.mediaDriver = MediaDriver.launch(driverContext);
             n.archive = Archive.launch(archiveContext);
@@ -365,14 +396,7 @@ final class ThreeMemberCluster implements AutoCloseable {
         if (lifecycle != null) {
             lifecycle.watchQuorum(n.consensus(), ArchiveCredentialsRig.PEER.archiveSupplier());
         }
-        n.container = ClusteredServiceContainer.launch(new ClusteredServiceContainer.Context()
-                .aeronDirectoryName(aeronDir(id))
-                .archiveContext(localArchive(id))
-                .clusterDir(clusterDir)
-                .clusteredService(n.service)
-                .serviceId(0)
-                .idleStrategySupplier(BackoffIdleStrategy::new)
-                .errorHandler(n.errors::add));
+        n.container = ClusteredServiceContainer.launch(serviceContext);
         // the engines' wiring: one pruner per member, caught-up gate, the retention report on the leader
         final ClusteredServiceContainer.Context cc = n.container.context();
         final CountingService service = n.service;

@@ -50,10 +50,10 @@ import java.util.function.Supplier;
  * logs one line with what it found and checks again after the same number of further failures (or the same wait).
  * A catch-up that is joined (FOLLOWER_CATCHUP and later, or CLOSED) clears the count.</p>
  *
- * <p>When the archive's loss flag ({@link ArchiveLossAck}) is pending, log is missing on this member and a restart
- * cannot help, only a reseed does: the line carries the flag's text and the exit is
- * {@link EngineLifecycle#EXIT_CONFIG}, with reason {@code HOST_RESTART_CUT_BELOW_LEADER_LOG_START} when the flag names
- * a cut of the log after a host restart, else {@code FLAGGED_LOSS_BELOW_LEADER_LOG_START}.</p>
+ * <p>When the archive's loss flag ({@link ArchiveLossAck}) is pending, the line also carries the flag's text, the step
+ * (reseed) and a reason: {@code HOST_RESTART_CUT_BELOW_LEADER_LOG_START} when the flag names a cut of the log after a
+ * host restart, else {@code FLAGGED_LOSS_BELOW_LEADER_LOG_START}. The exit is 1 here too: who leads, and which
+ * recording is its log, is what another member's message says, and the next start may hear otherwise.</p>
  *
  * <p>The poller reads the election counters under the poll lock and stops before the components close
  * ({@link EngineLifecycle#awaitStop}). The position check runs outside the lock, on archive clients of its own that
@@ -256,8 +256,7 @@ public final class CatchupWatchdog {
         tripped = true;
         final ArchiveLossAck.Status loss = lossFlag == null ? null : lossFlag.get();
         if (loss != null && loss.pending()) {
-            // log is missing on this member (cut after a host restart, or lost another way): a restart cannot bring
-            // it back
+            // log is missing on this member (cut after a host restart, or lost another way): the operator reseeds it
             final boolean cut = ArchiveLossAck.logCut(loss);
             final String reason = cut ? "HOST_RESTART_CUT_BELOW_LEADER_LOG_START"
                     : "FLAGGED_LOSS_BELOW_LEADER_LOG_START";
@@ -266,8 +265,8 @@ public final class CatchupWatchdog {
                     + " (member " + d.leaderMemberId() + ") " + (cut ? "after this member cut its log at a host restart"
                     : "with a possible loss flagged on this member") + " ("
                     + loss.healthText() + "); reason=" + reason + " step=reseed this member; exiting "
-                    + EngineLifecycle.EXIT_CONFIG);
-            lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, reason + ": log position " + d.ownPosition()
+                    + EngineLifecycle.EXIT_FATAL);
+            lifecycle.fatal(EngineLifecycle.EXIT_FATAL, reason + ": log position " + d.ownPosition()
                     + (cut ? " (cut after a host restart)" : " (with a possible loss flagged)")
                     + " is below the leader's log start position " + d.leaderLogStart()
                     + " (leader member " + d.leaderMemberId() + "); reseed this member");

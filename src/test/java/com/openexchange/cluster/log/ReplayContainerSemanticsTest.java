@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.log;
 
+import com.openexchange.cluster.MemberCompat;
 import com.openexchange.cluster.testkit.ClusterLogWriter;
 import com.openexchange.cluster.testkit.ForbiddenAgnosticProbe;
 import com.openexchange.cluster.testkit.ForbiddenClockProbe;
@@ -283,6 +284,30 @@ public class ReplayContainerSemanticsTest {
         assertEquals(List.of("genesis"), refused.calls);
         assertTrue(refusing.failed());
         assertEquals(LogCursor.GENESIS, refusing.cursor());
+    }
+
+    /** A replay process reads its own copy of the log: the kit's validator refuses it as own state, exit 78. */
+    @Test
+    public void theMembersValidatorRefusesAReplayedLogAsOwnState() {
+        final MemberCompat own = MemberCompat.of(1, 0);
+        final List<String> calls = new ArrayList<>();
+        final ReplayContainer c = new ReplayContainer(new ProbeEngine(), own.appVersion(),
+                MemberCompat.validator(own, new MemberCompat.Refusal() {
+                    @Override
+                    public void refuse(final MemberCompat mine, final MemberCompat other) {
+                        calls.add("own state " + other);
+                    }
+
+                    @Override
+                    public void refusePeer(final MemberCompat mine, final MemberCompat other) {
+                        calls.add("peer " + other);
+                    }
+                }), CLUSTER_MS, ShadowTriggerListener.NONE);
+        c.genesis();
+        assertEquals(ReplayStoppedException.Reason.INCOMPATIBLE_APP_VERSION,
+                refusal(() -> c.onNewLeadershipTermEvent(1, 96, 5, 0, 0, 1, TimeUnit.MILLISECONDS,
+                        MemberCompat.of(2, 0).appVersion())));
+        assertEquals(List.of("own state g2.0"), calls);
     }
 
     @Test

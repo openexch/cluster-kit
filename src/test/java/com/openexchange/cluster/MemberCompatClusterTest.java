@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
-import io.aeron.Aeron;
-import io.aeron.Publication;
-import io.aeron.cluster.ConsensusModule;
 import io.aeron.cluster.codecs.MessageHeaderEncoder;
 import io.aeron.cluster.codecs.NewLeadershipTermEncoder;
-import io.aeron.driver.MediaDriver;
-import io.aeron.driver.ThreadingMode;
 import org.agrona.ExpandableArrayBuffer;
 import org.junit.After;
 import org.junit.Before;
@@ -81,20 +76,12 @@ public class MemberCompatClusterTest {
 
     /** One NewLeadershipTerm of {@code version} on the member's consensus endpoint. */
     private void sendLeadershipTerm(final int member, final MemberCompat version) {
-        final String dir = new File(baseDir, "sender-driver").getAbsolutePath();
-        try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(dir)
-                .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
-             Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
-             Publication out = aeron.addExclusivePublication("aeron:udp?term-length=64k|endpoint=localhost:"
-                     + cluster.consensusPort(member), ConsensusModule.Configuration.consensusStreamId())) {
-            final ExpandableArrayBuffer buffer = new ExpandableArrayBuffer();
-            final NewLeadershipTermEncoder term = new NewLeadershipTermEncoder()
-                    .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
-            term.leadershipTermId(0).appVersion(version.appVersion());
-            final int length = MessageHeaderEncoder.ENCODED_LENGTH + term.encodedLength();
-            ThreeMemberCluster.await("the message to be sent", 20_000, () -> out.offer(buffer, 0, length) > 0);
-            ThreeMemberCluster.await("the member to stop", 20_000, cluster.node(member).lifecycle::stopRequested);
-        }
+        final ExpandableArrayBuffer buffer = new ExpandableArrayBuffer();
+        final NewLeadershipTermEncoder term = new NewLeadershipTermEncoder()
+                .wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
+        term.leadershipTermId(0).appVersion(version.appVersion());
+        cluster.sendToConsensus(member, buffer, MessageHeaderEncoder.ENCODED_LENGTH + term.encodedLength(),
+                cluster.node(member).lifecycle::stopRequested);
     }
 
     private static List<String> files(final File dir) throws Exception {

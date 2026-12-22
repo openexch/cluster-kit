@@ -159,8 +159,8 @@ public class EngineLifecycleProcessTest {
     }
 
     @Test
-    public void clusterTerminationExitsZero() throws Exception {
-        run("cluster-terminated", false, 10_000, List.of(0));
+    public void clusterTerminationExitsOne() throws Exception {
+        run("cluster-terminated", false, 10_000, List.of(1));
     }
 
     @Test
@@ -258,7 +258,7 @@ public class EngineLifecycleProcessTest {
     /** install (a process that is not a member) reads only its three settings: the member's may be unset. */
     @Test
     public void installRunsWithoutTheMemberSettings() throws Exception {
-        run("plain-cluster-terminated", false, 10_000, List.of(0), withoutMemberOnlySettings());
+        run("plain-cluster-terminated", false, 10_000, List.of(1), withoutMemberOnlySettings());
     }
 
     /** Child: the engine-main shape; a mode starting "plain-" installs a lifecycle that is not a member's. */

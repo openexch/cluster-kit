@@ -342,6 +342,14 @@ Core node FATAL (exit 1): member version incompatible: this build is g8.0 (build
 A member of another version stops this way after every start for as long as the
 cluster runs the other one; the unit's restart delay is the pace.
 
+A cluster termination (`ClusterTool shutdown` or `abort`, or a termination
+position another member sends) exits 1 too, so the units start the member again
+on its own files. To keep a member down, stop its unit.
+
+```
+Core node stopping (exit 1): the cluster terminated this node, this process was not asked to stop - a supervisor restarts it; stop the unit to keep it down
+```
+
 Both the pruner and the watchdogs open their own Aeron clients on the member's
 driver directory, so they behave the same with an embedded driver and an
 external one. The pruner takes that directory from the live Aeron client of
@@ -716,10 +724,10 @@ The engine keeps the returned `TailReport` for the life of the process (it holds
 the lock), calls `verifyAfterLaunch` once the archive runs, adds
 `TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
 and passes its archive directory to `EngineLifecycle.watchQuorum(context,
-archiveDir, peerArchiveCredentials)` so the catch-up watchdog's line names the
-loss and the reseed when a member with a pending loss flag can no longer catch
-up (`reason=HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
-`FLAGGED_LOSS_BELOW_LEADER_LOG_START`). The exit is 1, as without a flag.
+archiveDir, peerArchiveCredentials)` so the catch-up watchdog exits 78
+instead of 1 when a member with a pending loss flag can no longer catch up
+(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
+`FLAGGED_LOSS_BELOW_LEADER_LOG_START`).
 
 ## License
 

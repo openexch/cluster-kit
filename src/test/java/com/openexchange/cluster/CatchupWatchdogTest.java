@@ -111,11 +111,10 @@ public class CatchupWatchdogTest {
 
     /**
      * The member cut its own log after a host restart (the loss flag is pending): the cut range is what it misses,
-     * so the line carries the named reason, the cut and the reseed. The exit stays 1: the leader and its log recording
-     * are named by another member's message.
+     * a restart cannot bring it back, so the exit is 78 with the named reason and the cut in the line.
      */
     @Test
-    public void belowTheLeadersLogStartAfterAHostRestartCutItExitsNamingTheCut() throws Exception {
+    public void belowTheLeadersLogStartAfterAHostRestartCutItExits78NamingTheCut() throws Exception {
         final java.io.File dir = java.nio.file.Files.createTempDirectory("catchup-loss-").toFile();
         try {
             ArchiveLossAck.raise(dir, "recording=0 kind=log cut_position=3105056 previous_end=3200000"
@@ -134,16 +133,16 @@ public class CatchupWatchdogTest {
                     && critical.get(0).contains("cut at 3105056")
                     && critical.get(0).contains("reason=HOST_RESTART_CUT_BELOW_LEADER_LOG_START")
                     && critical.get(0).contains("step=reseed this member")
-                    && critical.get(0).contains("exiting 1"));
+                    && critical.get(0).contains("exiting 78"));
             lf.awaitStop();
             lf.finish();
-            assertEquals(List.of(1), halts);
+            assertEquals(List.of(78), halts);
         } finally {
             org.agrona.IoUtil.delete(dir, true);
         }
     }
 
-    /** A flag that names no cut of the log: the same, without the claim that the member cut its log. */
+    /** A flag that names no cut of the log: exit 78 as well, without the claim that the member cut its log. */
     @Test
     public void belowTheLeadersLogStartWithAnotherFlaggedLossNamesThatLoss() throws Exception {
         for (final String loss : List.of("recording=0 kind=log end_position=0 no_segment_file=1 recorded_position=512",
@@ -166,7 +165,7 @@ public class CatchupWatchdogTest {
                         && !critical.get(0).contains("cut its log"));
                 lf.awaitStop();
                 lf.finish();
-                assertEquals(List.of(1), halts);
+                assertEquals(List.of(78), halts);
             } finally {
                 org.agrona.IoUtil.delete(dir, true);
             }

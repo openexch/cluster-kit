@@ -31,8 +31,9 @@ import java.util.function.IntConsumer;
  *   <li>SIGTERM (any JVM shutdown) stops the node cleanly: the JVM shutdown hook wakes the main thread, which
  *       closes the components, and waits at most the shutdown timeout for that close; the JVM then exits with the
  *       signal's status (143), whether or not the close finished.</li>
- *   <li>A cluster-requested termination (the consensus module / service container termination hook with no fault
- *       recorded) exits 0.</li>
+ *   <li>A cluster termination (the consensus module / service container termination hook with no fault recorded)
+ *       exits 1: another member's message or the cluster's shutdown or abort control ended the node, not a stop of
+ *       this process, so the supervisor restarts it. A node is stopped for good by its unit.</li>
  *   <li>The first stop cause wins, except that a fault upgrades a cluster termination (Aeron runs the termination
  *       hook before it reports the unexpected agent termination behind it). Nothing upgrades a signal stop.</li>
  *   <li>Driver loss with an external driver (an Aeron client reports {@code DriverTimeoutException},
@@ -137,10 +138,8 @@ public final class EngineLifecycle {
     public static final long MIN_CATCHUP_REFUSAL_WAIT_MS = 1_000;
     public static final long MAX_CATCHUP_REFUSAL_WAIT_MS = 3_600_000;
 
-    /** Status of a fatal fault (driver death, unexpected agent termination, startup failure). */
+    /** Status of a fatal fault (driver death, unexpected agent termination, startup failure) or a cluster termination. */
     public static final int EXIT_FATAL = 1;
-    /** Status of a cluster-requested termination. */
-    public static final int EXIT_CLUSTER_TERMINATED = 0;
     /** Status the JVM gives a SIGTERM stop (128 + 15); used when driver loss halts a signal stop in progress. */
     public static final int EXIT_SIGNAL = 143;
     /**
@@ -151,9 +150,10 @@ public final class EngineLifecycle {
     /**
      * Status of a node-local refusal a restart cannot fix: this build cannot run what the cluster recorded (a member
      * version outside the window in this member's own log, snapshot or {@code seen} file, a behaviour the jar lacks, a
-     * jar below the recorded wire ceiling) or a removed setting is present. What another member sends while this one
-     * runs never leads to it: that exits {@link #EXIT_FATAL} ({@link MemberCompat.Origin}). The units never restart it
-     * ({@code RestartPreventExitStatus=78}); the recovery is a compatible build or the setting removed.
+     * jar below the recorded wire ceiling), a removed setting is present, or this member lost log and can no longer
+     * catch up ({@link CatchupWatchdog}). A version another member sends while this one runs exits {@link #EXIT_FATAL}
+     * ({@link MemberCompat.Origin}). The units never restart it ({@code RestartPreventExitStatus=78}); the recovery is
+     * a compatible build, the setting removed, or a reseed.
      */
     public static final int EXIT_CONFIG = 78;
 
@@ -446,8 +446,8 @@ public final class EngineLifecycle {
 
     /**
      * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context, io.aeron.security.CredentialsSupplier)}, with
-     * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog's line names
-     * the loss and the reseed.
+     * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog exits
+     * {@link #EXIT_CONFIG} naming the cut instead of {@link #EXIT_FATAL}.
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
                                       final java.io.File archiveDir,
@@ -627,9 +627,15 @@ public final class EngineLifecycle {
         }
     }
 
-    /** The consensus module's and the service container's termination hook. */
+    /**
+     * The consensus module's and the service container's termination hook: exit {@link #EXIT_FATAL}, so the supervisor
+     * restarts the node. Nothing changes when a stop is already recorded (a signal, a fault).
+     */
     public void onClusterTermination() {
-        record(new Stop(Cause.CLUSTER_TERMINATED, EXIT_CLUSTER_TERMINATED, "cluster termination hook"));
+        if (record(new Stop(Cause.CLUSTER_TERMINATED, EXIT_FATAL, "cluster termination hook"))) {
+            log.accept(name + " stopping (exit " + EXIT_FATAL + "): the cluster terminated this node, this process was"
+                    + " not asked to stop - a supervisor restarts it; stop the unit to keep it down");
+        }
     }
 
     /**
@@ -784,7 +790,7 @@ public final class EngineLifecycle {
 
     /**
      * Main thread, after the components are closed: decide the exit. A fault halts with its status, a cluster
-     * termination halts with 0; a signal stop returns (the JVM is already exiting with the signal's status).
+     * termination halts with 1; a signal stop returns (the JVM is already exiting with the signal's status).
      */
     public void finish() {
         final Stop s = stop.get();

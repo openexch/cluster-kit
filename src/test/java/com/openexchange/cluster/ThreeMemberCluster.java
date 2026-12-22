@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster;
 
+import io.aeron.Aeron;
 import io.aeron.ExclusivePublication;
 import io.aeron.Image;
+import io.aeron.Publication;
 import io.aeron.archive.Archive;
 import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.client.AeronArchive;
@@ -385,6 +387,11 @@ final class ThreeMemberCluster implements AutoCloseable {
                 serviceContext.appVersionValidator((own, other) -> true);
             }
         }
+        if (lifecycle != null) {
+            // as the engines wire it
+            consensusContext.terminationHook(lifecycle::onClusterTermination);
+            serviceContext.terminationHook(lifecycle::onClusterTermination);
+        }
         if (standAloneDriver) {
             n.mediaDriver = MediaDriver.launch(driverContext);
             n.archive = Archive.launch(archiveContext);
@@ -484,6 +491,19 @@ final class ThreeMemberCluster implements AutoCloseable {
                     .messageTimeoutNs(TimeUnit.SECONDS.toNanos(20)));
         }
         return client;
+    }
+
+    /** Send one message to the member's consensus endpoint, then keep the sender open until {@code done}. */
+    void sendToConsensus(final int member, final DirectBuffer message, final int length, final BooleanSupplier done) {
+        final String dir = new File(baseDir, "sender-driver").getAbsolutePath();
+        try (MediaDriver driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(dir)
+                .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
+             Aeron aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
+             Publication out = aeron.addExclusivePublication("aeron:udp?term-length=64k|endpoint=localhost:"
+                     + consensusPort(member), ConsensusModule.Configuration.consensusStreamId())) {
+            await("the message to be sent", 20_000, () -> out.offer(message, 0, length) > 0);
+            await("member " + member + " to act on the message", 20_000, done);
+        }
     }
 
     /** Drop the client session; the next {@link #send} connects again and finds the current leader. */

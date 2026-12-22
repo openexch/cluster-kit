@@ -10,6 +10,7 @@ import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -37,6 +38,8 @@ import static org.junit.Assert.fail;
 public class ShadowReplayReadTest {
 
     static final int MAX_FRAME_PAYLOAD = ShadowRig.MTU - 32;
+
+    static final int BLOCK = ShadowImageBlock.LENGTH;
 
     static long frames(final long length) {
         long total = 0;
@@ -77,6 +80,11 @@ public class ShadowReplayReadTest {
         return new long[] {p, padBeforeTrailer};
     }
 
+    /** The payload a replay delivered, without the image block in front of the engine image. */
+    static byte[] engineImage(final byte[] payload) {
+        return Arrays.copyOfRange(payload, BLOCK, payload.length);
+    }
+
     static List<byte[]> window(final ShadowReplay replay, final long id, final long from, final int length) {
         final List<byte[]> out = new ArrayList<>();
         replay.readRange(id, from, length, (b, o, l, h) -> {
@@ -91,7 +99,7 @@ public class ShadowReplayReadTest {
     public void theTrailerIsTheLast96BytesEvenAfterPadding() {
         int base = -1;
         for (int len = 40_000; len < 400_000 && base < 0; len += 32) {
-            if (layout(len)[1] > 0) {
+            if (layout(BLOCK + len)[1] > 0) {
                 base = len;
             }
         }
@@ -107,7 +115,7 @@ public class ShadowReplayReadTest {
                 final ShadowWriter.WriteResult r = ShadowRig.writeOk(w, image(len, 50 + k), ShadowKind.CADENCE,
                         cursor(10_000L + 64 * (k + 4)));
                 final long stop = r.bytes();
-                final long[] expected = layout(len);
+                final long[] expected = layout(BLOCK + len);
                 assertEquals("Aeron framed shadow " + len + " as the model says (padding before, never after)",
                         expected[0], stop);
                 if (expected[1] > 0) {
@@ -121,7 +129,7 @@ public class ShadowReplayReadTest {
                 final List<byte[]> h = window(replay, r.recordingId(), 0, ShadowHeader.FRAME_LENGTH);
                 assertEquals(1, h.size());
                 assertEquals(ShadowHeader.LENGTH, h.get(0).length);
-                if (stop != ShadowHeader.FRAME_LENGTH + len + ShadowTrailer.FRAME_LENGTH) {
+                if (stop != ShadowHeader.FRAME_LENGTH + BLOCK + len + ShadowTrailer.FRAME_LENGTH) {
                     equationFalse++;
                 }
                 seen.add(len + "->" + stop + (expected[1] > 0 ? " (" + expected[1] + " B padding before the trailer)" : ""));
@@ -142,12 +150,12 @@ public class ShadowReplayReadTest {
     @Test
     public void negativeControlNc3TheLengthEquationCallsACrashShapeComplete() {
         try (ShadowRig rig = new ShadowRig()) {
-            // header + every chunk written, the trailer missing; one 4,128-byte chunk = three full 1,408-byte frames,
+            // header + every chunk written, the trailer missing; one chunk (block and image) = three full 1,408-byte frames,
             // so stop - start = 160 + 4,128 + 96 exactly: the R 2.5 equation's "complete"
-            final byte[] p = payload(image(3 * MAX_FRAME_PAYLOAD, 3));
+            final byte[] p = payload(image(3 * MAX_FRAME_PAYLOAD - BLOCK, 3));
             final ShadowRig.RawShadow crash = rig.raw(header(R3, 1, ShadowKind.ALIGNED, 100, GENESIS, 0, p), p,
                     ShadowRig.Raw.NO_TRAILER);
-            assertEquals(ShadowHeader.FRAME_LENGTH + p.length + ShadowTrailer.FRAME_LENGTH, crash.stop());
+            assertEquals(ShadowHeader.FRAME_LENGTH + BLOCK + p.length + ShadowTrailer.FRAME_LENGTH, crash.stop());
             final ShadowEntry e = rig.catalog().scan().entry(crash.recordingId());
             assertNotComplete(e);
             nc("trailer rule replaced by the length equation", "incomplete recording classified COMPLETE",
@@ -256,7 +264,7 @@ public class ShadowReplayReadTest {
             final byte[][] got = new byte[1][];
             concurrent(rig, true, trailer, got, null);
             assertOneTrailer(trailer);
-            assertArrayEquals(payload(image(386 * 1024, 1)), got[0]);
+            assertArrayEquals(payload(image(386 * 1024, 1)), engineImage(got[0]));
         }
         try (ShadowRig rig = new ShadowRig()) {
             // (char): a bare subscription on the replay stream receives both replays' fragments; it also connects a
@@ -274,7 +282,7 @@ public class ShadowReplayReadTest {
             }
             assertTrue("(char) a bare subscription sees both replays: " + bare, bare.size() >= 2);
             if (got[0] != null) {
-                assertArrayEquals("whatever is read is exact", payload(image(386 * 1024, 1)), got[0]);
+                assertArrayEquals("whatever is read is exact", payload(image(386 * 1024, 1)), engineImage(got[0]));
             }
             ShadowRig.green("concurrent replays: trailer window 1 message, 386 KB byte-equal; (char) bare subscription"
                     + " saw " + bare.size() + " sessions, scoped reads under it: " + outcome);

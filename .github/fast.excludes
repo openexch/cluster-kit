@@ -6,8 +6,6 @@
 **/*ProcessSmokeTest.java
 **/ReplicaPullSmokeTest.java
 **/SnapshotLogPrunerDriverLossTest.java
-**/ArchiveLossAckTest.java
-**/ClusterLogReaderContractTest.java
 # Real media drivers, archive rigs, process restarts and retention sweeps.
 **/EmbeddedDriverDir*Test.java
 **/ArchiveMarkFileLivenessTest.java
@@ -17,13 +15,10 @@
 **/StallMetricsTest.java
 **/ShadowReplayReadTest.java
 **/LeaderRemoteFloorTest.java
-**/ShadowWriter*Test.java
 **/ShadowPullerTest.java
 **/Pruner*Test.java
 **/ShadowFloorPrunerTest.java
 **/ShadowRetentionTest.java
-**/PoisonedShadowNotAnchorTest.java
-**/CrashedWriteSweepTest.java
 **/ShadowCatalogTest.java
 **/ShadowShmBudgetTest.java
 **/SnapshotLogPrunerOffBoxTest.java
@@ -32,13 +27,15 @@
 **/DualProducerDigestTest.java
 **/WitnessAlarmTest.java
 **/PayloadDigestCostTest.java
-**/JournalRetentionArchiveTest.java
 **/JournalRetentionStoppedTest.java
 **/JournalRetentionOffBoxTest.java
 **/JournalRetentionAgentTest.java
 **/RecordingTailTest.java
 **/ReplayContainerSemanticsTest.java
-**/ClusterLogReaderBoundTest.java
 **/MicrosecondClusterClockAllocationTest.java
 **/FollowerFloorCredentialTest.java
-**/JournalPurgeCallSiteTest.java
+# These stay in the quick suite although they use an archive or a driver, because they guard the cluster log and its
+# snapshots: ClusterLogReaderContractTest and ClusterLogReaderBoundTest (the log is read whole and in order),
+# ArchiveLossAckTest (a lost archive write is not acknowledged), JournalRetentionArchiveTest and JournalPurgeCallSiteTest
+# (nothing still needed is purged), ShadowWriter*Test, PoisonedShadowNotAnchorTest and CrashedWriteSweepTest (a broken
+# snapshot is never restored from).

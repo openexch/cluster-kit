@@ -31,6 +31,12 @@ public record ShadowEntry(long archiveId, long recordingId, long startPosition, 
                 headerBytes, headerCrc32c, trailer, newState, newReason, code);
     }
 
+    /** Written in another shadow format version: refused by name, never read. */
+    public boolean versionUnsupported() {
+        return state == State.TRAILER_VERSION_UNSUPPORTED || state == State.HEADER_INVALID
+                && ShadowHeader.Reason.HEADER_VERSION_UNSUPPORTED.name().equals(reason);
+    }
+
     /** {@code R3} / {@code F1}, or {@code ?} without a header. */
     public String producer() {
         if (header == null) {

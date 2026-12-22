@@ -16,8 +16,11 @@ import java.nio.ByteOrder;
  * move up 4 bytes each and {@code reserved1} shrinks to 4 bytes, so the header stays 128 bytes. The header CRC32C still
  * guards the header bytes.</p>
  *
+ * <p>Version 2: the payload is the {@link ShadowImageBlock} followed by the engine image, so {@code payloadLength} and
+ * {@code payloadDigest} cover both. Version 1 (an image without the block) is refused by name; there is no reader.</p>
+ *
  * <pre>
- *   0 magic "OXSH"  4 version 1  8 headerLength 128  12 engineId  16 clusterId  20 kind  24 producerKind
+ *   0 magic "OXSH"  4 version 2  8 headerLength 128  12 engineId  16 clusterId  20 kind  24 producerKind
  *  28 producerId   32 producerSeq  40 genesisId  48 logPosition  56 leadershipTermId  64 termBaseLogPosition
  *  72 clusterTime  80 journalEnabled  84 reserved0  88 journalSeq  96 payloadLength  104 payloadDigest (int64)
  * 112 chunkLength 116 payloadLayoutHint  120 reserved1 (4 B)  124 headerCrc32c over [0, 124)
@@ -29,7 +32,7 @@ public record ShadowHeader(int engineId, int clusterId, int kind, int producerKi
                            long payloadDigest, int chunkLength, int payloadLayoutHint) {
 
     public static final int MAGIC = 0x4F585348;
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     public static final int LENGTH = 128;
     /** One unfragmented frame: 32-byte data header + 128-byte body. */
     public static final int FRAME_LENGTH = 160;
@@ -201,7 +204,7 @@ public record ShadowHeader(int engineId, int clusterId, int kind, int producerKi
         if (journalSeq < 0) {
             return field("journalSeq");
         }
-        if (payloadLength <= 0 || payloadLength > MAX_PAYLOAD_LENGTH) {
+        if (payloadLength <= ShadowImageBlock.LENGTH || payloadLength > MAX_PAYLOAD_LENGTH) {
             return field("payloadLength");
         }
         if (chunkLength <= 0) {

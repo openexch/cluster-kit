@@ -35,17 +35,22 @@ public final class WitnessAlarm {
 
     private final long windowNs;
     private final Set<NegativeControl> off;
+    private final ShadowOrigins origins;
     private long sinceNs = -1;
     private long lastLineNs = -1;
     private volatile boolean missingReplica;
     private volatile boolean missingFollower;
 
-    /** @param windowNs how long fewer than two witnesses may last before the alarm, > 0 */
-    public WitnessAlarm(final long windowNs) {
-        this(windowNs, EnumSet.noneOf(NegativeControl.class));
+    /**
+     * @param windowNs how long fewer than two witnesses may last before the alarm, > 0
+     * @param origins  where this member's copies came from (the witness rule)
+     */
+    public WitnessAlarm(final long windowNs, final ShadowOrigins origins) {
+        this(windowNs, origins, EnumSet.noneOf(NegativeControl.class));
     }
 
-    WitnessAlarm(final long windowNs, final Set<NegativeControl> off) {
+    WitnessAlarm(final long windowNs, final ShadowOrigins origins, final Set<NegativeControl> off) {
+        this.origins = java.util.Objects.requireNonNull(origins, "origins");
         if (windowNs <= 0) {
             throw new IllegalArgumentException("witness alarm window must be > 0 ns: " + windowNs);
         }
@@ -59,8 +64,11 @@ public final class WitnessAlarm {
             return null;
         }
         for (final LogicalShadow v : scan.verified()) {
-            if (ShadowFloor.witnessCopies(v, false, new TreeSet<>()) > 0) {
-                return v;
+            for (final ShadowEntry e : v.copies()) {
+                if (e.state() == ShadowEntry.State.VERIFIED && e.header() != null
+                        && e.header().kind() == ShadowKind.ALIGNED.code()) {
+                    return v;
+                }
             }
         }
         return null;
@@ -78,7 +86,7 @@ public final class WitnessAlarm {
     public Result observe(final long nowNs, final LogicalShadow newest) {
         final Set<String> producers = new TreeSet<>();
         if (newest != null) {
-            ShadowFloor.witnessCopies(newest, false, producers);
+            ShadowFloor.witnessCopies(newest, false, origins, false, producers);
         }
         final long position = newest == null ? -1 : newest.logPosition();
         if (producers.size() >= 2 || off.contains(NegativeControl.WITNESS_ALARM_OFF)) {

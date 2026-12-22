@@ -79,7 +79,7 @@ public class ShadowWriterTest {
             assertEquals(e.alias(), e.header().alias());
             assertEquals(r.alias(), e.alias().format());
             assertEquals(ShadowCatalog.DeepResult.Kind.VERIFIED, catalog.verifyDeep(e).kind());
-            final UnsafeBuffer into = new UnsafeBuffer(ByteBuffer.allocateDirect(PAYLOAD));
+            final UnsafeBuffer into = new UnsafeBuffer(ByteBuffer.allocateDirect(PAYLOAD + ShadowImageBlock.LENGTH));
             final ShadowImageLoader.LoadResult load = rig.loader().load(e, into);
             assertTrue(load.toString(), load.ok());
             final byte[] got = new byte[load.loaded().length()];

@@ -59,6 +59,8 @@ final class FloorRig implements AutoCloseable {
     final File clusterDir;
     final long logRecordingId;
     final ShadowHousekeeping.Counters hk = new ShadowHousekeeping.Counters();
+    /** Every {@link #shadow} counts as read from its own producer's archive unless the test names another one. */
+    final ShadowOrigins origins = ShadowRig.origins();
     private long seq = 1;
 
     /** The newest group's service payload (EMPTY adds a recording with markers only). */
@@ -243,7 +245,7 @@ final class FloorRig implements AutoCloseable {
 
     ShadowFloor floor(final ShadowFloor.Margin margin, final Set<NegativeControl> off) {
         return new ShadowFloor(this::latestSnapshotPosition, this::newestImage, skipSafe(), margin, this::logStart, hk,
-                off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off));
+                off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off)).origins(origins);
     }
 
     ShadowFloor floor() {
@@ -254,16 +256,29 @@ final class FloorRig implements AutoCloseable {
     ShadowFloor floor(final ShadowFloor.Margin margin, final ShadowFloor.AnchorRule rule,
                       final Set<NegativeControl> off) {
         return new ShadowFloor(this::latestSnapshotPosition, this::newestImage, skipSafe(), margin, rule,
-                this::logStart, hk, off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off));
+                this::logStart, hk, off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off))
+                .origins(origins);
     }
 
     /** A complete raw shadow of {@code producer} and {@code kind}; returns its recording id. */
     long shadow(final long p, final long journalSeq, final byte[] payload, final ShadowProducer producer,
                 final ShadowKind kind) {
         final ShadowHeader h = new ShadowHeader(ENGINE, 0, kind.code(), producer.kind().code(),
-                producer.producerId(), seq++, GENESIS, p, 3, 0, 1_000 + p, 1, journalSeq, payload.length,
-                ShadowRig.digest(payload), CHUNK, 7);
-        return rig.raw(h, payload, ShadowRig.Raw.COMPLETE).recordingId();
+                producer.producerId(), seq++, GENESIS, p, 3, 0, 1_000 + p, 1, journalSeq, 0, 0, CHUNK, 7);
+        return record(h, payload, ShadowRig.archiveOf(h.alias()));
+    }
+
+    /** An ALIGNED of {@code producer} that came from the archive {@code source}. */
+    long shadowFrom(final String source, final long p, final byte[] payload, final ShadowProducer producer) {
+        return record(new ShadowHeader(ENGINE, 0, ShadowKind.ALIGNED.code(), producer.kind().code(),
+                producer.producerId(), seq++, GENESIS, p, 3, 0, 1_000 + p, 1, SAFE_SEQ, 0, 0, CHUNK, 7), payload, source);
+    }
+
+    private long record(final ShadowHeader draft, final byte[] payload, final String source) {
+        final ShadowHeader h = ShadowRig.sealed(draft, payload);
+        final long recordingId = rig.raw(h, payload, ShadowRig.Raw.COMPLETE).recordingId();
+        origins.pulled(recordingId, h.alias(), source);
+        return recordingId;
     }
 
     static byte[] payload(final long seed) {
@@ -277,9 +292,8 @@ final class FloorRig implements AutoCloseable {
 
     long shadow(final long p, final long journalSeq, final byte[] payload, final long genesis) {
         final ShadowHeader h = new ShadowHeader(ENGINE, 0, ShadowKind.ALIGNED.code(), R3.kind().code(),
-                R3.producerId(), seq++, genesis, p, 3, 0, 1_000 + p, 1, journalSeq, payload.length,
-                ShadowRig.digest(payload), CHUNK, 7);
-        return rig.raw(h, payload, ShadowRig.Raw.COMPLETE).recordingId();
+                R3.producerId(), seq++, genesis, p, 3, 0, 1_000 + p, 1, journalSeq, 0, 0, CHUNK, 7);
+        return record(h, payload, ShadowRig.archiveOf(h.alias()));
     }
 
     /** A second copy at {@code p} with different content: the position becomes CONFLICT. */

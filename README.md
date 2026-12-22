@@ -332,7 +332,7 @@ and stops on one it cannot share a cluster with:
 
 | Where the version came from | Exit | Why |
 |---|---|---|
-| Its own log or snapshot at start, `member-compat.seen`, its own wiring | 78 | A restart finds the same. The units leave it down until a compatible build is installed. |
+| Its own log or snapshot at start, `member-compat.seen` at start, its own wiring | 78 | A restart finds the same. The units leave it down until a compatible build is installed. |
 | A message or the live log of another member while it runs | 1 | The next start may hear otherwise. The units restart it. |
 
 ```

@@ -255,7 +255,7 @@ public class ShadowWriterThreadTest {
                     (req, res) -> done.add(new Done(req, res, Thread.currentThread())), errors::add, rig.counters);
             t.fenceLatch(fenced::get); // the follower's wiring (fenced != null)
             final ShadowImageBuffer image = new ShadowImageBuffer(new org.agrona.concurrent.UnsafeBuffer(
-                    java.nio.ByteBuffer.allocateDirect(ShadowHeader.LENGTH + 2 * ShadowRig.CHUNK)));
+                    java.nio.ByteBuffer.allocateDirect(ShadowImageBuffer.OVERHEAD + 2 * ShadowRig.CHUNK)));
             final ShadowImageBuffer source = image(ShadowRig.CHUNK, 1);
             final com.openexchange.cluster.log.LogCursor[] at = {cursor(4096)};
             final com.openexchange.cluster.replica.ShadowTriggerPolicy.WriterPort real =

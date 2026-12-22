@@ -117,7 +117,7 @@ final class ShadowRig implements AutoCloseable {
     /** A HashChainEngine image (20 bytes) followed by seeded filler: {@code length} payload bytes behind the slot. */
     static ShadowImageBuffer image(final int length, final long seed) {
         final ShadowImageBuffer image = new ShadowImageBuffer(new UnsafeBuffer(ByteBuffer.allocateDirect(
-                ShadowHeader.LENGTH + Math.max(length, HashChainEngine.IMAGE_LENGTH) + 64)));
+                ShadowImageBuffer.OVERHEAD + Math.max(length, HashChainEngine.IMAGE_LENGTH) + 64)));
         final HashChainEngine engine = new HashChainEngine();
         engine.genesis();
         engine.onTimerEvent(seed, 1, 1);
@@ -196,8 +196,47 @@ final class ShadowRig implements AutoCloseable {
 
     static ShadowHeader header(final ShadowProducer p, final long seq, final ShadowKind kind, final long logPosition,
                                final long genesis, final int clusterId, final byte[] payload) {
-        return new ShadowHeader(ENGINE, clusterId, kind.code(), p.kind().code(), p.producerId(), seq, genesis,
-                logPosition, 3, 0, 1_000 + logPosition, 1, 41, payload.length, digest(payload), CHUNK, 7);
+        return sealed(new ShadowHeader(ENGINE, clusterId, kind.code(), p.kind().code(), p.producerId(), seq, genesis,
+                logPosition, 3, 0, 1_000 + logPosition, 1, 41, 0, 0, CHUNK, 7), payload);
+    }
+
+    /** {@code h} with the length and digest of the payload it implies for {@code image}: its block, then the image. */
+    static ShadowHeader sealed(final ShadowHeader h, final byte[] image) {
+        final ShadowHeader sized = lengthAndDigest(h, ShadowImageBlock.LENGTH + image.length, 0);
+        return lengthAndDigest(h, ShadowImageBlock.LENGTH + image.length, digest(body(sized, image)));
+    }
+
+    static ShadowHeader lengthAndDigest(final ShadowHeader h, final long length, final long digest) {
+        return new ShadowHeader(h.engineId(), h.clusterId(), h.kind(), h.producerKind(), h.producerId(),
+                h.producerSeq(), h.genesisId(), h.logPosition(), h.leadershipTermId(), h.termBaseLogPosition(),
+                h.clusterTime(), h.journalEnabled(), h.journalSeq(), length, digest, h.chunkLength(),
+                h.payloadLayoutHint());
+    }
+
+    /** The payload a writer digests and records: the block {@code h} implies, then {@code image}. */
+    static byte[] body(final ShadowHeader h, final byte[] image) {
+        final byte[] out = new byte[ShadowImageBlock.LENGTH + image.length];
+        ShadowImageBlock.encode(h, new UnsafeBuffer(out), 0);
+        System.arraycopy(image, 0, out, ShadowImageBlock.LENGTH, image.length);
+        return out;
+    }
+
+    /** Member 1's record over members 0, 1, 2 at {@code m<id>:1}; every other source is a replica's. */
+    static ShadowOrigins origins() {
+        return new ShadowOrigins(1, java.util.Map.of("m0:1", 0, "m1:1", 1, "m2:1", 2));
+    }
+
+    /** Records every copy of {@code s} as pulled from its own producer's archive. */
+    static ShadowOrigins fromTheirProducers(final ShadowCatalog.Scan s) {
+        final ShadowOrigins o = origins();
+        for (final ShadowEntry e : s.all()) {
+            o.pulled(e.recordingId(), e.alias(), archiveOf(e.alias()));
+        }
+        return o;
+    }
+
+    static String archiveOf(final ShadowAlias a) {
+        return (a.producerKind() == ProducerKind.FOLLOWER.code() ? "m" : "r") + a.producerId() + ":1";
     }
 
     /** The shadow payload digest (amendment Q0: SHA-256, first 8 bytes). */
@@ -215,12 +254,17 @@ final class ShadowRig implements AutoCloseable {
      * chunk-corruption shape the writer never produces).
      */
     RawShadow raw(final ShadowHeader h, final byte[] payload, final Raw raw) {
+        return rawBody(h, payload, body(h, payload), raw);
+    }
+
+    /** {@link #raw} over any payload bytes: what a faulty producer or a mixed-up copy records. */
+    RawShadow rawBody(final ShadowHeader h, final byte[] payload, final byte[] recorded, final Raw raw) {
         final String channel = "aeron:ipc?term-length=" + T + "|" + ShadowAlias.PARAM + h.alias().format();
         final RecordedLogFixture.RawRecording rec = fixture.record(channel, ShadowAlias.STREAM_ID);
         final UnsafeBuffer hb = new UnsafeBuffer(new byte[ShadowHeader.LENGTH]);
         final int headerCrc = h.encode(hb, 0);
         rec.offer(hb, 0, ShadowHeader.LENGTH);
-        final byte[] body = payload.clone();
+        final byte[] body = recorded.clone();
         if (raw.flipPayloadByte() >= 0) {
             body[raw.flipPayloadByte()] ^= 0x01;
         }

@@ -153,6 +153,63 @@ public class PoisonedShadowNotAnchorTest {
         }
     }
 
+    /** One archive offers one image under two producers' names: one witness, no purge. */
+    static void oneArchiveTwoNames(final String source, final ShadowProducer other, final Set<NegativeControl> off) {
+        try (FloorRig r = new FloorRig()) {
+            r.shadow(P_1, SAFE_SEQ);
+            final byte[] image = FloorRig.payload(P_CM);
+            r.shadowFrom(source, P_CM, image, R3);
+            r.shadowFrom(source, P_CM, image, other);
+            final ShadowFloor floor = r.floor(Margin.PREVIOUS_VERIFIED, AnchorRule.TWO_PRODUCERS, off);
+            final Evaluation e = evaluate(r, floor);
+            r.purge(floor);
+            if (e.kind() != Evaluation.Kind.NO_WITNESS || r.logStart() > 0) {
+                throw new AssertionError("one archive counted as two witnesses: " + e + ", log start " + r.logStart());
+            }
+            assertEquals(1, e.witnesses());
+            assertTrue("the copy still restores", e.restorable().stream().anyMatch(v -> v.logPosition() == P_CM));
+        }
+    }
+
+    @Test
+    public void aNameCountsOnlyFromItsOwnArchive() {
+        final ShadowProducer r4 = new ShadowProducer(0, ProducerKind.REPLICA, 4);
+        for (final ShadowProducer other : new ShadowProducer[] {F1, r4}) {
+            oneArchiveTwoNames("r3:1", other, Set.of());
+            nc("WITNESS_ORIGIN_IGNORED " + other, "one archive counted as two witnesses",
+                    () -> oneArchiveTwoNames("r3:1", other, Set.of(NegativeControl.WITNESS_ORIGIN_IGNORED)));
+        }
+        // the same two names, each from its own archive
+        try (FloorRig r = new FloorRig()) {
+            r.shadow(P_1, SAFE_SEQ);
+            r.shadowFrom("r3:1", P_CM, FloorRig.payload(P_CM), R3);
+            r.shadowFrom("r4:1", P_CM, FloorRig.payload(P_CM), r4);
+            assertEquals(2, evaluate(r, r.floor(Margin.PREVIOUS_VERIFIED, AnchorRule.TWO_PRODUCERS, Set.of()))
+                    .witnesses());
+        }
+        // a member's name from another member, and a replica's name from a member: neither counts
+        try (FloorRig r = new FloorRig()) {
+            r.shadowFrom("m2:1", P_CM, FloorRig.payload(P_CM), F1);
+            r.shadowFrom("m2:1", P_CM, FloorRig.payload(P_CM), R3);
+            assertEquals(0, evaluate(r, r.floor(Margin.PREVIOUS_VERIFIED, AnchorRule.TWO_PRODUCERS, Set.of()))
+                    .witnesses());
+        }
+    }
+
+    /** Without a record of where the copies came from (a restarted process) nothing counts. */
+    @Test
+    public void copiesWithoutARecordWitnessNothing() {
+        try (FloorRig r = new FloorRig()) {
+            r.shadow(P_1, SAFE_SEQ);
+            r.shadow(P_CM, SAFE_SEQ, FloorRig.payload(P_CM), R3, ShadowKind.ALIGNED);
+            r.shadow(P_CM, SAFE_SEQ, FloorRig.payload(P_CM), F1, ShadowKind.ALIGNED);
+            final Evaluation e = evaluate(r, r.floor(Margin.PREVIOUS_VERIFIED, AnchorRule.TWO_PRODUCERS, Set.of())
+                    .origins(ShadowRig.origins()));
+            assertEquals(e.toString(), Evaluation.Kind.NO_WITNESS, e.kind());
+            assertEquals(0, e.witnesses());
+        }
+    }
+
     /** The rule's parser, refusal and CRITICAL line. */
     @Test
     public void theRuleSetting() {

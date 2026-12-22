@@ -197,7 +197,7 @@ final class PullRig {
                     new byte[ShadowHeader.LENGTH]);
             final int headerCrc = h.encode(hb, 0);
             offer(pub, hb, 0, ShadowHeader.LENGTH);
-            final byte[] body = payload.clone();
+            final byte[] body = ShadowRig.body(h, payload);
             if (flipAt >= 0) {
                 body[flipAt] ^= 0x01;
             }

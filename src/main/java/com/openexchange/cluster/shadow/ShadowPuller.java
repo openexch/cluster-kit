@@ -49,7 +49,9 @@ import java.util.function.LongSupplier;
  * position (steady state) or accepted by the {@link Target} (a startup pull). One exception in steady state: an ALIGNED
  * at a position this node holds usable ALIGNED copies of, all from ONE producer, is a candidate when its producer is
  * another one (the second witness the two-producer anchor needs; once two producers are held there, nothing more is
- * pulled at that position). Newest position first, then the fewest refusals since the last success (a candidate never
+ * pulled at that position). A producer's name counts only from its own archive ({@link ShadowOrigins}): in steady state
+ * a copy another archive relays is no candidate (it would be no witness, and would hide the producer's own copy, whose
+ * alias is the same); a startup pull takes it as a restore source. Newest position first, then the fewest refusals since the last success (a candidate never
  * tried before one being retried), then source order: the allowlist order only breaks ties between candidates refused
  * equally often. A startup pull orders every candidate not yet tried before every one being retried, then by the
  * {@link Target}'s rank, then as in steady state. The alias is a locator: the local header decides after the pull.</p>
@@ -158,6 +160,8 @@ public final class ShadowPuller implements AutoCloseable {
         SOURCE_RECONNECTS_TOTAL("shadow_pull_source_reconnects_total"),
         SKIPPED_LEADER_TOTAL("shadow_pull_skipped_leader_total"),
         SOURCE_SKIPPED_LEADER_TOTAL("shadow_pull_source_skipped_leader_total"),
+        /** Steady state: listed copies left out because their source is not their producer's archive (one per pass). */
+        RELAYED_SKIPPED_TOTAL("shadow_pull_relayed_skipped_total"),
         ABORTED_LEADER_TOTAL("shadow_pull_aborted_leader_total"),
         INFLIGHT("shadow_pull_inflight"),
         PURGE_PENDING("shadow_pull_purge_pending"),
@@ -307,6 +311,7 @@ public final class ShadowPuller implements AutoCloseable {
     private volatile String lastRefusal;
     private volatile Supplier<String> deferredSource = () -> null;
     private String deferredLogged;
+    private volatile ShadowOrigins origins;
 
     /**
      * @param aeron           the host's Aeron client (driver loss reaches the host's error handler)
@@ -385,6 +390,16 @@ public final class ShadowPuller implements AutoCloseable {
         return this;
     }
 
+    /** The witness rule's record: required before {@link #start}; a startup pull alone needs none. */
+    public ShadowPuller origins(final ShadowOrigins origins) {
+        this.origins = Objects.requireNonNull(origins, "origins");
+        return this;
+    }
+
+    ShadowOrigins origins() {
+        return origins;
+    }
+
     /** The source recordings refused for their content in this process ({@code host:port#recordingId}). */
     public Set<String> contentRefused() {
         return Set.copyOf(contentRefused);
@@ -427,6 +442,10 @@ public final class ShadowPuller implements AutoCloseable {
         if (!settings.enabled()) {
             System.err.println("[SHADOW-PULL] CRITICAL: " + ShadowPullSettings.DISABLED_LINE);
             return;
+        }
+        if (origins == null) {
+            throw new IllegalStateException("a steady-state puller needs its ShadowOrigins: without them no source is"
+                    + " a producer's own archive and nothing is a candidate");
         }
         thread = new Thread(this::loop, threadName);
         thread.setDaemon(true);
@@ -745,6 +764,8 @@ public final class ShadowPuller implements AutoCloseable {
         final Set<ShadowAlias> heldAny = new HashSet<>();
         final Set<String> heldSeq = new HashSet<>();
         final Map<Long, Set<String>> alignedProducers = new HashMap<>();
+        final ShadowOrigins origins = this.origins;
+        final boolean byName = off.contains(NegativeControl.WITNESS_ORIGIN_IGNORED);
         for (final ShadowEntry e : local.all()) {
             if (e.alias() == null) {
                 continue;
@@ -754,8 +775,11 @@ public final class ShadowPuller implements AutoCloseable {
             if (e.state().usable()) {
                 heldUsable.add(e.alias());
                 if (e.alias().kind() == ShadowKind.ALIGNED.code()) {
-                    alignedProducers.computeIfAbsent(e.alias().logPosition(), k -> new HashSet<>())
-                            .add(producerOf(e.alias()));
+                    final Set<String> at = alignedProducers.computeIfAbsent(e.alias().logPosition(),
+                            k -> new HashSet<>());
+                    if (byName || (origins != null && origins.of(e) != null)) {
+                        at.add(producerOf(e.alias()));
+                    }
                 }
             }
         }
@@ -820,6 +844,10 @@ public final class ShadowPuller implements AutoCloseable {
                 if (target != null && target.rank(alias) < 0) {
                     continue;
                 }
+                if (target == null && !byName && (origins == null || !origins.direct(alias, src.text()))) {
+                    counters.increment(Counter.RELAYED_SKIPPED_TOTAL);
+                    continue;
+                }
                 if (target != null && genesis <= 0) {
                     seenGeneses.add(alias.genesisId());
                 }
@@ -873,15 +901,16 @@ public final class ShadowPuller implements AutoCloseable {
     }
 
     /**
-     * An ALIGNED at a position held by usable ALIGNED copies of exactly one producer, written by another producer:
-     * the second witness of that position (pulled even at or below the newest VERIFIED position).
+     * An ALIGNED at a position held by usable ALIGNED copies with fewer than two witnesses among them, written by a
+     * producer that is none of those: a missing witness of that position (pulled even at or below the newest VERIFIED
+     * position).
      */
     private boolean secondWitness(final ShadowAlias alias, final Map<Long, Set<String>> alignedProducers) {
         if (off.contains(NegativeControl.WITNESS_PULL_OFF) || alias.kind() != ShadowKind.ALIGNED.code()) {
             return false;
         }
         final Set<String> held = alignedProducers.get(alias.logPosition());
-        return held != null && held.size() == 1 && !held.contains(producerOf(alias));
+        return held != null && held.size() < 2 && !held.contains(producerOf(alias));
     }
 
     private boolean held(final ShadowAlias alias, final Set<ShadowAlias> heldUsable, final Set<ShadowAlias> heldAny,
@@ -1133,6 +1162,11 @@ public final class ShadowPuller implements AutoCloseable {
             done(f);
             content(f, e.state().name(), e.reason(), false);
             return;
+        }
+        final ShadowOrigins o = origins;
+        if (o != null) {
+            // before the verdict: no scan sees the copy VERIFIED without its origin (unverified it counts for nothing)
+            o.pulled(f.dst, e.alias(), f.candidate.source().text());
         }
         final DeepResult d = catalog.verifyDeep(e);
         switch (d.kind()) {

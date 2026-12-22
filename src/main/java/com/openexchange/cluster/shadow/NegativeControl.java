@@ -54,6 +54,8 @@ enum NegativeControl {
     RETENTION_PURGES_CONFLICT,
     /** Retention does not pin the floor's anchor position (the witnessed pair is purged like any other). */
     RETENTION_ANCHOR_PIN_OFF,
+    /** Retention does not pin the restore base at or below P_cm: without an anchor only the newest is pinned. */
+    RETENTION_BASE_PIN_OFF,
     /** The floor's anchor rule is read as any-verified whatever the setting says. */
     ANCHOR_RULE_IGNORED,
     /** Witnesses are counted per recording instead of per distinct producer. */
@@ -123,5 +125,9 @@ enum NegativeControl {
     /** Leader floor: a marker whose recording is not stopped counts. */
     REMOTE_FLOOR_ACTIVE_ACCEPTED,
     /** Attestor: a marker found at arming (written by an earlier process) is kept until the first known scan. */
-    ATTEST_KEEPS_STALE
+    ATTEST_KEEPS_STALE,
+    /** Deep read: the block inside the digested payload is not compared with the header. */
+    IMAGE_LABEL_UNCHECKED,
+    /** Witness rule: a producer's name counts whatever archive its copy came from. */
+    WITNESS_ORIGIN_IGNORED
 }

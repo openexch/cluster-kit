@@ -74,8 +74,34 @@ public class ShadowPullerTest {
             dst = new PullRig.Node("dst", 10);
         }
 
+        /** Members 1 and 2, sources beside {@code src} (a replica's archive) once {@link #members} ran. */
+        PullRig.Node m1;
+        PullRig.Node m2;
+
+        Pair members() {
+            m1 = new PullRig.Node("m1", 10);
+            m2 = new PullRig.Node("m2", 10);
+            return this;
+        }
+
+        /** Member 0 is this node; {@code src} is no member. */
+        ShadowOrigins origins() {
+            final Map<String, Integer> memberOf = new java.util.HashMap<>(Map.of(dst.endpoint(), 0));
+            if (m1 != null) {
+                memberOf.put(m1.endpoint(), 1);
+                memberOf.put(m2.endpoint(), 2);
+            }
+            return new ShadowOrigins(0, memberOf);
+        }
+
         ShadowPullSettings settings(final long timeoutMs, final int inflight, final boolean fixedEndpoints) {
-            return new ShadowPullSettings(List.of(new ShadowPullSettings.Endpoint("localhost", src.controlPort)),
+            final List<ShadowPullSettings.Endpoint> sources = new ArrayList<>();
+            sources.add(new ShadowPullSettings.Endpoint("localhost", src.controlPort));
+            if (m1 != null) {
+                sources.add(new ShadowPullSettings.Endpoint("localhost", m1.controlPort));
+                sources.add(new ShadowPullSettings.Endpoint("localhost", m2.controlPort));
+            }
+            return new ShadowPullSettings(sources,
                     PERIOD_MS, 60_000, timeoutMs, 100, inflight, Set.of(ShadowKind.ALIGNED),
                     fixedEndpoints ? new ShadowPullSettings.Endpoint("localhost", PullRig.freeUdpPort()) : null,
                     fixedEndpoints ? new ShadowPullSettings.Endpoint("localhost", PullRig.freeUdpPort()) : null);
@@ -86,7 +112,7 @@ public class ShadowPullerTest {
             return new ShadowPuller(dst.aeron(), dst.localContext(), ENGINE, 0, () -> genesis, leader, "localhost",
                     credentials, s,
                     verdicts, counters, ShadowRig.CLOCK, ShadowRig.TIMEOUT_NS, "shadow-puller-test",
-                    off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off));
+                    off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off)).origins(origins());
         }
 
         ShadowPuller start(final ShadowPullSettings s, final BooleanSupplier leader, final Set<NegativeControl> off) {
@@ -132,7 +158,7 @@ public class ShadowPullerTest {
 
         @Override
         public void close() {
-            CloseHelper.quietCloseAll(puller, dst, src);
+            CloseHelper.quietCloseAll(puller, dst, src, m1, m2);
         }
     }
 
@@ -546,25 +572,25 @@ public class ShadowPullerTest {
      * are not candidates.
      */
     static void secondWitness(final Set<NegativeControl> off) {
-        try (Pair p = new Pair(10)) {
+        try (Pair p = new Pair(10).members()) {
             final long first = p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
             p.start(p.settings(120_000, 1, false), () -> false, off);
             await("the first producer's copy pulled", () -> p.get(Counter.PULL_TOTAL) == 1, 20_000);
             assertEquals(ShadowEntry.State.VERIFIED, p.copies(aliasOf(p.src, first)).get(0).state());
-            final long second = p.src.write(F1, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            final long second = p.m1.write(F1, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
             try {
                 await("the second producer's copy pulled", () -> p.get(Counter.PULL_TOTAL) == 2, 6_000);
             } catch (final AssertionError notPulled) {
                 throw new AssertionError("a second producer's copy at a held position was never pulled: "
                         + notPulled.getMessage());
             }
-            assertEquals(ShadowEntry.State.VERIFIED, p.copies(aliasOf(p.src, second)).get(0).state());
-            final long third = p.src.write(F2, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
-            p.src.write(F1, 2, ShadowKind.ALIGNED, 500, SMALL, 5, "64k");
+            assertEquals(ShadowEntry.State.VERIFIED, p.copies(aliasOf(p.m1, second)).get(0).state());
+            final long third = p.m2.write(F2, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            p.m1.write(F1, 2, ShadowKind.ALIGNED, 500, SMALL, 5, "64k");
             sleep(3 * PERIOD_MS + 500);
             assertEquals("nothing more at a witnessed position, nothing below it", 2,
                     p.get(Counter.STARTED_TOTAL));
-            assertTrue("a third producer was pulled", p.copies(aliasOf(p.src, third)).isEmpty());
+            assertTrue("a third producer was pulled", p.copies(aliasOf(p.m2, third)).isEmpty());
             ShadowRig.green("puller second witness: F1 pulled at the held R3 position 1000; F2 there and an older"
                     + " position not candidates");
         }
@@ -575,6 +601,51 @@ public class ShadowPullerTest {
         secondWitness(Set.of());
         nc("WITNESS_PULL_OFF", "a second producer's copy at a held position was never pulled",
                 () -> secondWitness(Set.of(NegativeControl.WITNESS_PULL_OFF)));
+    }
+
+    /**
+     * The first source (a replica's archive) also lists member 1's copy, member 1 lists its own: the copy is fetched
+     * from member 1, so the position has two witnesses. Member 2's copy exists only relayed: never fetched.
+     */
+    static void relayed(final Set<NegativeControl> off) {
+        try (Pair p = new Pair(10).members()) {
+            p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            final long f1 = p.src.write(F1, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            final long f2 = p.src.write(F2, 1, ShadowKind.ALIGNED, 2_000, SMALL, 2, "64k");
+            p.m1.write(F1, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            p.start(p.settings(120_000, 1, false), () -> false, off);
+            await("a copy pulled", () -> p.get(Counter.PULL_TOTAL) >= 1, 20_000);
+            sleep(3 * PERIOD_MS);
+            if (!p.copies(aliasOf(p.src, f2)).isEmpty()) {
+                throw new AssertionError("a relayed copy was pulled: started " + p.get(Counter.STARTED_TOTAL));
+            }
+            await("two copies pulled", () -> p.get(Counter.PULL_TOTAL) >= 2, 20_000);
+            assertEquals("nothing else started", 2, p.get(Counter.STARTED_TOTAL));
+            assertEquals("member 1's copy, from member 1", p.m1.endpoint(),
+                    p.puller.origins().of(p.copies(aliasOf(p.src, f1)).get(0)));
+            assertTrue(p.get(Counter.RELAYED_SKIPPED_TOTAL) >= 2);
+            ShadowRig.green("puller origins: F1 fetched from member 1 though the first source lists it too");
+        }
+    }
+
+    @Test(timeout = 120_000)
+    public void aRelayedCopyIsNoCandidateInSteadyState() {
+        relayed(Set.of());
+        nc("WITNESS_ORIGIN_IGNORED", "a relayed copy was pulled",
+                () -> relayed(Set.of(NegativeControl.WITNESS_ORIGIN_IGNORED)));
+    }
+
+    /** A startup pull takes a relayed copy (a restore source) and it carries no origin. */
+    @Test(timeout = 120_000)
+    public void aStartupPullTakesARelayedCopyThatWitnessesNothing() {
+        try (Pair p = new Pair(10).members()) {
+            final long f1 = p.src.write(F1, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            p.puller = p.puller(p.settings(120_000, 1, false), GENESIS, () -> false, Set.of());
+            final ShadowPuller.Report r = p.puller.pullOnce(alias -> 0,
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(20));
+            assertEquals(r.toString(), ShadowPuller.Report.Kind.VERIFIED, r.kind());
+            assertEquals(null, p.puller.origins().of(p.copies(aliasOf(p.src, f1)).get(0)));
+        }
     }
 
     /** The completion rule alone: SYNC, or a stopped local copy of the source's length; nothing else. */

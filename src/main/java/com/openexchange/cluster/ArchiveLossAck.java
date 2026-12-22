@@ -53,6 +53,10 @@ public final class ArchiveLossAck {
                 if ("1".equals(ArchiveBoot.token(cut, "no_segment_file"))) {
                     missing.append(missing.length() == 0 ? "" : "; ").append("recording ")
                             .append(ArchiveBoot.token(cut, "recording")).append(" has no segment file");
+                    final String recorded = ArchiveBoot.token(cut, "recorded_position");
+                    if (recorded != null) {
+                        missing.append(" (the recording log holds position ").append(recorded).append(')');
+                    }
                     continue;
                 }
                 final String c = ArchiveBoot.token(cut, "cut_position");
@@ -71,6 +75,12 @@ public final class ArchiveLossAck {
                     + (ends.length() > 0 ? " log ends at " + ends + " (a lost suffix cannot be seen)" : "")
                     + (missing.length() > 0 ? "; " + missing : "");
         }
+    }
+
+    /** Whether the flag names a cut of the member's log after a host restart (and not another possible loss). */
+    static boolean logCut(final Status status) {
+        return status.cuts().stream().anyMatch(cut -> ArchiveBoot.token(cut, "cut_position") != null
+                && "log".equals(ArchiveBoot.token(cut, "kind")));
     }
 
     public static Path pendingFile(final File archiveDir) {

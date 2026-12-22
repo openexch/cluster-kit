@@ -78,7 +78,15 @@ import java.util.regex.Pattern;
  * recording whose catalog stop is older than the data on disk is refused ({@code HOST_RESTART_CATALOG_STALE}).</p>
  *
  * <p>An active recording without any segment file is flagged on every path, a process restart and levels 1 and 2
- * included, and the archive still starts: it either never recorded a frame or lost its files.</p>
+ * included, and the archive still starts: it either never recorded a frame or lost its files. Two cases are no loss
+ * and are only logged: this boot's own cut that deleted the files and was interrupted (it is finished), and a
+ * snapshot recording that no recording log entry names (an unfinished snapshot is no acknowledged data).</p>
+ *
+ * <p>A proven loss of a member's log is refused on every path ({@code LOG_DATA_MISSING}): the data on disk ends below
+ * the last term base or the newest snapshot the recording log holds, or below the stop position of a cleanly stopped
+ * log. Aeron writes a term base or a snapshot entry only for a position it read back from the log at or below the
+ * archive's recorded position, and the archive publishes that position after the write (after the force above sync
+ * level 0), so a member that only stopped, at any point, never looks like this.</p>
  *
  * <p><b>Never run {@code ArchiveTool verify} on a member's archive.</b> After a cut at a segment base the segment at
  * the stop is deleted (as Aeron's own truncate does); verify calls that stop an invariant violation and marks the
@@ -111,6 +119,8 @@ public final class ArchiveBoot {
     /** The kinds a cut after a host restart needs proven journal continuity for (the engine passes the proven ones). */
     public static final Set<String> CONTINUITY_KINDS =
             Set.of("money_journal", "order_journal", "settlement_journal", "shadow", "floor_marker");
+
+    private static final Set<String> SNAPSHOT_KINDS = Set.of("cm_snapshot", "service_snapshot");
 
     private static final Pattern UUID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     private static final Map<Path, TailReport> HELD = new ConcurrentHashMap<>();
@@ -178,8 +188,11 @@ public final class ArchiveBoot {
                     + " member; check the disk and the recorded sync level";
             case "HOST_RESTART_SNAPSHOT_DAMAGED", "HOST_RESTART_CUT_BELOW_SNAPSHOT", "HOST_RESTART_CUT_BELOW_TERM_BASE",
                  "HOST_RESTART_CUT_BELOW_PEER_LOG_START", "HOST_RESTART_CUT_UNSUPPORTED_KIND",
-                 "HOST_RESTART_JOURNAL_GAP", "HOST_RESTART_CUT_BELOW_LEADER_LOG_START", "HOST_RESTART_CATALOG_STALE" ->
+                 "HOST_RESTART_JOURNAL_GAP", "HOST_RESTART_CUT_BELOW_LEADER_LOG_START", "HOST_RESTART_CATALOG_STALE",
+                 "FLAGGED_LOSS_BELOW_LEADER_LOG_START" ->
                     "reseed this member";
+            case "LOG_DATA_MISSING" -> "acknowledged log is missing on disk: copy the directory aside as evidence,"
+                    + " check the disk, reseed this member";
             case "ARCHIVE_CHECKSUM_CONFIG" -> "remove the Aeron replay checksum property; replay checksums stay off";
             default -> "not a process-kill tail: copy the directory aside as evidence, restore this member (empty"
                     + " member directory, then rejoin or restore per the member-restore runbook); if a majority"
@@ -659,6 +672,7 @@ public final class ArchiveBoot {
     private TailReport report;
     private ArchiveCatalogFile.Catalog catalog;
     private final Map<Long, List<String>> pendingIntents = new HashMap<>();
+    private final Map<Long, OpenCut> openCuts = new HashMap<>();
 
     private ArchiveBoot(final Archive.Context ctx, final ArchiveRole role, final ArchiveDurability durability,
                         final int level, final String metricPrefix, final BuildInfo build, final Consumer<String> log,
@@ -767,12 +781,17 @@ public final class ArchiveBoot {
                         checkCutAllowed(p);
                     } else if (p.hostLevel0) {
                         checkPositionAllowed(p, p.endPosition, "end_position");
+                    } else {
+                        checkLogOnDisk(d, p.kind, p.endPosition, -1);
                     }
+                    finishOpenCut(p);
                     plans.add(p);
                 }
+                checkStoppedLog();
                 for (final Plan p : plans) {
                     execute(p, previous);
                 }
+                completeStoppedCuts();
             }
             final int min = previous == null || hostRestart ? level : Math.min(previous.minLevel, level);
             writeHostState(hostFile, min);
@@ -947,6 +966,8 @@ public final class ArchiveBoot {
         boolean verified;
         /** An active recording without any segment file (process restart, or host restart at level 1 or 2). */
         boolean noSegments;
+        /** The files already show an interrupted cut of this boot code at its position: only the rest of it runs. */
+        OpenCut finishesCut;
         /** Judged after a host restart at effective level 0: the loss flag is raised whatever the outcome. */
         boolean hostLevel0;
         /** Where the log of this recording ends after this boot (the cut, or the end of the walk). */
@@ -1198,6 +1219,7 @@ public final class ArchiveBoot {
         final long size = file.length();
         if (size == 0) {
             p.cls = "EMPTY";
+            p.endPosition = Math.max(base, d.startPosition());
             return p;
         }
         if (size != segLen) {
@@ -1336,6 +1358,116 @@ public final class ArchiveBoot {
         }
     }
 
+    /**
+     * The member's log recording must reach what its recording log proves was recorded: the last term base and the
+     * newest snapshot; a cleanly stopped one also its own {@code stop} (-1: none).
+     */
+    private void checkLogOnDisk(final ArchiveCatalogFile.Descriptor d, final String kind, final long end,
+                                final long stop) {
+        if (d.recordingId() != lastTermRecordingId()) {
+            return;
+        }
+        final long recorded = recordedLogPosition(d);
+        if (end < Math.max(recorded, stop)) {
+            throw refuse("LOG_DATA_MISSING", "recording=" + d.recordingId() + " kind=" + kind + " end_position=" + end
+                    + " recorded_position=" + recorded + (stop >= 0 ? " stop_position=" + stop : "")
+                    + " host_restart=" + (report.hostRestart ? 1 : 0));
+        }
+    }
+
+    /** The recording the member's recording log names as its log, or -1 (no term yet, or no member). */
+    private long lastTermRecordingId() {
+        if (!role.member() || options.clusterDir == null
+                || !new File(options.clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
+            return -1;
+        }
+        try (RecordingLog recordingLog = new RecordingLog(options.clusterDir, false)) {
+            return recordingLog.findLastTermRecordingId();
+        }
+    }
+
+    /**
+     * A cleanly stopped log recording is not repaired, but its data must still be there, after a host restart at
+     * level 0 too: the consensus module extends the log at its stop position, above whatever is missing.
+     */
+    private void checkStoppedLog() throws IOException {
+        final long id = lastTermRecordingId();
+        final ArchiveCatalogFile.Descriptor d = id < 0 ? null : catalog.byId(id);
+        if (d == null || !d.valid() || d.active()) {
+            return;
+        }
+        final NavigableMap<Long, File> segs = segmentsOf(d);
+        long end = d.startPosition();
+        if (!segs.isEmpty()) {
+            final long base = segs.lastKey();
+            final File file = segs.lastEntry().getValue();
+            end = Math.max(end, base);
+            if (file.length() == d.segmentFileLength()) {
+                try (ArchiveSegmentScan.Mapped m = new ArchiveSegmentScan.Mapped(file)) {
+                    end = Math.max(end, base + ArchiveSegmentScan.walk(m, d, base,
+                            ArchiveSegmentScan.startOffset(d, base), m.length).end);
+                }
+            }
+        }
+        checkLogOnDisk(d, kindOf(d), Math.min(end, d.stopPosition()), d.stopPosition());
+    }
+
+    /**
+     * An interrupted cut whose files already end at its position: nothing is missing beyond what that cut took (and
+     * flagged), so the plan only writes its stop position and its completion.
+     */
+    private void finishOpenCut(final Plan p) {
+        final OpenCut cut = openCuts.get(p.d.recordingId());
+        if (cut == null || p.cut || p.eraseFrom >= 0 || p.endPosition != cut.position()) {
+            return;
+        }
+        p.finishesCut = cut;
+        p.noSegments = false;
+        p.stop = cut.position();
+        p.expectedStop = cut.position();
+    }
+
+    /** A cut that was interrupted after its stop position was written: only its completion is missing. */
+    private void completeStoppedCuts() throws IOException {
+        for (final Map.Entry<Long, OpenCut> e : openCuts.entrySet()) {
+            final ArchiveCatalogFile.Descriptor d = catalog.byId(e.getKey());
+            if (d != null && d.valid() && !d.active() && d.stopPosition() == e.getValue().position()) {
+                final Plan p = newPlan(d);
+                p.cls = "STOPPED";
+                completePendingIntents(p, "file_state");
+            }
+        }
+    }
+
+    /** A cut whose intent is on record without its completion. */
+    private record OpenCut(long position, boolean flag) {
+    }
+
+    /**
+     * A snapshot recording without a frame that no recording log entry names: the snapshot was never finished, so
+     * nothing in it was acknowledged. A replica's retrieved copies never are.
+     */
+    private boolean unfinishedSnapshot(final Plan p) {
+        if (!SNAPSHOT_KINDS.contains(p.kind) || !"EMPTY".equals(p.cls) || p.endPosition != p.d.startPosition()) {
+            return false;
+        }
+        if (!role.member()) {
+            return true;
+        }
+        if (options.clusterDir == null
+                || !new File(options.clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
+            return false; // nothing to ask
+        }
+        try (RecordingLog recordingLog = new RecordingLog(options.clusterDir, false)) {
+            for (final RecordingLog.Entry e : recordingLog.entries()) {
+                if (e.type != RecordingLog.ENTRY_TYPE_TERM && e.recordingId == p.d.recordingId()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private boolean logRecording(final ArchiveCatalogFile.Descriptor d) {
         if (!new File(options.clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
             return "log".equals(kindOf(d));
@@ -1439,7 +1571,14 @@ public final class ArchiveBoot {
     private void execute(final Plan p, final HostState previous) throws IOException {
         final ArchiveCatalogFile.Descriptor d = p.d;
         report.classes.put(d.recordingId(), p.cls);
-        if (p.hostLevel0 && !p.cut && !seams.flagOff) {
+        final boolean unfinishedSnapshot = unfinishedSnapshot(p);
+        if (unfinishedSnapshot && (p.hostLevel0 || p.noSegments)) {
+            log.accept(LOG + " archive=" + role.text() + " recording=" + d.recordingId() + " kind=" + p.kind
+                    + " holds no frame and no recording log entry names it: an unfinished snapshot, no acknowledged"
+                    + " data, not flagged");
+        }
+        if (p.hostLevel0 && !p.cut && !unfinishedSnapshot && (p.finishesCut == null || !p.finishesCut.flag())
+                && !seams.flagOff) {
             // nothing was found to cut, but a lost suffix reads as a clean end: the loss stays possible, so loud
             ArchiveLossAck.raise(dir, "recording=" + d.recordingId() + " kind=" + p.kind + " end_position="
                     + p.endPosition + " boot_id_before=" + previous.bootId + " boot_id_now=" + bootId
@@ -1448,7 +1587,7 @@ public final class ArchiveBoot {
                     + p.kind + " end_position=" + p.endPosition + ": rejoining after a host restart at sync level 0;"
                     + " a lost suffix of acknowledged log cannot be seen");
         }
-        if (p.noSegments && !seams.flagOff) {
+        if (p.noSegments && !unfinishedSnapshot && !seams.flagOff) {
             flagNoSegments(p);
         }
         if (p.verified) {
@@ -1728,6 +1867,9 @@ public final class ArchiveBoot {
             // a host-restart cut that crashed before its completion: whatever the files show now, the loss stays
             // flagged at the position the cut chose (raise ignores a cut it already holds)
             final String cut = token(line, "cut_position");
+            if (cut != null) {
+                openCuts.put(recording, new OpenCut(Long.parseLong(cut), "1".equals(token(line, "flag"))));
+            }
             if ("1".equals(token(line, "flag")) && cut != null) {
                 if (!seams.flagOff) {
                     ArchiveLossAck.raise(dir, "recording=" + recording + " kind=" + token(line, "kind")

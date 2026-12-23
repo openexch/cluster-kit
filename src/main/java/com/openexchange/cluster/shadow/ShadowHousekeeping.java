@@ -207,7 +207,7 @@ public final class ShadowHousekeeping implements Runnable {
             lastScanNs = now;
         }
 
-        final ShadowEntry pending = newestUnverified(scan);
+        final ShadowEntry pending = newestUnverified();
         if (pending != null) {
             if (deepReadDueSinceNs == NEVER) {
                 deepReadDueSinceNs = now;
@@ -224,13 +224,13 @@ public final class ShadowHousekeeping implements Runnable {
                 }
                 rescan();
                 // the next copy is due from now: its wait for the pace is what shadow_deep_read_paced_ms counts
-                deepReadDueSinceNs = newestUnverified(scan) == null ? NEVER : now;
+                deepReadDueSinceNs = newestUnverified() == null ? NEVER : now;
             }
         } else {
             deepReadDueSinceNs = NEVER;
         }
 
-        if (!startupPassDone && newestUnverified(scan) == null) {
+        if (!startupPassDone && newestUnverified() == null) {
             if (passClean && scan.errors() == 0) {
                 catalog.verdicts().markStartupPassDone(catalog.archiveId());
                 startupPassDone = true;
@@ -297,11 +297,11 @@ public final class ShadowHousekeeping implements Runnable {
         passClean &= scan.errors() == 0;
     }
 
-    /** The newest COMPLETE copy without a deep verdict (the next deep read), or null. */
-    private static ShadowEntry newestUnverified(final Scan s) {
+    /** The newest COMPLETE copy without a deep verdict that no puller gave up (the next deep read), or null. */
+    private ShadowEntry newestUnverified() {
         ShadowEntry best = null;
-        for (final ShadowEntry e : s.all()) {
-            if (e.state() == State.COMPLETE
+        for (final ShadowEntry e : scan.all()) {
+            if (e.state() == State.COMPLETE && !catalog.verdicts().abandoned(e.archiveId(), e.recordingId())
                     && (best == null || e.header().logPosition() > best.header().logPosition())) {
                 best = e;
             }

@@ -286,6 +286,10 @@ public final class ShadowPuller implements AutoCloseable {
     private final Map<String, Backoff> backoff = new HashMap<>();
     private final Set<Long> pulledThisProcess = new HashSet<>();
     private final Set<Long> purgePending = new TreeSet<>();
+    /** The local copies this puller accepted: it never purges them again. */
+    private final Set<Long> accepted = new HashSet<>();
+    /** The local archive's id, known from the first catalog on. */
+    private long archiveId;
 
     private AeronArchive control;
     private AeronArchive catalogClient;
@@ -498,6 +502,9 @@ public final class ShadowPuller implements AutoCloseable {
         } catch (final RuntimeException ignored) {
             // the archive may be gone already
         }
+        // a copy whose purge is still refused stays, and nobody purges it as unfinished any more: it can be verified
+        purgePending.forEach(dst -> verdicts.release(archiveId, dst));
+        purgePending.clear();
         closeClients();
     }
 
@@ -705,6 +712,7 @@ public final class ShadowPuller implements AutoCloseable {
                     ShadowCatalog.DEFAULT_LIST_BATCH, clock, replayTimeoutNs, shadowCounters);
             catalog.holdUnknown(target != null);
             catalogGenesis = g;
+            archiveId = catalog.archiveId();
         }
     }
 
@@ -731,15 +739,9 @@ public final class ShadowPuller implements AutoCloseable {
     private void apply(final Inflight f, final long recordingId, final long position, final RecordingSignal signal) {
         f.signals.add(signal + "@" + position);
         if (signal == RecordingSignal.REPLICATE && recordingId >= 0) {
-            f.dst = recordingId;
-            pulledThisProcess.add(recordingId);
-            // as soon as the local recording is known, not after its deep read here: the housekeeping scan runs on
-            // another thread and may verify the copy first. One it verifies before this signal is read is no witness
-            // in that scan and counts in the next, so that scan holds more, never less. A copy that is not accepted
-            // loses its origin again (purgeOwn, CONFLICT)
-            final ShadowOrigins o = origins;
-            if (o != null) {
-                o.pulled(recordingId, f.candidate.alias(), f.candidate.source().text());
+            if (f.dst != recordingId) {
+                f.dst = recordingId;
+                newRecording(recordingId);
             }
         } else if (signal == RecordingSignal.SYNC) {
             f.sync = true;
@@ -1073,7 +1075,7 @@ public final class ShadowPuller implements AutoCloseable {
                         && !off.contains(NegativeControl.INCOMPLETE_AS_CONTENT)) {
                     done(f);
                     final long ended = localLength(f.dst);
-                    purgeOwn(f.dst);
+                    purgeOwn(f);
                     retryLater(f.candidate, "INCOMPLETE", "the copy ended at " + ended + " of "
                             + f.candidate.length() + " B without SYNC and without an error (signals " + f.signals
                             + ")");
@@ -1086,7 +1088,7 @@ public final class ShadowPuller implements AutoCloseable {
                 }
             } else if (f.ended) {
                 done(f);
-                purgeOwn(f.dst);
+                purgeOwn(f);
                 archiveRefusal(f.candidate, f.errorCode, f.error);
             } else if (now - f.deadlineNs >= 0) {
                 timeout(f, "the replication outlived its bound");
@@ -1160,7 +1162,7 @@ public final class ShadowPuller implements AutoCloseable {
                 content(f, "CORRUPT", d.reason(), true);
                 return;
             }
-            forgetOrigin(f.dst);
+            accepted.add(f.dst); // kept, and no witness
             conflictKept.add(f.candidate.key());
             System.err.println("[SHADOW-PULL] CRITICAL: the copy of " + f.candidate + " (local rec=" + f.dst
                     + ") disagrees with a local copy at P=" + f.candidate.alias().logPosition() + ": CONFLICT, kept;"
@@ -1175,6 +1177,7 @@ public final class ShadowPuller implements AutoCloseable {
         final DeepResult d = catalog.verifyDeep(e);
         switch (d.kind()) {
             case VERIFIED -> {
+                accept(f);
                 done(f);
                 counters.increment(Counter.PULL_TOTAL);
                 counters.add(Counter.PULL_BYTES_TOTAL, Math.max(0, e.stopPosition() - e.startPosition()));
@@ -1235,7 +1238,7 @@ public final class ShadowPuller implements AutoCloseable {
     }
 
     private void content(final Inflight f, final String reason, final String detail, final boolean readCorrupt) {
-        purgeOwn(f.dst);
+        purgeOwn(f);
         refuseForContent(f.candidate, reason, detail, readCorrupt);
     }
 
@@ -1270,7 +1273,7 @@ public final class ShadowPuller implements AutoCloseable {
             // the session ended on its own
         }
         awaitStopped(f.dst);
-        purgeOwn(f.dst);
+        purgeOwn(f);
     }
 
     /**
@@ -1301,28 +1304,68 @@ public final class ShadowPuller implements AutoCloseable {
         counters.set(Counter.INFLIGHT, 0);
     }
 
-    /** Purges a local recording this process created by a pull; a refusal is retried next pass. */
-    private void purgeOwn(final long dst) {
-        if (dst < 0 || !pulledThisProcess.contains(dst)) {
-            return;
-        }
-        forgetOrigin(dst);
-        final PurgeResult r = catalog.purge(dst, true);
-        if (r.purged() || r.code() == ShadowCatalog.PURGE_CODE_NOT_FOUND) {
-            purgePending.remove(dst);
-        } else {
-            purgePending.add(dst);
-            System.err.println("[SHADOW-PULL] purge of the pulled copy rec=" + dst + " refused code=" + r.code() + ": "
-                    + r.detail() + "; retried next pass");
-        }
+    /** A replication created this local recording: nothing kept under its id from before applies to it. */
+    private void newRecording(final long dst) {
+        pulledThisProcess.add(dst);
+        accepted.remove(dst);
+        purgePending.remove(dst);
         counters.set(Counter.PURGE_PENDING, purgePending.size());
-    }
-
-    private void forgetOrigin(final long dst) {
+        verdicts.release(archiveId, dst);
         final ShadowOrigins o = origins;
         if (o != null) {
             o.forget(dst);
         }
+    }
+
+    /**
+     * The hand-over of a VERIFIED copy to the housekeeping scan: from here on the puller never purges it, so it can
+     * witness. The scan runs on another thread and may have verified the copy before; until its origin is recorded
+     * here it is no witness and that scan holds more, never less.
+     */
+    private void accept(final Inflight f) {
+        accepted.add(f.dst);
+        final ShadowOrigins o = origins;
+        if (o != null) {
+            o.pulled(f.dst, f.candidate.alias(), f.candidate.source().text());
+        }
+    }
+
+    /**
+     * Gives up the copy of {@code f}: purges it, unless the housekeeping scan verified it first. That one is complete
+     * and good, and the floor or the retention may already count on it as a margin or a restore base: it is kept.
+     */
+    private void purgeOwn(final Inflight f) {
+        if (f.dst < 0 || accepted.contains(f.dst)) {
+            return;
+        }
+        if (verdicts.abandon(archiveId, f.dst)) {
+            purgeOwn(f.dst);
+            return;
+        }
+        final ShadowEntry e = catalog.scan().entry(f.dst);
+        if (e != null && e.state() == State.VERIFIED) {
+            accept(f);
+        } else {
+            accepted.add(f.dst); // a CONFLICT, or unreadable now: kept, and no witness
+        }
+        System.out.println("[SHADOW-PULL] the copy of " + f.candidate + " (local rec=" + f.dst + ") was VERIFIED before"
+                + " its pull was given up: kept (" + (e == null ? "not listed" : e.state()) + ")");
+    }
+
+    /** Purges an abandoned local recording this process created by a pull; a refusal is retried next pass. */
+    private void purgeOwn(final long dst) {
+        if (dst < 0 || !pulledThisProcess.contains(dst) || accepted.contains(dst)) {
+            return;
+        }
+        purgePending.add(dst); // before the call: a purge that throws is retried too
+        final PurgeResult r = catalog.purge(dst, true);
+        if (r.purged() || r.code() == ShadowCatalog.PURGE_CODE_NOT_FOUND) {
+            purgePending.remove(dst);
+        } else {
+            System.err.println("[SHADOW-PULL] purge of the pulled copy rec=" + dst + " refused code=" + r.code() + ": "
+                    + r.detail() + "; retried next pass");
+        }
+        counters.set(Counter.PURGE_PENDING, purgePending.size());
     }
 
     private void retryPurges() {

@@ -24,6 +24,9 @@ public final class ConsensusReadiness implements AutoCloseable {
     private long lastSampleNs;
     private boolean sampled;
     private volatile LeaderCheckpoint leader;
+    /** The term of the first election this process saw finished; NO_TERM until then. Service thread only. */
+    private long firstClosedTerm = NO_TERM;
+    private static final long NO_TERM = Long.MIN_VALUE;
 
     /**
      * The leader's latest {@code CommitPosition} for a term as the observer decoded it: the term, the image it came
@@ -64,6 +67,16 @@ public final class ConsensusReadiness implements AutoCloseable {
      */
     public LeaderCheckpoint leader() { return leader; }
 
+    /**
+     * Has this process already seen a finished election of a term EARLIER than {@code term}, as leader or as follower?
+     * False for a member that came from its own disk and whose first election is the one of {@code term}: it replayed
+     * the earlier terms and was in none of them. The answer for a given term never goes back to false. Service thread
+     * only, like {@link #poll}; an election shorter than the sample interval that no poll saw counts as not seen.
+     */
+    public boolean sawElectionBefore(final long term) {
+        return firstClosedTerm != NO_TERM && firstClosedTerm < term;
+    }
+
     public void poll(final Cluster cluster, final long nowNs) {
         readiness.tick();
         readiness.roleChanged(cluster.role()); // includes initial FOLLOWER without a callback
@@ -103,6 +116,11 @@ public final class ConsensusReadiness implements AutoCloseable {
             leader = null;
             readiness.unavailable("consensus-changing");
             return;
+        }
+        // The module publishes the term before it closes the election, so a sample that did not change under us names
+        // the term of the finished election. A follower without a leader checkpoint yet has seen it all the same.
+        if (firstClosedTerm == NO_TERM && electionState == ElectionState.CLOSED.code()) {
+            firstClosedTerm = termId;
         }
         long committed = localCommit;
         long authorityAge = heartbeat <= 0 ? -1 : heartbeatAge;

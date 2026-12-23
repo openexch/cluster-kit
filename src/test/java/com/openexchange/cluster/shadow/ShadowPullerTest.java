@@ -648,6 +648,26 @@ public class ShadowPullerTest {
         }
     }
 
+    /** A copy the puller gives up keeps no origin. */
+    @Test(timeout = 240_000)
+    public void aCopyThatIsNotAcceptedLosesItsOrigin() {
+        try (Pair p = new Pair(10)) {
+            final long big = p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, BIG, 1, "4m");
+            final ShadowAlias alias = aliasOf(p.src, big);
+            final java.util.concurrent.atomic.AtomicBoolean leader = new java.util.concurrent.atomic.AtomicBoolean();
+            p.puller = p.puller(p.settings(120_000, 1, false), GENESIS, leader::get, Set.of());
+            await("a copy with an origin", () -> {
+                p.puller.pass(null);
+                return p.copies(alias).stream().anyMatch(e -> p.puller.origins().of(e) != null);
+            }, 30_000);
+            final ShadowEntry copy = p.copies(alias).get(0);
+            leader.set(true);
+            p.puller.pass(null);
+            assertEquals(1, p.get(Counter.ABORTED_LEADER_TOTAL));
+            assertEquals("an aborted copy", null, p.puller.origins().of(copy));
+        }
+    }
+
     /** The completion rule alone: SYNC, or a stopped local copy of the source's length; nothing else. */
     @Test
     public void aCopyIsCompleteOnSyncOrEqualLengthsOnly() {
@@ -809,6 +829,9 @@ public class ShadowPullerTest {
             }, 30_000);
             p.awaitDestinationProgress(16L * 1024 * 1024);
             assertTrue("the destination is still recording", destinationActive(p.dst, ids[1]));
+            // a scan on another thread may verify the copy before the puller judges it: its origin is known by then
+            assertEquals("the origin of a copy that is still being written", p.src.endpoint(),
+                    p.puller.origins().of(p.copies(alias).get(0)));
             p.puller.onSignal(ids[0], ids[1], 16L * 1024 * 1024, RecordingSignal.SYNC);
             p.puller.onSignal(ids[0], ids[1], AeronArchive.NULL_POSITION, RecordingSignal.REPLICATE_END);
             p.puller.pass(null);

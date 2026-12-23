@@ -733,6 +733,14 @@ public final class ShadowPuller implements AutoCloseable {
         if (signal == RecordingSignal.REPLICATE && recordingId >= 0) {
             f.dst = recordingId;
             pulledThisProcess.add(recordingId);
+            // as soon as the local recording is known, not after its deep read here: the housekeeping scan runs on
+            // another thread and may verify the copy first. One it verifies before this signal is read is no witness
+            // in that scan and counts in the next, so that scan holds more, never less. A copy that is not accepted
+            // loses its origin again (purgeOwn, CONFLICT)
+            final ShadowOrigins o = origins;
+            if (o != null) {
+                o.pulled(recordingId, f.candidate.alias(), f.candidate.source().text());
+            }
         } else if (signal == RecordingSignal.SYNC) {
             f.sync = true;
         } else if (signal == RecordingSignal.REPLICATE_END) {
@@ -1152,6 +1160,7 @@ public final class ShadowPuller implements AutoCloseable {
                 content(f, "CORRUPT", d.reason(), true);
                 return;
             }
+            forgetOrigin(f.dst);
             conflictKept.add(f.candidate.key());
             System.err.println("[SHADOW-PULL] CRITICAL: the copy of " + f.candidate + " (local rec=" + f.dst
                     + ") disagrees with a local copy at P=" + f.candidate.alias().logPosition() + ": CONFLICT, kept;"
@@ -1162,11 +1171,6 @@ public final class ShadowPuller implements AutoCloseable {
             done(f);
             content(f, e.state().name(), e.reason(), false);
             return;
-        }
-        final ShadowOrigins o = origins;
-        if (o != null) {
-            // before the verdict: no scan sees the copy VERIFIED without its origin (unverified it counts for nothing)
-            o.pulled(f.dst, e.alias(), f.candidate.source().text());
         }
         final DeepResult d = catalog.verifyDeep(e);
         switch (d.kind()) {
@@ -1302,6 +1306,7 @@ public final class ShadowPuller implements AutoCloseable {
         if (dst < 0 || !pulledThisProcess.contains(dst)) {
             return;
         }
+        forgetOrigin(dst);
         final PurgeResult r = catalog.purge(dst, true);
         if (r.purged() || r.code() == ShadowCatalog.PURGE_CODE_NOT_FOUND) {
             purgePending.remove(dst);
@@ -1311,6 +1316,13 @@ public final class ShadowPuller implements AutoCloseable {
                     + r.detail() + "; retried next pass");
         }
         counters.set(Counter.PURGE_PENDING, purgePending.size());
+    }
+
+    private void forgetOrigin(final long dst) {
+        final ShadowOrigins o = origins;
+        if (o != null) {
+            o.forget(dst);
+        }
     }
 
     private void retryPurges() {

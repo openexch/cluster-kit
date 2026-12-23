@@ -809,6 +809,8 @@ public class ShadowPullerTest {
             }, 30_000);
             p.awaitDestinationProgress(16L * 1024 * 1024);
             assertTrue("the destination is still recording", destinationActive(p.dst, ids[1]));
+            assertEquals("a copy that may still be given up has no origin", null,
+                    p.puller.origins().of(p.copies(alias).get(0)));
             p.puller.onSignal(ids[0], ids[1], 16L * 1024 * 1024, RecordingSignal.SYNC);
             p.puller.onSignal(ids[0], ids[1], AeronArchive.NULL_POSITION, RecordingSignal.REPLICATE_END);
             p.puller.pass(null);
@@ -825,6 +827,7 @@ public class ShadowPullerTest {
             final List<ShadowEntry> local = p.copies(alias);
             assertEquals(local.toString(), 1, local.size());
             assertEquals(ShadowEntry.State.VERIFIED, local.get(0).state());
+            assertEquals("the accepted copy", p.src.endpoint(), p.puller.origins().of(local.get(0)));
             ShadowRig.green("puller judged once stopped: SYNC + REPLICATE_END before the destination's stop, 0"
                     + " content refusals, VERIFIED " + local.get(0));
         }

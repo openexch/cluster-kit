@@ -12,9 +12,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * good to restore from and no witness.
  *
  * <p>An archive does not say where a replicated recording came from (its descriptor is the source's), so the puller
- * and the writer record it here when they finish a copy. Not persisted, like {@link ShadowVerdicts}: a copy without a
- * record (one an earlier process fetched) is no witness, so after a restart a member counts witnesses again from the
- * next snapshot on. Thread-safe; values immutable.</p>
+ * records it here when it accepted a copy (VERIFIED, and never purged by the puller afterwards) and the writer when it
+ * finished one: a copy that may still be given up is no witness. Not persisted, like {@link ShadowVerdicts}:
+ * a copy without a record (one an earlier process fetched) is no witness, so after a restart a member counts witnesses
+ * again from the next snapshot on. Thread-safe; values immutable.</p>
  */
 public final class ShadowOrigins {
 
@@ -47,11 +48,16 @@ public final class ShadowOrigins {
                 : alias.producerKind() == ProducerKind.REPLICA.code() && member == null;
     }
 
-    /** A copy pulled from {@code source} and verified. */
+    /** An accepted copy read from {@code source}: from this call on it can witness. */
     void pulled(final long recordingId, final ShadowAlias alias, final String source) {
         if (direct(alias, source)) {
             origins.put(new Copy(recordingId, alias), source);
         }
+    }
+
+    /** A new recording has this id: an origin recorded under the same id before is not its own. */
+    void forget(final long recordingId) {
+        origins.keySet().removeIf(copy -> copy.recordingId() == recordingId);
     }
 
     /** A copy this member's own writer recorded. */

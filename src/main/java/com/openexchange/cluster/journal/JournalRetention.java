@@ -32,7 +32,9 @@ import java.util.function.Consumer;
  * no decision is remembered between two passes: each pass works from the reader files, the archive and the member's
  * identity as they are now. The one thing an {@link AeronPort} keeps is where the last record of each recording was
  * read, so the next pass replays only what was recorded since; the record it answers is the one a full read of the
- * recording's last term gives ({@link RecordingTail}).
+ * recording's last term gives ({@link RecordingTail}). What this object remembers of earlier passes is which reader
+ * files it saw and when it last said that one is missing: it decides how often and how loudly that is said, never what
+ * is purged.
  *
  * <h2>The bound</h2>
  *
@@ -716,13 +718,7 @@ public final class JournalRetention {
             present.add(e.name());
         }
         final boolean forbidOn = !Seams.releaseForbiddenOff;
-        // a release-forbidden reader is required whatever JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL> says: without
-        // its file the other readers' cursors would decide alone
-        final Set<String> mustHaveFile = new TreeSet<>(requiredReaders);
-        if (forbidOn) {
-            mustHaveFile.addAll(releaseForbidden);
-        }
-        for (final String required : mustHaveFile) {
+        for (final String required : mustHaveFile(requiredReaders, releaseForbidden)) {
             if (!present.contains(required) && !unconstrained) {
                 return Evaluation.hold(mode, State.MISSING, required, (requiredReaders.contains(required)
                     ? "the required reader " : "the release-forbidden reader ") + required + " has no file");
@@ -783,6 +779,19 @@ public final class JournalRetention {
             logFloor = e.floor;
         }
         return new Evaluation(mode, State.VALID, null, null, safeSeq, logFloor);
+    }
+
+    /**
+     * The readers that must have a file, by name. A release-forbidden reader is one whatever
+     * {@code JOURNAL_RETENTION_REQUIRED_READERS_<JOURNAL>} says: without its file the other readers' cursors would
+     * decide alone.
+     */
+    private static Set<String> mustHaveFile(final Set<String> requiredReaders, final Set<String> releaseForbidden) {
+        final Set<String> names = new TreeSet<>(requiredReaders);
+        if (!Seams.releaseForbiddenOff) {
+            names.addAll(releaseForbidden);
+        }
+        return names;
     }
 
     // ------------------------------------------------------------------ one pass
@@ -850,6 +859,23 @@ public final class JournalRetention {
 
     private static final int PURGE_RETRIES = 3;
     private static final long PURGE_RETRY_NS = 20_000_000L;
+    /** How often a reader file that stays missing is said again. */
+    static final long MISSING_REPEAT_NS = 3_600_000_000_000L;
+    /** The key of "no reader is registered" in {@link #missing} when no reader is required by name. */
+    private static final String ANY_READER = "";
+
+    /** One missing reader file as it was said: since when, when last, and whether this process saw the file before. */
+    private static final class Missing {
+        final long sinceNs;
+        final boolean seenBefore;
+        long saidNs;
+
+        Missing(final long nowNs, final boolean seenBefore) {
+            this.sinceNs = nowNs;
+            this.saidNs = nowNs;
+            this.seenBefore = seenBefore;
+        }
+    }
 
     private final JournalProfile profile;
     private final File clusterDir;
@@ -864,6 +890,10 @@ public final class JournalRetention {
     private final NanoClock clock;
     private final Consumer<String> out;
     private final Consumer<String> err;
+    /** The readers whose file a pass of this process found. For the lines only. */
+    private final Set<String> seenReaders = new HashSet<>();
+    /** The readers whose missing file was said and is still missing. For the lines only. */
+    private final Map<String, Missing> missing = new TreeMap<>();
 
     /**
      * @param profile         the journal
@@ -878,7 +908,7 @@ public final class JournalRetention {
      * @param pollMs          the member's pass interval, written into the release-forbidden declaration
      * @param clock           the clock of the pass deadline
      * @param out             where an informational line goes
-     * @param err             where a CRITICAL line goes
+     * @param err             where a WARNING or CRITICAL line goes
      */
     public JournalRetention(final JournalProfile profile, final File clusterDir, final String engine,
                             final int clusterId, final Mode mode, final Set<String> requiredReaders,
@@ -1132,6 +1162,9 @@ public final class JournalRetention {
             withBytes - purgedWhole, foreign, anomalies, oldestAgeMs, readers, purgedBytes, purges, failures,
             budgetExceeded, problem);
         lines(report, entries);
+        if (listFailure == null) {
+            missingReaders(evaluation, entries);
+        }
         return report;
     }
 
@@ -1349,14 +1382,6 @@ public final class JournalRetention {
         final String consequence = mode == Mode.READERS ? "This member purges nothing of the " + journal + " journal."
             : "Under " + setting + "=readers this member would purge nothing of the " + journal + " journal.";
         switch (e.state) {
-            case NO_READERS:
-                err.accept(LOG + "CRITICAL: no reader is registered for the " + journal + " journal: every record is"
-                    + " held and the disk grows. " + consequence + " Register its readers (JournalReaderTool set).");
-                break;
-            case MISSING:
-                err.accept(LOG + "CRITICAL: the required reader " + e.subject + " of the " + journal + " journal has"
-                    + " no file: every record is held. " + consequence + " Register it (JournalReaderTool set).");
-                break;
             case INVALID:
                 err.accept(LOG + "CRITICAL: " + journal + " journal reader file INVALID: " + e.detail + ". "
                     + consequence + " The next JournalReaderTool set replaces it.");
@@ -1402,5 +1427,90 @@ public final class JournalRetention {
                 + report.oldestReaderAgeMs + " ms ago (above " + Settings.STALE_MS_ENV + " " + staleMs
                 + "): its cursor is not being delivered. Readers: " + report.readers);
         }
+    }
+
+    /**
+     * Say which readers have no file: once when it begins, again every {@link #MISSING_REPEAT_NS}, once when the file
+     * is there. A pass that did not get as far as the reader files (no journal yet, no genesis yet) says nothing and
+     * ends nothing.
+     *
+     * <p>CRITICAL is only the case an operator has to act on now: the mode purges, and a file this process has seen is
+     * gone. A reader that has not registered since this member started is normal on a new environment: a WARNING when
+     * the mode purges (the disk use grows until the reader is there), a plain line under {@code report}, which purges
+     * nothing in any case.</p>
+     */
+    private void missingReaders(final Evaluation e, final List<JournalReaders.Entry> entries) {
+        final Map<String, JournalReaders.Read> present = new LinkedHashMap<>();
+        for (final JournalReaders.Entry entry : entries) {
+            present.put(entry.name(), entry.read());
+        }
+        if (e.state != State.NO_JOURNAL && e.state != State.UNBOUND) {
+            final Set<String> now = new TreeSet<>();
+            if (e.state == State.NO_READERS || e.state == State.MISSING) {
+                now.addAll(mustHaveFile(requiredReaders, releaseForbidden));
+                now.removeAll(present.keySet());
+                if (now.isEmpty()) {
+                    now.add(ANY_READER);
+                }
+            }
+            final long nowNs = clock.nanoTime();
+            missing.entrySet().removeIf(was -> {
+                if (now.contains(was.getKey())) {
+                    return false;
+                }
+                sayRegistered(was.getKey(), present.get(was.getKey()), nowNs - was.getValue().sinceNs);
+                return true;
+            });
+            for (final String reader : now) {
+                final Missing said = missing.get(reader);
+                if (said == null) {
+                    final Missing begun = new Missing(nowNs, reader.equals(ANY_READER) ? !seenReaders.isEmpty()
+                        : seenReaders.contains(reader));
+                    missing.put(reader, begun);
+                    sayMissing(reader, begun, nowNs);
+                } else if (nowNs - said.saidNs >= MISSING_REPEAT_NS) {
+                    said.saidNs = nowNs;
+                    sayMissing(reader, said, nowNs);
+                }
+            }
+        }
+        seenReaders.addAll(present.keySet());
+    }
+
+    private void sayMissing(final String reader, final Missing m, final long nowNs) {
+        final String journal = profile.journal();
+        final String setting = Settings.MODE_ENV_PREFIX + journal.toUpperCase(Locale.ROOT);
+        final boolean purging = mode == Mode.READERS;
+        final StringBuilder sb = new StringBuilder(LOG);
+        if (purging || m.seenBefore) {
+            sb.append(purging && m.seenBefore ? "CRITICAL: " : "WARNING: ");
+        }
+        sb.append(reader.equals(ANY_READER) ? "no reader is registered for the " + journal + " journal"
+            : "the required reader " + reader + " of the " + journal + " journal has no file");
+        sb.append(m.seenBefore ? ": it was there and is gone" : ": it has not registered since this member started");
+        final long minutes = (nowNs - m.sinceNs) / 60_000_000_000L;
+        if (minutes > 0) {
+            sb.append(" (").append(minutes).append(" min)");
+        }
+        if (purging) {
+            sb.append(". Every record is held: this member purges nothing of the journal and its disk use grows. ")
+                .append(m.seenBefore
+                    ? "Register it again now, at the journalSeq it has applied (JournalReaderTool set)."
+                    : "Start the reader and deliver its position (JournalReaderTool set).");
+        } else {
+            sb.append(". Nothing is held back by it: ").append(setting).append("=report purges nothing of the journal in"
+                + " any case. ").append(m.seenBefore ? "Register it again" : "Nothing to do now; register it")
+                .append(" (JournalReaderTool set) before ").append(setting).append("=readers is to purge.");
+        }
+        (purging || m.seenBefore ? err : out).accept(sb.toString());
+    }
+
+    private void sayRegistered(final String reader, final JournalReaders.Read read, final long missingNs) {
+        final String journal = profile.journal();
+        out.accept(LOG + (reader.equals(ANY_READER) ? "a reader is registered for the " + journal + " journal now"
+            : "the required reader " + reader + " of the " + journal + " journal has a file now"
+                + (read != null && read.valid() ? " (applied journalSeq " + read.record.appliedJournalSeq + ")" : ""))
+            + ", after " + missingNs / 60_000_000_000L + " min without one: it no longer holds the journal by its"
+            + " absence.");
     }
 }

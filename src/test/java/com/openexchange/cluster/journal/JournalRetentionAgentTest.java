@@ -206,12 +206,12 @@ public class JournalRetentionAgentTest {
     public void theAgentPurgesByItselfFromTheReaderFiles() {
         final JournalRig.Writer order = rig.writer(JournalRig.ORDER).append(1, 2_600);
         agent(Map.of("JOURNAL_RETENTION_ORDER", "readers", "JOURNAL_RETENTION_POLL_MS", "1000")).start();
-        // no reader is registered: held, CRITICAL, said on /health; the money journal is off and dark
+        // no reader is registered: held, said once and on /health; the money journal is off and dark
         await(() -> state("order") == State.NO_READERS, "the first pass");
         assertEquals(0, rig.start(order.recordingId));
         assertTrue(String.valueOf(agent.lastError()), agent.lastError().contains("journal retention order NO_READERS"));
-        assertTrue(err.toString(), err.stream().anyMatch(l -> l.contains("CRITICAL: no reader is registered for the"
-            + " order journal")));
+        assertTrue(err.toString(), err.stream().anyMatch(l -> l.contains("WARNING: no reader is registered for the"
+            + " order journal: it has not registered since this member started")));
         assertEquals(State.OFF, state("money"));
         String metrics = agent.renderMetrics("core");
         assertTrue(metrics, metrics.contains("core_journal_retention_mode{journal=\"order\"} 2\n"));

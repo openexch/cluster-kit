@@ -404,14 +404,26 @@ are at that moment; nothing is remembered between passes. The states
 | `OFF` (1) | the journal's mode is `off` | nothing purged; reader files are ignored |
 | `NO_JOURNAL` (2) | no recording of this genesis with bytes | nothing to do, no alarm |
 | `UNBOUND` (3) | the member has no recorded genesis id yet | hold |
-| `NO_READERS` (4) | no reader file | hold, CRITICAL on every pass |
+| `NO_READERS` (4) | no reader file | hold, said as below |
 | `INVALID` (5) | a reader file is invalid | hold, CRITICAL |
 | `FOREIGN` (6) | a reader file names another engine, cluster, genesis, journal or reader | hold, CRITICAL |
 | `TAIL_UNKNOWN` (7) | the member's own journal tail cannot be read | hold |
 | `AHEAD` (8) | a reader's bound is above the member's own journal tail | hold; it clears when the member catches up |
-| `MISSING` (9) | a required or release-forbidden reader has no file | hold, CRITICAL |
+| `MISSING` (9) | a required or release-forbidden reader has no file | hold, said as below |
 | `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required` and the off-box watermark is not VALID | hold |
 | `RELEASE_FORBIDDEN` (11) | the file of a release-forbidden reader carries any release | hold, CRITICAL |
+
+A reader file that is missing is said once per reader when it begins, again once
+an hour, and once when the file is there. The line names the reader, what is
+held and what to do:
+
+| | `report` (purges nothing in any case) | `readers` |
+|---|---|---|
+| the reader has not registered since the member started, as on a new environment | information | WARNING: the disk use grows until it registers |
+| a file this process has seen is gone | WARNING | CRITICAL: set it again now |
+
+What a process has seen is not kept over a restart. The state, the gauges and
+the text on `/health` do not depend on it.
 
 A reader that stops moving holds the journal; nothing gives up for it. The
 disk grows and two alarms are printed (`JOURNAL_RETENTION_ALARM_BYTES`,
@@ -576,11 +588,24 @@ The counters are read once a second on the object's own daemon thread
 thread: one volatile read per source (14, and two per archive agent) and no
 allocation.
 
-### Log line times
+### The start of a log line
 
 `LogTimestamps.install()`, called first in a process's `main`, wraps
-`System.out` and `System.err` so every line starts with its time in ISO-8601
-UTC with milliseconds: `2026-11-27T11:44:31.654Z [SNAPSHOT] ...`. A line that
+`System.out` and `System.err`. What a line starts with is decided for each of
+the two streams on its own.
+
+A stream that goes to the systemd journal (`JOURNAL_STREAM` names the device
+and inode of the stream itself; the variable alone is not enough, a child
+inherits it): the line starts with its priority, `<4>[CADENCE] ...`, which
+systemd takes off and stores. The time is not written, the journal has it. The
+priority comes from the level at the start of the line, after its own time and
+its tags: `CRITICAL` and `FATAL` 2, `ERROR` 3, `WARN` and `WARNING` 4, `INFO`
+6, `DEBUG` 7, none 6. `CRITICAL` and `FATAL` stay in the text, the other words
+go. A continuation line gets the priority of the line above it.
+
+Any other stream (a terminal, a file, a container's log): every line starts
+with its time in ISO-8601 UTC with milliseconds:
+`2026-11-27T11:44:31.654Z [SNAPSHOT] ...`. A line that
 already starts with a time in that format (a logger that stamps its own lines
 with `LogTimestamps.now()`), a continuation line (it starts with a tab, a
 space, `Caused by: ` or `Suppressed: `) and an empty line are left as they

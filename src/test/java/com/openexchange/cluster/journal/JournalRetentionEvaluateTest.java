@@ -172,15 +172,12 @@ public class JournalRetentionEvaluateTest {
                 assertHolds(what + " unbound", pass(p, mode, 0), State.UNBOUND);
                 assertEquals("an unbound member reads no record", 0, archive.reads);
 
-                // NO_READERS: hold everything, CRITICAL each pass
+                // NO_READERS: hold everything (how it is said: JournalRetentionMissingReaderTest)
                 fresh();
                 Report r = pass(p, mode, GENESIS);
                 assertHolds(what + " no readers", r, State.NO_READERS);
-                assertTrue(what + ": " + err, critical("no reader is registered for the " + p.journal() + " journal"));
                 assertEquals("the tail is still shown", 160, r.tailSeq);
                 assertEquals(what, mode == Mode.READERS, r.problem != null);
-                r = pass(p, mode, GENESIS);
-                assertTrue(what + ": CRITICAL on every pass", critical("no reader is registered"));
 
                 // MISSING: a required reader without a file holds although another reader is registered
                 fresh();
@@ -188,8 +185,6 @@ public class JournalRetentionEvaluateTest {
                 r = pass(p, mode, GENESIS, "needed", "other");
                 assertHolds(what + " missing", r, State.MISSING);
                 assertEquals("needed", r.evaluation.subject);
-                assertTrue(what + ": " + err, critical("the required reader needed of the " + p.journal()
-                    + " journal has no file"));
 
                 // INVALID: a corrupt file
                 fresh();

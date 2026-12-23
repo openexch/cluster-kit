@@ -742,17 +742,27 @@ public final class ShadowCatalog {
                     ? new DeepResult(DeepResult.Kind.VERIFIED, null, -1)
                     : new DeepResult(DeepResult.Kind.CORRUPT, known.reason(), -1);
         }
+        if (verdicts.abandoned(e.key().archiveId(), e.recordingId())) {
+            return abandoned();
+        }
         final DeepRead.Outcome o = DeepRead.read(replay, e, null, clock.nanoTime() + replayTimeoutNs, counters,
                 off.contains(NegativeControl.IMAGE_LABEL_UNCHECKED));
         return record(verdicts, counters, e, o);
+    }
+
+    /** The puller gave the copy up and purges it: it is never VERIFIED. */
+    private static DeepResult abandoned() {
+        return new DeepResult(DeepResult.Kind.NOT_VERIFIABLE, "ABANDONED", -1);
     }
 
     static DeepResult record(final ShadowVerdicts verdicts, final ShadowCounters counters, final ShadowEntry e,
                              final DeepRead.Outcome o) {
         switch (o.kind()) {
             case OK -> {
-                verdicts.put(e.key(), ShadowVerdicts.Verdict.VERIFIED);
-                final ShadowVerdicts.Verdict now = verdicts.get(e.key());
+                final ShadowVerdicts.Verdict now = verdicts.put(e.key(), ShadowVerdicts.Verdict.VERIFIED);
+                if (now == null) {
+                    return abandoned(); // given up while it was read
+                }
                 return now.kind() == ShadowVerdicts.Kind.VERIFIED ? new DeepResult(DeepResult.Kind.VERIFIED, null, -1)
                         : new DeepResult(DeepResult.Kind.CORRUPT, now.reason(), -1);
             }

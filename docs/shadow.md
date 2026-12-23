@@ -157,10 +157,15 @@ member's. A copy another archive relayed restores, can be the margin, and is no
 witness; one archive is one witness, whatever names it offers. The host sets the
 same `ShadowOrigins` on the floor, the attestor, the alarm, the puller and the
 writer; a floor without one counts no witness, a steady-state puller without one
-does not start. The record is in memory, like the verdicts: copies an earlier
-process fetched, and the one a startup pull fetched, are no witnesses, so a
-restarted member counts witnesses again from the next snapshot on. A replica
-source is told from another by its `host:port` text: list each archive once.
+does not start. The puller records a copy only once it accepted it. A pull that
+is given up (the member leads, a timeout, a close) purges its copy, except one
+the housekeeping scan verified first: that one is complete, so it is accepted
+instead. A copy that counted, as a witness, a margin or a restore base, is
+therefore never purged as unfinished. The record is in memory, like the
+verdicts: copies an earlier process fetched, and the one a startup pull
+fetched, are no witnesses, so a restarted member counts witnesses again from
+the next snapshot on. A replica source is told from another by its `host:port`
+text: list each archive once.
 
 A floor lower than the log's current start is counted
 `shadow_floor_regressed_total` and changes nothing on disk.

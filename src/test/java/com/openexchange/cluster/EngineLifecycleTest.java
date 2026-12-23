@@ -536,6 +536,29 @@ public class EngineLifecycleTest {
         assertEquals(EngineLifecycle.Cause.FATAL, lf.cause());
     }
 
+    /** A clean stop is information; a stop whose close failed goes to the node's log. */
+    @Test
+    public void aCleanStopIsInformationAndAFailedCloseIsNot() throws Exception {
+        final List<String> info = new CopyOnWriteArrayList<>();
+        final EngineLifecycle clean = lifecycle(5_000, 60_000).infoLog(info::add);
+        final Thread hook = new Thread(clean::onJvmShutdown);
+        hook.start();
+        clean.awaitStop();
+        clean.finish();
+        hook.join(2_000);
+        assertEquals(List.of("test-node stopped cleanly on JVM shutdown (SIGTERM)"), info);
+        assertTrue("nothing in the node's log: " + logs, logs.isEmpty());
+
+        final EngineLifecycle failed = lifecycle(5_000, 60_000).infoLog(info::add);
+        final Thread failedHook = new Thread(failed::onJvmShutdown);
+        failedHook.start();
+        failed.awaitStop();
+        failed.startupFailed(new IllegalStateException("archive close failed"));
+        failedHook.join(2_000);
+        assertTrue(logs.toString(), logs.stream().anyMatch(l -> l.contains("stopped on SIGTERM, close failed")));
+        assertEquals("the failed close is not in the information sink", 1, info.size());
+    }
+
     @Test
     public void closeFailureDuringASignalStopIsNotReportedClean() throws Exception {
         final EngineLifecycle lf = lifecycle(5_000, 60_000);

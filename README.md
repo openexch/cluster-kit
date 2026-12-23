@@ -404,14 +404,26 @@ are at that moment; nothing is remembered between passes. The states
 | `OFF` (1) | the journal's mode is `off` | nothing purged; reader files are ignored |
 | `NO_JOURNAL` (2) | no recording of this genesis with bytes | nothing to do, no alarm |
 | `UNBOUND` (3) | the member has no recorded genesis id yet | hold |
-| `NO_READERS` (4) | no reader file | hold, CRITICAL on every pass |
+| `NO_READERS` (4) | no reader file | hold, said as below |
 | `INVALID` (5) | a reader file is invalid | hold, CRITICAL |
 | `FOREIGN` (6) | a reader file names another engine, cluster, genesis, journal or reader | hold, CRITICAL |
 | `TAIL_UNKNOWN` (7) | the member's own journal tail cannot be read | hold |
 | `AHEAD` (8) | a reader's bound is above the member's own journal tail | hold; it clears when the member catches up |
-| `MISSING` (9) | a required or release-forbidden reader has no file | hold, CRITICAL |
+| `MISSING` (9) | a required or release-forbidden reader has no file | hold, said as below |
 | `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required` and the off-box watermark is not VALID | hold |
 | `RELEASE_FORBIDDEN` (11) | the file of a release-forbidden reader carries any release | hold, CRITICAL |
+
+A reader file that is missing is said once per reader when it begins, again once
+an hour, and once when the file is there. The line names the reader, what is
+held and what to do:
+
+| | `report` (purges nothing in any case) | `readers` |
+|---|---|---|
+| the reader has not registered since the member started, as on a new environment | information | WARNING: the disk use grows until it registers |
+| a file this process has seen is gone | WARNING | CRITICAL: set it again now |
+
+What a process has seen is not kept over a restart. The state, the gauges and
+the text on `/health` do not depend on it.
 
 A reader that stops moving holds the journal; nothing gives up for it. The
 disk grows and two alarms are printed (`JOURNAL_RETENTION_ALARM_BYTES`,

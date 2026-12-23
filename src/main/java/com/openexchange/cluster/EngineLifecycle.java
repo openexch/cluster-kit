@@ -184,7 +184,7 @@ public final class EngineLifecycle {
 
     private final String name;
     private final Consumer<String> log;
-    /** Where a line that is information goes (a watchdog was armed); the node's log unless the host gave another. */
+    /** Where information goes (a watchdog was armed, a clean stop); the node's log unless the host gave another. */
     private volatile Consumer<String> info;
     private final IntConsumer halter;
     private final long shutdownTimeoutMs;
@@ -266,8 +266,9 @@ public final class EngineLifecycle {
 
     /**
      * {@link #install(String, Consumer)} with a second sink for the lines that are information and not a fault:
-     * that a watchdog was armed, and with which bounds. A host whose {@code log} writes at its error level passes
-     * its informational level here, so a healthy start prints no error line.
+     * that a watchdog was armed, and with which bounds, and that the process stopped cleanly on a signal. A host whose
+     * {@code log} writes at its error level passes its informational level here, so a healthy start and a clean stop
+     * print no error line.
      */
     public static EngineLifecycle install(final String name, final Consumer<String> log,
                                           final Consumer<String> info) {
@@ -798,8 +799,11 @@ public final class EngineLifecycle {
         final int status = switch (s.cause()) {
             case SIGNAL -> {
                 final String failure = closeFailure;
-                log.accept(failure == null ? name + " stopped cleanly on " + s.reason()
-                        : name + " stopped on SIGTERM, close failed: " + failure);
+                if (failure == null) {
+                    info.accept(name + " stopped cleanly on " + s.reason());
+                } else {
+                    log.accept(name + " stopped on SIGTERM, close failed: " + failure);
+                }
                 yield -1;
             }
             case FATAL -> {

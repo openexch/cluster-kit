@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.70-runtime.20261223.loglines</version>
+    <version>0.1.71-runtime.20261223.cleanstop</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>
@@ -93,7 +93,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.6.0</version>
+                <version>3.6.1</version>
                 <configuration>
                     <!-- Give the forked tests separate engine and HTTP masks on the CPUs available to CI. -->
                     <jvm>${project.basedir}/src/test/jvm/bin/java</jvm>

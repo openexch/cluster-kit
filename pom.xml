@@ -93,7 +93,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.6.0</version>
+                <version>3.7.0</version>
                 <configuration>
                     <!-- Give the forked tests separate engine and HTTP masks on the CPUs available to CI. -->
                     <jvm>${project.basedir}/src/test/jvm/bin/java</jvm>

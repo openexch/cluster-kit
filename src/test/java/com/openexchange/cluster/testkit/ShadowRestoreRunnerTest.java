@@ -360,8 +360,9 @@ public class ShadowRestoreRunnerTest {
         }
 
         @Override
-        public void onNewLeadershipTermEvent(final long term, final long p, final long ts, final TimeUnit unit) {
-            delegate.onNewLeadershipTermEvent(term, p, ts, unit);
+        public void onNewLeadershipTermEvent(final long term, final long p, final long ts, final TimeUnit unit,
+                                             final int appVersion) {
+            delegate.onNewLeadershipTermEvent(term, p, ts, unit, appVersion);
         }
     }
 

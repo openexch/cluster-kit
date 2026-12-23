@@ -41,5 +41,12 @@ public interface ShadowEngine {
     /** @return an engine-defined timer kind, opaque to the kit */
     int onTimerEvent(long correlationId, long logPosition, long timestamp);
 
-    void onNewLeadershipTermEvent(long leadershipTermId, long logPosition, long timestamp, TimeUnit timeUnit);
+    /**
+     * A leadership term starts. It may change the state. A term event always passes a {@link SkipWindow}, so an engine
+     * restored from an image can see one the image already holds: it must then change nothing and emit nothing.
+     *
+     * @param appVersion the build the term's leader runs, as the leader wrote it into the log
+     */
+    void onNewLeadershipTermEvent(long leadershipTermId, long logPosition, long timestamp, TimeUnit timeUnit,
+                                  int appVersion);
 }

@@ -11,7 +11,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * The SKIP rule: an engine already holding the state at {@code skipThrough} must not apply an engine-mutating frame
  * (message, timer, open, close) ending at or before it again. Actions, term events and membership changes always pass:
- * the term id is transport state, and snapshot actions inside the window are suppressed by {@link ReplayContainer}.
+ * the term id is transport state, an engine that keeps state from a term event drops a repeat itself
+ * ({@link ShadowEngine#onNewLeadershipTermEvent}), and snapshot actions inside the window are suppressed by {@link ReplayContainer}.
  */
 public final class SkipWindow implements SkipRule {
 

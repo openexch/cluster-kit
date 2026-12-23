@@ -73,7 +73,7 @@ public class ClusterPrincipalTest {
         assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(new byte[0]));
         assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(9, 1, 1, 0, 0, 0, 0, 0, 0, 0)));
         assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(1, 0, 1, 0, 0, 0, 0, 0, 0, 0)));
-        assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(1, 8, 1, 0, 0, 0, 0, 0, 0, 0)));
+        assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(1, 10, 1, 0, 0, 0, 0, 0, 0, 0)));
         assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(1, 1, 0, 0, 0, 0, 0, 0, 0, 0)));
         assertSame(ClusterPrincipal.NONE, ClusterPrincipal.decode(p(1, 6, 1, 0, 9, 0, 0, 0, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0)));
         final byte[] scoped = ClusterPrincipal.forUsers(ClusterSessionClass.TOOL, 1, 5, 6).encode();

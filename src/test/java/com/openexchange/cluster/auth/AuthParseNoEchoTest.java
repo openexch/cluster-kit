@@ -121,7 +121,8 @@ public class AuthParseNoEchoTest {
             }
         }
         assertEquals(b.append(']').toString(), ClusterSessionClass.KNOWN);
-        assertEquals("[GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6), REPLICA(7)]",
+        assertEquals("[GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6), REPLICA(7), PRICE(8),"
+                        + " PROJECTOR(9)]",
                 ClusterSessionClass.KNOWN);
     }
 
@@ -149,7 +150,7 @@ public class AuthParseNoEchoTest {
             tableRefusal("1:" + s + ":ADMIN::users=*", CORE, s,
                     "CORE_AUTH_KEYS entry 1: field 2 (session class) is not a known class; expected a name"
                             + " or code of one of [GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5),"
-                            + " TREASURY(6), REPLICA(7)]");
+                            + " TREASURY(6), REPLICA(7), PRICE(8), PROJECTOR(9)]");
             tableRefusal("1:" + s + ":" + s + "::users=*", CORE, s, "field 2 (session class) is not a known class");
             tableRefusal("1:" + s + "::users=*", CORE, s, "field 2 (session class) is not a known class");
             tableRefusal("1:" + s.toUpperCase(Locale.ROOT) + ":ADMIN::users=*", CORE, s, "field 2 (session class)");
@@ -226,7 +227,7 @@ public class AuthParseNoEchoTest {
             {"ADMIN:1:S", "field 1 (keyId) is not an int32"},
             {"1:S:ADMIN", "credential is malformed: field 2 (session class) is not a known class; expected a"
                     + " name or code of one of [GATEWAY(1), FORWARDER(2), BRIDGE(3), ADMIN(4), TOOL(5), TREASURY(6),"
-                    + " REPLICA(7)]"},
+                    + " REPLICA(7), PRICE(8), PROJECTOR(9)]"},
             {"1:S:S", "credential (keyId 1) is malformed: field 2 (session class) is not a known class"},
             {"1:9S:ADMIN", "field 2 (session class) is not a known class"},
             {"1:ADMIN:zzS", "credential is malformed: field 3 (secret) is not hex; expected 64 hex digits"},
@@ -291,7 +292,7 @@ public class AuthParseNoEchoTest {
     public void sessionClassParseNeverEchoes() {
         for (String s : SECRETS) {
             for (String text : new String[] {s, " " + s + " ", s.toUpperCase(Locale.ROOT), "9" + s, "a" + s, "0",
-                    "8", "UNSET", "99999999999"}) {
+                    "10", "UNSET", "99999999999"}) {
                 final IllegalArgumentException e = assertThrows(text, IllegalArgumentException.class,
                         () -> ClusterSessionClass.parse(text));
                 assertFalse("not the raw NumberFormatException", e instanceof NumberFormatException);

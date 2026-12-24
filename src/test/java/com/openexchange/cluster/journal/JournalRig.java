@@ -10,8 +10,10 @@ import io.aeron.archive.Archive;
 import io.aeron.archive.ArchiveThreadingMode;
 import io.aeron.archive.ArchivingMediaDriver;
 import io.aeron.archive.client.AeronArchive;
+import io.aeron.archive.client.ArchiveException;
 import io.aeron.archive.status.RecordingPos;
 import io.aeron.driver.MediaDriver;
+import io.aeron.logbuffer.FragmentHandler;
 import io.aeron.driver.ThreadingMode;
 import org.agrona.CloseHelper;
 import org.agrona.IoUtil;
@@ -351,7 +353,7 @@ final class JournalRig implements AutoCloseable {
         for (final JournalRetention.Recording r : port(profile).list()) {
             final List<JournalAudit.Rec> records = new ArrayList<>();
             if (r.end() > r.start()) {
-                replay.readAll(r.id(), r.start(), r.end(), (buffer, offset, length, header) -> {
+                readWhenDeleted(replay, r, (buffer, offset, length, header) -> {
                     final int aligned = (header.frameLength() + 31) & -32;
                     final int block = buffer.getShort(offset, ByteOrder.LITTLE_ENDIAN) & 0xFFFF;
                     final long seq = buffer.getLong(offset + 8, ByteOrder.LITTLE_ENDIAN);
@@ -359,12 +361,29 @@ final class JournalRig implements AutoCloseable {
                     final long logPosition = profile.hasEpoch() ? buffer.getLong(offset + 24, ByteOrder.LITTLE_ENDIAN)
                         : buffer.getLong(offset + block, ByteOrder.LITTLE_ENDIAN);
                     records.add(new JournalAudit.Rec(header.position() - aligned, seq, epoch, logPosition));
-                }, System.nanoTime() + TIMEOUT_NS);
+                });
             }
             snapshot.recordings.put(r.id(), new JournalAudit.Recording(r.id(), r.start(), r.end(), r.active(),
                 r.segmentLength(), records));
         }
         return snapshot;
+    }
+
+    /** The archive deletes purged segments after it answered the purge, and refuses a replay of the recording until then. */
+    private static void readWhenDeleted(final ShadowReplay replay, final JournalRetention.Recording r,
+                                        final FragmentHandler handler) {
+        final long deadlineNs = System.nanoTime() + TIMEOUT_NS;
+        while (true) {
+            try {
+                replay.readAll(r.id(), r.start(), r.end(), handler, deadlineNs);
+                return;
+            } catch (final ArchiveException e) {
+                if (!e.getMessage().contains("outstanding delete operation") || System.nanoTime() > deadlineNs) {
+                    throw e;
+                }
+                Thread.yield();
+            }
+        }
     }
 
     long start(final long recordingId) {

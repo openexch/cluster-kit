@@ -13,7 +13,7 @@ import java.util.Arrays;
  * replicated log and the core snapshot, so they never change.
  *
  * <p>Encode writes reserved 0 and flags 1 (ANY user, count 0) or 0 (1..510 ascending unique ids). Decode keeps
- * the original leniency exactly: it ignores the reserved byte and flag bits 1-7 and checks version, class 1..7, the
+ * the original leniency exactly: it ignores the reserved byte and flag bits 1-7 and checks version, class 1..9, the
  * length, ANY-with-count-0 / scoped-with-count-above-0 and ascending unique ids; anything else is
  * {@link #NONE}. It never throws.</p>
  */

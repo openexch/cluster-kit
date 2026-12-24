@@ -19,7 +19,7 @@ import static org.junit.Assert.fail;
 /** A model engine passes R1-R7; each rule has an engine that breaks only it, and the rule catches it. */
 public class ShadowEngineConformanceTest {
 
-    enum Defect { NONE, GENESIS_TWICE, SERIALIZE_MUTATES, RESTORE_LOSES_SESSIONS, TERM_MUTATES, UNKNOWN_CLOSE_FOLDS,
+    enum Defect { NONE, GENESIS_TWICE, SERIALIZE_MUTATES, RESTORE_LOSES_SESSIONS, TERM_REPEAT_FOLDS, UNKNOWN_CLOSE_FOLDS,
         CLASH_ACCEPTED, NO_FAILURE_LATCH }
 
     /** HashChainEngine semantics plus a replicated session table (unknown close = no-op, clash refused). */
@@ -30,6 +30,7 @@ public class ShadowEngineConformanceTest {
         private final TreeSet<Long> sessions = new TreeSet<>();
         private long chain = 17;
         private long serializations;
+        private long lastTermAt;
         private boolean pristine = true;
         private boolean startedByGenesis;
         private boolean failed;
@@ -69,9 +70,10 @@ public class ShadowEngineConformanceTest {
             chain = image.getLong(4, ByteOrder.LITTLE_ENDIAN);
             serializations = image.getLong(12, ByteOrder.LITTLE_ENDIAN);
             final int n = image.getInt(20, ByteOrder.LITTLE_ENDIAN);
+            lastTermAt = image.getLong(24, ByteOrder.LITTLE_ENDIAN);
             if (defect != Defect.RESTORE_LOSES_SESSIONS) {
                 for (int i = 0; i < n; i++) {
-                    sessions.add(image.getLong(24 + i * 8, ByteOrder.LITTLE_ENDIAN));
+                    sessions.add(image.getLong(32 + i * 8, ByteOrder.LITTLE_ENDIAN));
                 }
             }
         }
@@ -86,7 +88,8 @@ public class ShadowEngineConformanceTest {
             dst.putLong(4, chain, ByteOrder.LITTLE_ENDIAN);
             dst.putLong(12, serializations, ByteOrder.LITTLE_ENDIAN);
             dst.putInt(20, sessions.size(), ByteOrder.LITTLE_ENDIAN);
-            int at = 24;
+            dst.putLong(24, lastTermAt, ByteOrder.LITTLE_ENDIAN);
+            int at = 32;
             for (final long id : sessions) {
                 dst.putLong(at, id, ByteOrder.LITTLE_ENDIAN);
                 at += 8;
@@ -137,9 +140,11 @@ public class ShadowEngineConformanceTest {
         }
 
         @Override
-        public void onNewLeadershipTermEvent(final long term, final long p, final long ts, final TimeUnit unit) {
+        public void onNewLeadershipTermEvent(final long term, final long p, final long ts, final TimeUnit unit,
+                                             final int appVersion) {
             enter();
-            if (defect == Defect.TERM_MUTATES) {
+            if (p > lastTermAt || defect == Defect.TERM_REPEAT_FOLDS) {
+                lastTermAt = p;
                 fold(5, term, p, ts);
             }
         }
@@ -196,7 +201,7 @@ public class ShadowEngineConformanceTest {
         assertRule(Defect.GENESIS_TWICE, "R1");
         assertRule(Defect.SERIALIZE_MUTATES, "R2");
         assertRule(Defect.RESTORE_LOSES_SESSIONS, "R3");
-        assertRule(Defect.TERM_MUTATES, "R4");
+        assertRule(Defect.TERM_REPEAT_FOLDS, "R4");
         assertRule(Defect.UNKNOWN_CLOSE_FOLDS, "R5");
         assertRule(Defect.CLASH_ACCEPTED, "R6");
         assertRule(Defect.NO_FAILURE_LATCH, "R7");

@@ -172,6 +172,61 @@ public class ConsensusReadinessTest {
         }
     }
 
+    /**
+     * "This process ran before term T": true only once an election of an earlier term was seen CLOSED here. A member
+     * that starts from its own disk sees INIT and the later states over the recovered term first; those are no election
+     * it saw finish. Losing the leader's checkpoint does not matter, and the first finished term is kept.
+     */
+    @Test public void anElectionCountsAsSeenOnlyOnceItClosedInThisProcess() throws Exception {
+        final var dir = Files.createTempDirectory("consensus-seen-");
+        final CountersManager counters = new CountersManager(new UnsafeBuffer(java.nio.ByteBuffer.allocateDirect(8192)),
+                new UnsafeBuffer(java.nio.ByteBuffer.allocateDirect(2048)));
+        try (ClusterMarkFile mark = new ClusterMarkFile(dir.resolve(ClusterMarkFile.FILENAME).toFile(),
+                ClusterComponentType.CONSENSUS_MODULE, ClusterMarkFile.ERROR_BUFFER_MIN_LENGTH,
+                System::currentTimeMillis, 0, 4096)) {
+            mark.updateActivityTimestamp(System.currentTimeMillis());
+            final var context = new ConsensusModule.Context().clusterMarkFile(mark)
+                    .clusterClock(new MillisecondClusterClock())
+                    .commitPositionCounter(counter(counters, 100))
+                    .leadershipTermIdCounter(counter(counters, 6)) // the term recovered from disk
+                    .electionCounter(counter(counters, 1))
+                    .electionStateCounter(counter(counters, ElectionState.INIT.code()))
+                    .moduleStateCounter(counter(counters, ConsensusModule.State.ACTIVE.code()))
+                    .clusterNodeRoleCounter(counter(counters, Cluster.Role.FOLLOWER.code()));
+            final Cluster cluster = (Cluster) Proxy.newProxyInstance(Cluster.class.getClassLoader(),
+                    new Class<?>[]{Cluster.class}, (proxy, method, args) -> switch (method.getName()) {
+                        case "role" -> Cluster.Role.FOLLOWER;
+                        case "logPosition" -> 100L;
+                        default -> throw new AssertionError("unexpected blocking/API call " + method);
+                    });
+            final ConsensusReadiness probe = new ConsensusReadiness(context, new NodeReadiness(), t -> null);
+            long now = System.nanoTime();
+            assertFalse("nothing polled yet", probe.sawElectionBefore(Long.MAX_VALUE));
+            for (final ElectionState state : ElectionState.values()) {
+                if (state != ElectionState.CLOSED) {
+                    context.electionStateCounter().set(state.code());
+                    probe.poll(cluster, now += 20_000_000);
+                    assertFalse(state + " over the recovered term", probe.sawElectionBefore(Long.MAX_VALUE));
+                }
+            }
+            context.leadershipTermIdCounter().set(7);
+            context.electionStateCounter().set(ElectionState.CLOSED.code());
+            probe.poll(cluster, now += 20_000_000); // no leader checkpoint: the poll returns early, the election counts
+            assertFalse("the first election of this process is not an earlier one", probe.sawElectionBefore(7));
+            assertFalse(probe.sawElectionBefore(6));
+            assertTrue(probe.sawElectionBefore(8));
+            context.leadershipTermIdCounter().set(9);
+            probe.poll(cluster, now += 20_000_000);
+            assertTrue("term 7 finished here before term 8", probe.sawElectionBefore(8));
+            assertTrue(probe.sawElectionBefore(9));
+            assertFalse(probe.sawElectionBefore(7));
+        } finally {
+            try (var paths = Files.walk(dir)) {
+                for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) { Files.delete(path); }
+            }
+        }
+    }
+
     private static Counter counter(CountersManager manager, long value) {
         int id = manager.allocate("readiness test");
         manager.setCounterRegistrationId(id, 100 + id);

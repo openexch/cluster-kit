@@ -81,7 +81,7 @@ public class ClusterCredentialsTest {
         final byte[] badVersion = good.clone();
         badVersion[0] = 2;
         assertNull(ClusterCredentials.decode(badVersion));
-        for (int code : new int[] {0, 8, 255}) {
+        for (int code : new int[] {0, 10, 255}) {
             final byte[] badClass = good.clone();
             badClass[1] = (byte) code;
             assertNull("class " + code, ClusterCredentials.decode(badClass));
@@ -89,7 +89,7 @@ public class ClusterCredentialsTest {
         assertThrows(IllegalArgumentException.class, () -> new ClusterCredentials(ClusterSessionClass.UNSET, 1, SECRET));
         assertThrows(IllegalArgumentException.class,
                 () -> new ClusterCredentials(ClusterSessionClass.TOOL, 1, Arrays.copyOf(SECRET, 16)));
-        for (String bad : new String[] {"1:TOOL", "1:NOBODY:" + SA, "1:9:" + SA, "1:0:" + SA, "1:UNSET:" + SA,
+        for (String bad : new String[] {"1:TOOL", "1:NOBODY:" + SA, "1:10:" + SA, "1:0:" + SA, "1:UNSET:" + SA,
                 "1:ADMIN:abcd", "x:ADMIN:" + SA, "1:ADMIN:" + SA + ":9"}) {
             assertThrows(bad, IllegalArgumentException.class, () -> ClusterCredentials.fromSpec(bad));
         }

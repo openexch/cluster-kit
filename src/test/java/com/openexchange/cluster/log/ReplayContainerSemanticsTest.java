@@ -112,8 +112,9 @@ public class ReplayContainerSemanticsTest {
 
         @Override
         public void onNewLeadershipTermEvent(final long term, final long logPosition, final long timestamp,
-                                             final TimeUnit timeUnit) {
-            calls.add("term " + term + " pos=" + logPosition + " ts=" + timestamp + " " + timeUnit);
+                                             final TimeUnit timeUnit, final int appVersion) {
+            calls.add("term " + term + " pos=" + logPosition + " ts=" + timestamp + " " + timeUnit + " app="
+                    + SemanticVersion.toString(appVersion));
         }
     }
 
@@ -159,7 +160,7 @@ public class ReplayContainerSemanticsTest {
         c.onSessionClose(3, 480, 11, 1004, CloseReason.CLIENT_ACTION);
         c.onSessionClose(3, 544, 999, 1005, CloseReason.NULL_VAL);  // never opened: forwarded, no map
         assertEquals(List.of("genesis",
-                "term 3 pos=96 ts=1000 MILLISECONDS",
+                "term 3 pos=96 ts=1000 MILLISECONDS app=" + SemanticVersion.toString(APP),
                 "open id=11 pos=256 ts=1001 principal=[4, 5]",
                 "msg id=11 pos=352 ts=1002 bytes=[9, 7]",
                 "timer corr=42 pos=416 ts=1003",
@@ -272,7 +273,7 @@ public class ReplayContainerSemanticsTest {
         final ReplayContainer accepting = new ReplayContainer(ok, APP, DEFAULT, CLUSTER_MS, ShadowTriggerListener.NONE);
         accepting.genesis();
         accepting.onNewLeadershipTermEvent(1, 96, 5, 0, 0, 1, TimeUnit.MILLISECONDS, SemanticVersion.compose(0, 7, 3));
-        assertEquals(List.of("genesis", "term 1 pos=96 ts=5 MILLISECONDS"), ok.calls);
+        assertEquals(List.of("genesis", "term 1 pos=96 ts=5 MILLISECONDS app=0.7.3"), ok.calls);
 
         final ProbeEngine refused = new ProbeEngine();
         final ReplayContainer refusing = new ReplayContainer(refused, APP, DEFAULT, CLUSTER_MS,

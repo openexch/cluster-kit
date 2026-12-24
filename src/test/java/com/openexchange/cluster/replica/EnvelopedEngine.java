@@ -71,7 +71,7 @@ final class EnvelopedEngine implements ShadowEngine {
 
     @Override
     public void onNewLeadershipTermEvent(final long leadershipTermId, final long logPosition, final long timestamp,
-                                         final TimeUnit timeUnit) {
-        inner.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit);
+                                         final TimeUnit timeUnit, final int appVersion) {
+        inner.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit, appVersion);
     }
 }

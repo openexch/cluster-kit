@@ -28,9 +28,10 @@ For a deployment this means:
 | 1 | GATEWAY | 5 | TOOL |
 | 2 | FORWARDER | 6 | TREASURY |
 | 3 | BRIDGE | 7 | REPLICA |
-| 4 | ADMIN | 0 | UNSET (no authority) |
+| 4 | ADMIN | 8 | PRICE |
+| 9 | PROJECTOR | 0 | UNSET (no authority) |
 
-Codes equal the money-schema `SessionClass` values. A code above 7 is UNSET.
+Codes equal the money-schema `SessionClass` values. A code above 9 is UNSET.
 
 ## Normal cluster sessions (v2)
 

@@ -214,7 +214,7 @@ public final class ReplayContainer implements ClusterLogListener {
         this.termBaseLogPosition = termBaseLogPosition;
         counts[FrameKind.NEW_LEADERSHIP_TERM.ordinal()]++;
         try {
-            engine.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit);
+            engine.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit, logAppVersion);
         } catch (final RuntimeException | Error cause) {
             throw latch(cause, "onNewLeadershipTermEvent@" + logPosition);
         }

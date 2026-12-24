@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>R2: {@code serialize} twice gives equal bytes and changes no later output (image and events).</li>
  *   <li>R3: {@code restore(serialize())} then {@code serialize} gives the same bytes; a splice at every frame of the
  *       sample ends with the unspliced image.</li>
- *   <li>R4: a term event leaves the image unchanged and emits no event.</li>
+ *   <li>R4: a term event may change the image; the same term event again, on the same engine and on one restored from
+ *       the image that holds it, changes nothing and emits no event.</li>
  *   <li>R5: a close of an id never opened leaves the image unchanged and emits no event.</li>
  *   <li>R6: if sessions are replicated, a clashing open (the sample's first open, twice) throws.</li>
  *   <li>R7: after {@code provokeFailure}, every entry including {@code serialize} throws
@@ -148,14 +149,20 @@ public final class ShadowEngineConformance {
         final E neutral = fresh.get();
         neutral.genesis();
         replay(frames, 0, frames.size(), neutral);
+        final long nextTerm = termOf(frames) + 1;
+        neutral.onNewLeadershipTermEvent(nextTerm, nextPosition, last.timestamp(), TimeUnit.MILLISECONDS, 1);
         final byte[] before = image(neutral, scratch);
+        final E restored = fresh.get();
+        restored.restore(new UnsafeBuffer(before), before.length);
         int events = options.emittedEvents().get();
-        neutral.onNewLeadershipTermEvent(termOf(frames) + 1, nextPosition, last.timestamp(), TimeUnit.MILLISECONDS);
-        if (!Arrays.equals(before, image(neutral, scratch))) {
-            throw new AssertionError("R4: a term event changed the image");
+        for (final E engine : List.of(neutral, restored)) {
+            engine.onNewLeadershipTermEvent(nextTerm, nextPosition, last.timestamp(), TimeUnit.MILLISECONDS, 1);
+            if (!Arrays.equals(before, image(engine, scratch))) {
+                throw new AssertionError("R4: a repeated term event changed the image");
+            }
         }
         if (options.emittedEvents().get() != events) {
-            throw new AssertionError("R4: a term event emitted an event");
+            throw new AssertionError("R4: a repeated term event emitted an event");
         }
         final long neverOpened = neverOpenedId(frames);
         events = options.emittedEvents().get();
@@ -205,7 +212,7 @@ public final class ShadowEngineConformance {
                 new UnsafeBuffer(anyBytes), 0, 1));
         failed("R7: onTimerEvent", () -> failing.onTimerEvent(1, p, 0));
         failed("R7: onNewLeadershipTermEvent", () -> failing.onNewLeadershipTermEvent(1, p, 0,
-                TimeUnit.MILLISECONDS));
+                TimeUnit.MILLISECONDS, 1));
         return new Report(frames.size(), splices);
     }
 
@@ -257,7 +264,7 @@ public final class ShadowEngineConformance {
                                                  final long timestamp, final long termBaseLogPosition,
                                                  final int leaderMemberId, final int logSessionId,
                                                  final TimeUnit timeUnit, final int appVersion) {
-                engine.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit);
+                engine.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit, appVersion);
             }
         };
     }

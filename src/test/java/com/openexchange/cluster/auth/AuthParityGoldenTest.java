@@ -21,7 +21,7 @@ import static org.junit.Assert.fail;
 /**
  * The kit reproduces every original credential byte, principal byte and key-table decision captured from
  * assets 462b98d into {@code auth-parity-v1.txt}. A row marked DELTA differs by design (the tr_TR uppercasing fix,
- * contract 12.9, and the explicit users field, 12.12): there the kit must give the recorded kit expectation and
+ * contract 12.9, the explicit users field, 12.12, and the classes 8 and 9, added after the capture): there the kit must give the recorded kit expectation and
  * that expectation must differ from the capture. Key tables use the core policy, the one the capture had.
  * ERR/LOAD_ERR compare by kind only.
  */
@@ -176,7 +176,8 @@ public class AuthParityGoldenTest {
             checked++;
         }
         assertTrue("parity mismatches:\n" + String.join("\n", failures), failures.isEmpty());
-        assertEquals("the capture's DELTA rows (3 tr_TR credentials, 1 tr_TR table, 7 users-field tables)", 11, deltas);
+        assertEquals("the capture's DELTA rows (3 tr_TR credentials, 1 tr_TR table, 7 users-field tables,"
+                + " 4 of classes 8 and 9)", 15, deltas);
         assertTrue("rows checked: " + checked, checked >= 120);
     }
 }

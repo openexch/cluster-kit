@@ -217,7 +217,7 @@ public final class ClusterCredentials {
         return b.array();
     }
 
-    /** Null when the bytes are not a 38-byte local frame (length, version, class 1..7). */
+    /** Null when the bytes are not a 38-byte local frame (length, version, class 1..9). */
     public static ClusterCredentials decode(final byte[] bytes) {
         if (bytes == null || bytes.length != ENCODED_LENGTH) {
             return null;

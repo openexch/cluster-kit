@@ -99,9 +99,10 @@ public class LogSpliceRunnerTest {
 
         @Override
         public void onNewLeadershipTermEvent(final long leadershipTermId, final long logPosition,
-                                             final long timestamp, final TimeUnit timeUnit) {
+                                             final long timestamp, final TimeUnit timeUnit,
+                                             final int appVersion) {
             step();
-            inner.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit);
+            inner.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, timeUnit, appVersion);
         }
     }
 

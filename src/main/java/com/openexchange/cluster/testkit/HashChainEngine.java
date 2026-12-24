@@ -115,7 +115,7 @@ public final class HashChainEngine implements ShadowEngine {
 
     @Override
     public void onNewLeadershipTermEvent(final long leadershipTermId, final long logPosition, final long timestamp,
-                                         final TimeUnit timeUnit) {
+                                         final TimeUnit timeUnit, final int appVersion) {
         enter();
     }
 

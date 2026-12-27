@@ -41,7 +41,7 @@
              consumer runs is retired: the pin is the shipped version, and a
              bump moves the kit, both engines and the C++ dependency lock in
              one release set. -->
-        <aeron.version>1.54.3</aeron.version>
+        <aeron.version>1.54.4</aeron.version>
         <agrona.version>2.7.2</agrona.version>
         <junit.version>4.13.2</junit.version>
         <!-- Reproducible jar (maven-jar entry times), so the kit jar the engines shade is derived by

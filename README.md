@@ -5,7 +5,7 @@ engine ([openexch/match](https://github.com/openexch/match)) and the order and
 ledger core ([openexch/core](https://github.com/openexch/core)). Java 21,
 one jar, no engine code.
 
-Status: nightly prerelease (v1.0.0-nightly.20261105). Not for production.
+Status: prerelease, see the [releases page](https://github.com/openexch/cluster-kit/releases). Not for production.
 
 User documentation: https://openexchange.dev/docs
 
@@ -203,7 +203,9 @@ that is known again (a successful read of the leader's log start) clears it.
 
 A deployment that keeps a copy of the cluster log off every host of the cluster
 (a bundle store, a replica host) can make that copy bound the purge:
-**retention never deletes what is not yet durably off-box.** The fact "the log
+**retention holds what is not yet durably off-box, up to a set limit.** Past
+`RETENTION_OFFBOX_MAX_HOLD_BYTES` the purge goes on without the copy and the gap
+is recorded, see [the limit of the hold](#the-limit-of-the-hold). The fact "the log
 is durably off-box below position X" is about storage outside the cluster, so it
 is not carried in the replicated log. It lives in one small file per member,
 `<clusterDir>/retention/offbox-watermark`, written by a command run on that

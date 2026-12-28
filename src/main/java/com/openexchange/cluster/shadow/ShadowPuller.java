@@ -461,7 +461,8 @@ public final class ShadowPuller implements AutoCloseable {
         while (running) {
             try {
                 pass(null);
-            } catch (final RuntimeException failed) {
+            } catch (final RuntimeException | Error failed) {
+                // an Error too: nothing starts this thread again, and without it no image is compared and the log grows
                 counters.increment(Counter.ERRORS_TOTAL);
                 System.err.println("[SHADOW-PULL] pass failed: " + failed);
                 closeClients();
@@ -509,15 +510,19 @@ public final class ShadowPuller implements AutoCloseable {
     }
 
     private void closeClients() {
-        for (final Remote r : remotes.values()) {
-            CloseHelper.quietCloseAll(r.connecting, r.client);
-        }
-        remotes.clear();
+        closeRemotes();
         CloseHelper.quietCloseAll(control, catalogClient);
         control = null;
         catalogClient = null;
         catalog = null;
         catalogGenesis = -1;
+    }
+
+    private void closeRemotes() {
+        for (final Remote r : remotes.values()) {
+            CloseHelper.quietCloseAll(r.connecting, r.client);
+        }
+        remotes.clear();
     }
 
     // ------------------------------------------------------------------------------------------------ one-shot pull
@@ -567,7 +572,7 @@ public final class ShadowPuller implements AutoCloseable {
         }
         try {
             boolean stopped = false;
-            while (running && clock.nanoTime() - deadlineNs < 0) {
+            while (running && (clock.nanoTime() - deadlineNs < 0 || copyInTime())) {
                 if (!hostRunning.getAsBoolean()) {
                     stopped = true;
                     break;
@@ -616,6 +621,16 @@ public final class ShadowPuller implements AutoCloseable {
         }
     }
 
+    /** A copy is on its way and its own time is not over. */
+    private boolean copyInTime() {
+        for (final Inflight f : inflight.values()) {
+            if (clock.nanoTime() - f.deadlineNs < 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Report report(final Report.Kind kind) {
         return new Report(kind, settings.sources().size(), seenCandidates.size(), refusedThisCall, lastReason,
                 seenGeneses, lastPulled, lastPulledFrom);
@@ -630,15 +645,19 @@ public final class ShadowPuller implements AutoCloseable {
      */
     void pass(final Long startupDeadlineNs) {
         counters.increment(Counter.PASSES_TOTAL);
+        if (sessionEnded()) {
+            closeClients();
+            com.openexchange.cluster.ArchiveSessions.reopened();
+        }
         ensureLocal();
         final boolean leader = !off.contains(NegativeControl.LEADER_GATE_OFF) && leaderNow.getAsBoolean();
         if (leader) {
             counters.increment(Counter.SKIPPED_LEADER_TOTAL);
             if (!wasLeader) {
                 System.out.println("[SHADOW-PULL] this node is LEADER: no listing, no pull while it leads");
+                closeRemotes(); // nobody reads them while it leads
             }
             wasLeader = true;
-            // the local control session is drained in every pass, so a long leader term never backs up its responses
             pollSignals();
             if (off.contains(NegativeControl.LEADER_FINISHES_INFLIGHT)) {
                 outcomes();
@@ -713,6 +732,22 @@ public final class ShadowPuller implements AutoCloseable {
             catalog.holdUnknown(target != null);
             catalogGenesis = g;
             archiveId = catalog.archiveId();
+        }
+    }
+
+    /** Discovery alone uses the catalog's session, and a leader discovers nothing: both are read at every pass. */
+    private boolean sessionEnded() {
+        if (catalogClient != null && !com.openexchange.cluster.ArchiveSessions.read(catalogClient)) {
+            return true;
+        }
+        if (control == null) {
+            return false;
+        }
+        try {
+            pollSignals(); // an error answer belongs to a replication: only this poll hands it on
+            return control.state() != AeronArchive.State.CONNECTED;
+        } catch (final io.aeron.exceptions.AeronException ended) {
+            return true;
         }
     }
 
@@ -1041,8 +1076,10 @@ public final class ShadowPuller implements AutoCloseable {
         if (b != null) {
             counters.increment(Counter.RETRIES_TOTAL);
         }
-        final long deadline = startupDeadlineNs != null ? startupDeadlineNs
-                : now + TimeUnit.MILLISECONDS.toNanos(settings.timeoutMs());
+        // a copy that a startup begins gets the time its size needs, also when that is past the startup's own deadline
+        final long deadline = startupDeadlineNs == null
+                ? now + ImageTime.allowedNs(TimeUnit.MILLISECONDS.toNanos(settings.timeoutMs()), c.length())
+                : startupDeadlineNs + Math.max(0, now + ImageTime.allowedNs(0, c.length()) - startupDeadlineNs);
         final Inflight f = new Inflight(c, id, now, deadline);
         inflight.put(id, f);
         final List<Object[]> buffered = early.remove(id);

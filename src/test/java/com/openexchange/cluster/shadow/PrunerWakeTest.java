@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.shadow;
 
+import com.openexchange.cluster.PrunerSeams;
 import com.openexchange.cluster.SnapshotLogPruner;
 import io.aeron.archive.client.AeronArchive;
 import org.agrona.concurrent.SystemNanoClock;
@@ -52,7 +53,7 @@ public class PrunerWakeTest {
                     .aeronDirectoryName(rig.rig.fixture.aeronDirectoryName())
                     .controlRequestChannel("aeron:ipc")
                     .controlResponseChannel("aeron:ipc"),
-                    rig.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    0, () -> true)
                     .watermark(floor)
                     .onWake(housekeeping);
             if (!wakeOff) {
@@ -65,7 +66,7 @@ public class PrunerWakeTest {
 
         @Override
         public void close() {
-            pruner.stop();
+            PrunerSeams.stopped(pruner);
             awaitPrunerThreadGone();
             retention.close();
             rig.close();

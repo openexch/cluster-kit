@@ -130,13 +130,16 @@ final class PullRig {
             archive = AeronArchive.connect(localContext());
         }
 
+        /** What {@link #localContext} uses from now on. */
+        String localControl = "aeron:ipc";
+
         /** A local IPC archive client context on this node's driver (the caller sets the Aeron client). */
         AeronArchive.Context localContext() {
             final AeronArchive.Context c = new AeronArchive.Context()
                     .aeron(aeron)
                     .ownsAeronClient(false)
-                    .controlRequestChannel("aeron:ipc")
-                    .controlResponseChannel("aeron:ipc");
+                    .controlRequestChannel(localControl)
+                    .controlResponseChannel(localControl);
             return protectedArchive ? c.credentialsSupplier(com.openexchange.cluster.ArchiveCredentialsRig.OWNER
                     .archiveSupplier()) : c;
         }

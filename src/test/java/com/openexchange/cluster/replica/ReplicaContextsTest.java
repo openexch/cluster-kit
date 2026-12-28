@@ -243,25 +243,23 @@ public class ReplicaContextsTest {
      * 16m literal), and the backup records L on {@code REPLICA_LOG_STREAM_ID}.
      */
     @Test
-    public void theControlChannelTermLengthAndTheLogStreamAreSettings() {
+    public void theLogStreamIsASettingAndTheControlChannelIsNot() {
         final ReplicaConfig d = base().build();
-        assertEquals("aeron:ipc?term-length=" + ReplicaConfig.DEFAULT_DRIVER_TERM_LENGTH,
-                ReplicaContexts.localControlChannel(d));
         assertEquals(100, ReplicaContexts.backup(d, new BackupEvents(() -> 0, null), t -> { }, () -> { })
                 .logStreamId());
         assertEquals(java.util.Set.of(100, 106, 107), d.clusterStreams());
         assertEquals(ReplicaConfig.DEFAULT_VERIFY_WAIT_MS, d.verifyWaitMs());
         final ReplicaConfig c = base().driverTermLength(4 * 1024 * 1024).logStreamId(200)
                 .snapshotStreamIds(java.util.Set.of(206, 207)).build();
-        final String control = ReplicaContexts.localControlChannel(c);
         final String archiveLocal = ReplicaContexts.archive(c, t -> { }).localControlChannel();
         final String client = ReplicaContexts.localArchiveClient(c).controlRequestChannel();
         final int stream = ReplicaContexts.backup(c, new BackupEvents(() -> 0, null), t -> { }, () -> { })
                 .logStreamId();
-        final String want = "aeron:ipc?term-length=" + 4 * 1024 * 1024;
-        if (!want.equals(control) || !want.equals(archiveLocal) || !want.equals(client) || stream != 200
+        // the control channel keeps its own short term whatever the driver's is
+        final String want = ReplicaContexts.LOCAL_CONTROL_CHANNEL;
+        if (!want.equals(archiveLocal) || !want.equals(client) || stream != 200
                 || !java.util.Set.of(200, 206, 207).equals(c.clusterStreams())) {
-            throw new AssertionError("literals ignore the settings: control=" + control + " archiveLocal="
+            throw new AssertionError("archiveLocal="
                     + archiveLocal + " client=" + client + " backupLogStream=" + stream + " streams="
                     + c.clusterStreams());
         }

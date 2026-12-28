@@ -97,7 +97,8 @@ public class HostRestartRefusalsTest {
         recordingLog(snap, a.segment + 1024, -1);
         final ArchiveBoot.Refused r = assertRefused("HOST_RESTART_CUT_BELOW_SNAPSHOT");
         assertTrue(r.line(), r.line().contains("cut_position=" + at + " snapshot_log_position=" + (a.segment + 1024)));
-        assertEquals("reseed this member", r.step());
+        assertEquals("reseed this member and set aside (rename, never delete) any journal folder that the engine"
+            + " keeps outside the member's cluster and archive directories", r.step());
     }
 
     @Test

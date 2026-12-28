@@ -62,6 +62,8 @@ public final class ShadowHousekeeping implements Runnable {
         /** Cumulative milliseconds due deep reads waited for the pace. */
         DEEP_READ_PACED_MS("shadow_deep_read_paced_ms"),
         HOUSEKEEPING_POLLS_TOTAL("shadow_housekeeping_polls_total"),
+        /** Steps that ended in an exception or an error; the thread goes on with the next one. */
+        HOUSEKEEPING_FAILURES_TOTAL("shadow_housekeeping_failures_total"),
         PURGE_REQUESTS_TOTAL("shadow_purge_requests_total"),
         /** The remote floor of the last evaluation on a leader (0: none, or this node does not lead). */
         LEADER_REMOTE_FLOOR_POSITION("shadow_leader_remote_floor_position"),
@@ -76,6 +78,8 @@ public final class ShadowHousekeeping implements Runnable {
         /** The anchor this member attests in its own archive (-1: none). */
         ATTESTED_ANCHOR_POSITION("shadow_attested_anchor_position"),
         ATTESTATIONS_TOTAL("shadow_attestations_total"),
+        /** Positions kept only for a former leader that may return ({@code ShadowRetention.returningMember}). */
+        RETURNING_PINS("shadow_returning_pins"),
         ATTESTATIONS_RETRACTED_TOTAL("shadow_attestations_retracted_total"),
         ATTEST_ERRORS_TOTAL("shadow_attest_errors_total");
 
@@ -111,6 +115,11 @@ public final class ShadowHousekeeping implements Runnable {
 
         void increment(final Counter c) {
             values.incrementAndGet(c.ordinal());
+        }
+
+        /** One step of the thread that ended in an exception or an error. */
+        public void failed() {
+            increment(Counter.HOUSEKEEPING_FAILURES_TOTAL);
         }
 
         void add(final Counter c, final long delta) {

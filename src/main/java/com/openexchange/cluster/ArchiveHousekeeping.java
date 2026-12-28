@@ -55,15 +55,19 @@ public final class ArchiveHousekeeping {
         public final long segmentsPurged;
         public final long logBytesReclaimed;
         public final int errors;
+        /** The log recording's segment file length: the least a purge removes. */
+        public final long segmentFileLength;
 
         Result(final long logRecordingId, final long previousStartPosition,
-               final long newStartPosition, final long segmentsPurged, final int errors) {
+               final long newStartPosition, final long segmentsPurged, final int errors,
+               final long segmentFileLength) {
             this.logRecordingId = logRecordingId;
             this.previousStartPosition = previousStartPosition;
             this.newStartPosition = newStartPosition;
             this.segmentsPurged = segmentsPurged;
             this.logBytesReclaimed = newStartPosition - previousStartPosition;
             this.errors = errors;
+            this.segmentFileLength = segmentFileLength;
         }
 
         @Override
@@ -96,6 +100,17 @@ public final class ArchiveHousekeeping {
      */
     public static Result purgeBelow(final File clusterDir, final AeronArchive archive,
                                     final long watermark) {
+        return purgeBelow(clusterDir, archive, watermark, (recordingId, previousStart, newStart) -> { });
+    }
+
+    /** Told that the log's start is about to move, before the archive is asked to purge. */
+    interface BeforePurge {
+        void moving(long logRecordingId, long previousStartPosition, long newStartPosition);
+    }
+
+    /** As above; {@code before} runs right before a purge that removes something. */
+    static Result purgeBelow(final File clusterDir, final AeronArchive archive, final long watermark,
+                             final BeforePurge before) {
         final List<RecordingLog.Entry> snapshotEntries = new ArrayList<>();
         final long logRecordingId;
         try (RecordingLog recordingLog = new RecordingLog(clusterDir, false)) {
@@ -130,7 +145,7 @@ public final class ArchiveHousekeeping {
         if (snapshotEntries.isEmpty()) {
             System.out.println("[HOUSEKEEPING] No valid snapshot — nothing reclaimable. "
                     + "Take a snapshot first; the log below it can then be purged.");
-            return new Result(logRecordingId, startPosition, startPosition, 0, 0);
+            return new Result(logRecordingId, startPosition, startPosition, 0, 0, descriptor[1]);
         }
 
         // Snapshot groups: entries sharing a logPosition (consensus module + each service)
@@ -160,6 +175,7 @@ public final class ArchiveHousekeeping {
         long segmentsPurged = 0;
         long newStartPosition = startPosition;
         if (purgeTo > startPosition) {
+            before.moving(logRecordingId, startPosition, purgeTo);
             segmentsPurged = archive.purgeSegments(logRecordingId, purgeTo);
             newStartPosition = purgeTo;
             System.out.println("[HOUSEKEEPING] Purged " + segmentsPurged + " log segment(s): "
@@ -191,10 +207,11 @@ public final class ArchiveHousekeeping {
                 System.err.println("[HOUSEKEEPING] CRITICAL: recording.log references snapshot "
                         + "recordingId " + entry.recordingId + " (serviceId=" + entry.serviceId
                         + ", logPosition=" + entry.logPosition + ") that is NOT in the archive — "
-                        + "recover-from-snapshot will fail on this node; it must be reseeded.");
+                        + "recover-from-snapshot will fail on this node; it must be reseeded, "
+                        + EngineLifecycle.JOURNAL_ASIDE + ".");
             }
         }
 
-        return new Result(logRecordingId, startPosition, newStartPosition, segmentsPurged, errors);
+        return new Result(logRecordingId, startPosition, newStartPosition, segmentsPurged, errors, descriptor[1]);
     }
 }

@@ -27,11 +27,24 @@ import java.util.concurrent.ConcurrentHashMap;
  *       the newest VERIFIED shadow (the anchor rule, which {@link ShadowCatalog#purge} also enforces), and the restore
  *       base: the newest VERIFIED position at or below P_cm and the one below it, witnessed or not. The floor has no
  *       anchor while the witnesses are not counted (after a restart, with one producer); the base this node restores
- *       from does not depend on that. At most three positions are pinned: an anchor above P_cm is the newest
+ *       from does not depend on that. At most three positions are pinned by these: an anchor above P_cm is the newest
  *       position, an anchor at P_cm is the base. Under the
  *       two-producer anchor rule the anchor is the witnessed position (every copy of it is kept), while a
  *       single-producer newest VERIFIED stays pinned as the newest.
  *       Pins are recomputed from each scan (C4).</li>
+ *   <li><b>Pinned for a member that returns</b> ({@link #returningMember}): a leader holds no shadow and has purged its
+ *       log behind the ones its peers hold, so an old leader that starts again needs one from a peer at or below its
+ *       own newest snapshot, however many snapshots were taken meanwhile. The last snapshot it took as leader is at or
+ *       below the base position of the term that replaced it, which every member has in its {@code RecordingLog}: for
+ *       each term, the newest VERIFIED position at or below its base and the one before (the old leader may have
+ *       stopped before it finished its last snapshot). An old leader that went on as a follower holds no image of its
+ *       own before the first pair of that term is verified, and the log it needs then starts above the term's base. So
+ *       a term's pin stays until the log is purged past the base of the next term, and that of the newest term always
+ *       stays. Who led a term is not in the {@code RecordingLog}, so every term counts. With E elections and S
+ *       verified positions in the held log these are at most min(2 (E + 1), S + 4) positions: two per term that
+ *       still counts, and below the log's start two for the newest term that began there and two for the first one
+ *       after it. Elections without a snapshot between them share their images. {@code shadow_returning_pins} counts those
+ *       nothing else keeps; above {@link #RETURNING_PINS_EXPECTED} a CRITICAL line per change says so.</li>
  *   <li><b>Retention N</b>: keep the {@code SHADOW_RETAIN_N} newest usable POSITIONS plus the pins; purge the
  *       COMPLETE or VERIFIED copies of older positions.</li>
  *   <li><b>Never by retention</b>: CONFLICT (deleting one side picks a winner; CRITICAL while any exists), FOREIGN,
@@ -50,6 +63,9 @@ public final class ShadowRetention implements AutoCloseable {
     /** {@code PURGE_REFUSED(PINNED)}: an anchor, margin or between-shadow of the floor, the restore
      * base, or the newest VERIFIED. */
     public static final int PURGE_CODE_PINNED = -1004;
+
+    /** Two positions for the newest term and for each of two elections before it, one per other member that led. */
+    public static final int RETURNING_PINS_EXPECTED = 6;
 
     private static final Set<Long> OWNED_ARCHIVES = ConcurrentHashMap.newKeySet();
 
@@ -74,6 +90,9 @@ public final class ShadowRetention implements AutoCloseable {
     private final ShadowHousekeeping.Counters counters;
     private final Set<NegativeControl> off;
     private volatile boolean closed;
+    private java.util.function.LongSupplier logStart;
+    private java.util.function.Supplier<List<Long>> termBases;
+    private int lastReturningPins;
 
     /**
      * @param retainN {@code SHADOW_RETAIN_N}, 1..1000
@@ -100,12 +119,34 @@ public final class ShadowRetention implements AutoCloseable {
         }
     }
 
+    /**
+     * Wires the pin for a member that returns (class Javadoc), before the first pass. Without it (a replica, which
+     * serves no member that lost its log) nothing is pinned for one.
+     *
+     * @param logStart  the local log recording's start position, read from the archive on each call
+     * @param termBases the base log position of every leadership term in the local {@code RecordingLog}; either
+     *                  supplier may throw: then this pass purges nothing
+     */
+    public ShadowRetention returningMember(final java.util.function.LongSupplier logStart,
+                                           final java.util.function.Supplier<List<Long>> termBases) {
+        this.logStart = Objects.requireNonNull(logStart, "logStart");
+        this.termBases = Objects.requireNonNull(termBases, "termBases");
+        return this;
+    }
+
     public int retainN() {
         return retainN;
     }
 
     /** The retention pins over {@code scan} and the floor evaluation of the same scan. */
     public Set<Long> pins(final Scan scan, final ShadowFloor.Evaluation e) {
+        final Set<Long> pins = ownPins(scan, e);
+        pins.addAll(returningPins(scan));
+        return pins;
+    }
+
+    /** What this node itself restores from and purges behind. */
+    private Set<Long> ownPins(final Scan scan, final ShadowFloor.Evaluation e) {
         final Set<Long> pins = new TreeSet<>();
         if (!scan.verified().isEmpty()) {
             pins.add(scan.verified().get(0).logPosition());
@@ -131,6 +172,50 @@ public final class ShadowRetention implements AutoCloseable {
         return pins;
     }
 
+    /** The positions pinned for a former leader that returns (class Javadoc). */
+    private Set<Long> returningPins(final Scan scan) {
+        final Set<Long> pins = new TreeSet<>();
+        if (termBases == null || off.contains(NegativeControl.RETENTION_RETURN_PIN_OFF)) {
+            return pins;
+        }
+        final long from = logStart.getAsLong();
+        final long[] bases = termBases.get().stream().mapToLong(Long::longValue).sorted().toArray();
+        for (int i = 0; i < bases.length; i++) {
+            final long base = bases[i];
+            final long until = off.contains(NegativeControl.RETENTION_RETURN_PIN_OWN_BASE) ? base
+                    : i + 1 < bases.length ? bases[i + 1] : Long.MAX_VALUE;
+            if (until >= from) {
+                scan.verified().stream().mapToLong(LogicalShadow::logPosition).filter(p -> p <= base)
+                        .boxed().sorted(Comparator.reverseOrder()).limit(2).forEach(pins::add);
+            }
+        }
+        return pins;
+    }
+
+    /** The {@code SHADOW_RETAIN_N} newest usable positions. */
+    private Set<Long> newestUsable(final Scan scan) {
+        final Set<Long> newest = new TreeSet<>();
+        for (int i = 0; i < scan.usable().size() && i < retainN; i++) {
+            newest.add(scan.usable().get(i).logPosition());
+        }
+        return newest;
+    }
+
+    /** Counts what only a returning leader's pin keeps, and says so when it is more than usual elections explain. */
+    private void reportReturningPins(final Set<Long> returning, final Set<Long> own, final Set<Long> newest) {
+        final Set<Long> only = new TreeSet<>(returning);
+        only.removeAll(own);
+        only.removeAll(newest);
+        counters.set(ShadowHousekeeping.Counter.RETURNING_PINS, only.size());
+        if (only.size() > RETURNING_PINS_EXPECTED && only.size() != lastReturningPins) {
+            System.err.println("[SHADOW-RETENTION] CRITICAL: images of " + only.size() + " older positions are kept on"
+                    + " disk for a former leader that may return " + only + ": there were many elections and the log"
+                    + " is still kept from before them. All but the newest go when the log is purged; check what holds"
+                    + " the log");
+        }
+        lastReturningPins = only.size();
+    }
+
     /**
      * One retention pass over {@code scan} (the housekeeping hook's latest). Purges through
      * {@link ShadowCatalog#purge} (fresh scan, anchor rule, archive code kept).
@@ -140,13 +225,26 @@ public final class ShadowRetention implements AutoCloseable {
             return Pass.notRun();
         }
         final ShadowFloor.Evaluation e = floor.evaluate(scan);
-        final Set<Long> pins = pins(scan, e);
+        final Set<Long> own = ownPins(scan, e);
+        Set<Long> returning;
+        try {
+            returning = returningPins(scan);
+        } catch (final RuntimeException unreadable) {
+            if (!off.contains(NegativeControl.RETENTION_UNREADABLE_TERMS_PURGE)) {
+                System.err.println("[SHADOW-RETENTION] the log's start or its terms are unreadable, nothing is purged: "
+                        + unreadable);
+                return Pass.notRun();
+            }
+            returning = Set.of();
+        }
+        final Set<Long> newest = newestUsable(scan);
+        reportReturningPins(returning, own, newest);
+        final Set<Long> pins = new TreeSet<>(own);
+        pins.addAll(returning);
         counters.set(ShadowHousekeeping.Counter.PINNED_COUNT, pins.size());
 
         final Set<Long> keep = new TreeSet<>(pins);
-        for (int i = 0; i < scan.usable().size() && i < retainN; i++) {
-            keep.add(scan.usable().get(i).logPosition());
-        }
+        keep.addAll(newest);
 
         final List<PurgeResult> purged = new ArrayList<>();
         final List<PurgeResult> refused = new ArrayList<>();

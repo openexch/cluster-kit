@@ -105,6 +105,9 @@ public class ReplicaProcessSmokeTest {
         }
     };
 
+    /** Runs once the replica follows, before its first image. */
+    private Runnable followed = () -> { };
+
     @Before
     public void setUp() throws IOException {
         System.setProperty(ReplicaFaults.PROPERTY, "true");
@@ -360,7 +363,7 @@ public class ReplicaProcessSmokeTest {
     static final int ENVELOPED_IMAGE_LENGTH = com.openexchange.cluster.SnapshotEnvelope.envelopedLength(
             HashChainEngine.IMAGE_LENGTH);
 
-    static final class Binding implements ReplicaEngine {
+    static class Binding implements ReplicaEngine {
         final HashChainEngine hash = new HashChainEngine();
         final EnvelopedEngine engine = new EnvelopedEngine(hash);
 
@@ -724,6 +727,68 @@ public class ReplicaProcessSmokeTest {
         return client == null ? 0 : 1;
     }
 
+    /** The engine's own series never answer: every other series is served, and the replica applies and writes. */
+    @Test(timeout = 180_000)
+    public void anEngineWhoseMetricsHangCostsTheReplicaNothingElse() throws IOException {
+        startMember();
+        send(20);
+        final java.util.concurrent.CountDownLatch never = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean hang = new java.util.concurrent.atomic.AtomicBoolean();
+        final Binding binding = new Binding() {
+            @Override
+            public String metrics() {
+                try {
+                    if (hang.get()) {
+                        never.await();
+                    }
+                } catch (final InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                return "smoke_messages " + hash.count() + "\n";
+            }
+        };
+        replica = startReplica(binding);
+        await("the log applied", () -> binding.hash.count() >= 20 || !fatals.isEmpty(), 90_000);
+        final int port = replica.endpoint().port();
+        final String before = com.openexchange.cluster.NodeEndpointProbeTest.get(port, "/metrics").body();
+        assertTrue(before, before.contains("\nsmoke_messages ") && before.contains("shadow_replica_fenced 0\n"));
+
+        final long applied = binding.hash.count();
+        hang.set(true);
+        toggle(ClusterControl.ToggleState.SNAPSHOT);
+        send(5);
+        await("applied and written while the engine's metrics hang", () -> {
+            try {
+                final com.openexchange.cluster.NodeEndpointProbeTest.Response m =
+                        com.openexchange.cluster.NodeEndpointProbeTest.get(port, "/metrics");
+                assertEquals(200, m.status());
+                assertTrue(m.body(), m.body().contains("shadow_replica_applied_position "));
+                assertTrue(m.body(), !m.body().contains("smoke_messages"));
+                assertTrue(m.body(), !m.body().contains(ReplicaEngineMetrics.MISSED + " 0\n"));
+                assertEquals(200, com.openexchange.cluster.NodeEndpointProbeTest.get(port, "/health").status());
+            } catch (final IOException e) {
+                throw new AssertionError(e);
+            }
+            return binding.hash.count() >= applied + 5 && !verified(replica).isEmpty() || !fatals.isEmpty();
+        }, 90_000);
+        assertTrue("fatal: " + fatals, fatals.isEmpty());
+        assertTrue("held: " + holds, holds.isEmpty());
+    }
+
+    /** The archive ends the sessions of the reader and of the writer: the log is followed on, and images are written. */
+    @Test(timeout = 180_000)
+    public void theReplicaOutlivesTheSessionsWithItsArchive() throws IOException {
+        followed = () -> {
+            final long reopened = com.openexchange.cluster.ArchiveSessions.reopenedTotal();
+            for (final io.aeron.archive.client.AeronArchive a : replica.follower().archiveClients()) {
+                assertTrue(a.archiveProxy().closeSession(a.controlSessionId()));
+            }
+            await("two new sessions", () -> com.openexchange.cluster.ArchiveSessions.reopenedTotal() - reopened == 2,
+                    30_000);
+        };
+        followsWritesAlignedAndStandbyAndRestartsFromTheNewestShadow();
+    }
+
     @Test(timeout = 180_000)
     public void followsWritesAlignedAndStandbyAndRestartsFromTheNewestShadow() throws IOException {
         startMember();
@@ -735,6 +800,7 @@ public class ReplicaProcessSmokeTest {
         assertEquals(ReplicaReadiness.RestorePath.GENESIS, replica.readiness().restorePath());
         await("applied past the first messages", () -> replica.follower().appliedPosition() > 0
                 && first.hash.count() >= 20, 60_000);
+        followed.run();
 
         toggle(ClusterControl.ToggleState.SNAPSHOT);
         await("ALIGNED shadow", () -> replica.follower().policy().writtenTotal(ShadowKind.ALIGNED) >= 1

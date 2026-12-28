@@ -13,9 +13,9 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
- * The follower producer's window and liveness legs: the decision at the budget boundary, the samples ring and its
- * horizon, the seeded serialize time, and the liveness bound read from the client's inter-service timeout. Each
- * negative control switches one leg off and the row's own assertion fails with the named text.
+ * The follower producer's window leg: the decision at the budget boundary, the samples ring and its horizon, and the
+ * time an image is expected to take. The negative control switches the leg off and the row's own assertion fails with
+ * the named text.
  */
 public class ProducerWindowGuardTest {
 
@@ -29,12 +29,7 @@ public class ProducerWindowGuardTest {
         assertFalse(ProducerWindowGuard.defer(1_000_000, S, MIB, 100));
         assertFalse("exactly at the budget produces", ProducerWindowGuard.defer(524_288, S, MIB, 50));
         assertTrue("one byte over defers", ProducerWindowGuard.defer(524_289, S, MIB, 50));
-        assertTrue(ProducerWindowGuard.livenessBound(3 * S, 5 * S));
-        assertFalse("exactly half the liveness timeout produces", ProducerWindowGuard.livenessBound(2_500_000_000L,
-                5 * S));
-        assertTrue("an unknown liveness timeout refuses", ProducerWindowGuard.livenessBound(1, 0));
-        ShadowRig.green("window guard boundary: defer(1 MB/s, 1 s, 1 MiB, 50%)=true, (100%)=false; liveness 3 s of"
-                + " 5 s refused");
+        ShadowRig.green("window guard boundary: defer(1 MB/s, 1 s, 1 MiB, 50%)=true, (100%)=false");
     }
 
     /** Ten seconds at 1 MB/s, then the decision with a 1 s seeded estimate against a 1 MiB window at 50%. */
@@ -46,9 +41,9 @@ public class ProducerWindowGuardTest {
         }
         now += 10 * S;
         assertEquals(1_000_000, g.rateBytesPerSecond(now), 1.0);
-        final ProducerWindowGuard.Decision d = g.decide(now, 5 * S);
+        final ProducerWindowGuard.Decision d = g.decide(now, MIB);
         if (d != ProducerWindowGuard.Decision.WINDOW_BUDGET) {
-            throw new AssertionError("the guard produced over budget: " + d + " at " + g.describe(now));
+            throw new AssertionError("the guard produced over budget: " + d + " at " + g.describe(now, S, 50));
         }
         return d;
     }
@@ -60,31 +55,13 @@ public class ProducerWindowGuardTest {
         nc("WINDOW_GUARD_OFF", "the guard produced over budget", () -> overBudget(Set.of(NegativeControl.WINDOW_GUARD_OFF)));
     }
 
-    static void aboveLiveness(final Set<NegativeControl> off) {
-        // estimate 3 s, embedded client liveness 5 s: 3 s > 2.5 s
-        final ProducerWindowGuard g = new ProducerWindowGuard(16 * MIB, 50, 10_000, 3_000, off);
-        final ProducerWindowGuard.Decision d = g.decide(S, 5 * S);
-        if (d != ProducerWindowGuard.Decision.LIVENESS_BOUND) {
-            throw new AssertionError("the guard produced above the liveness bound: " + d + " T_last="
-                    + TimeUnit.NANOSECONDS.toMillis(g.lastSerializeNs()) + " ms, liveness 5000 ms");
-        }
-    }
-
-    @Test
-    public void aSerializeAboveHalfTheLivenessTimeoutIsRefused() {
-        aboveLiveness(Set.of());
-        ShadowRig.green("liveness bound: T_last 3000 ms > 5000 / 2 -> LIVENESS_BOUND");
-        nc("LIVENESS_BOUND_OFF", "the guard produced above the liveness bound",
-                () -> aboveLiveness(Set.of(NegativeControl.LIVENESS_BOUND_OFF)));
-    }
-
     @Test
     public void oneSampleHasNoRateAndProduces() {
         final ProducerWindowGuard g = new ProducerWindowGuard(MIB, 1, 10_000, 1_000);
-        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(S, 5 * S));
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(S, MIB));
         g.sample(S, 1_000_000_000L);
         assertEquals("one sample is no rate", 0.0, g.rateBytesPerSecond(S), 0.0);
-        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(S, 5 * S));
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(S, MIB));
     }
 
     @Test
@@ -106,15 +83,83 @@ public class ProducerWindowGuardTest {
         assertEquals("a horizon with no sample has no rate", 0.0, g.rateBytesPerSecond(1_000 * S), 0.0);
     }
 
+    /** 10 s of samples at {@code bytesPerSecond}, ending at 10 s. */
+    private static ProducerWindowGuard at(final long windowBytes, final long estimateMs, final long bytesPerSecond) {
+        final ProducerWindowGuard g = new ProducerWindowGuard(windowBytes, 50, 10_000, estimateMs);
+        for (int i = 0; i <= 10; i++) {
+            g.sample(i * S, i * bytesPerSecond);
+        }
+        return g;
+    }
+
+    @Test
+    public void anImageFitsUpToNinetyPercentOfTheWindow() {
+        final ProducerWindowGuard g = at(1_000_000, 0, 1_000_000);
+        assertTrue(g.fits(10 * S, TimeUnit.MILLISECONDS.toNanos(899)));
+        assertFalse(g.fits(10 * S, TimeUnit.MILLISECONDS.toNanos(901)));
+    }
+
     @Test
     public void theMeasuredSerializeReplacesTheSeed() {
-        final ProducerWindowGuard g = new ProducerWindowGuard(MIB, 50, 10_000, 600_000);
+        final ProducerWindowGuard g = at(MIB, 600_000, 1_000_000);
         assertFalse(g.measured());
-        assertEquals(ProducerWindowGuard.Decision.LIVENESS_BOUND, g.decide(S, 5 * S));
-        g.serialized(TimeUnit.MILLISECONDS.toNanos(200));
+        assertEquals(ProducerWindowGuard.Decision.WINDOW_BUDGET, g.decide(10 * S, MIB));
+        g.serialized(TimeUnit.MILLISECONDS.toNanos(200), 1_000);
         assertTrue(g.measured());
-        assertEquals(200, TimeUnit.NANOSECONDS.toMillis(g.lastSerializeNs()));
-        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(S, 5 * S));
+        assertEquals(200, TimeUnit.NANOSECONDS.toMillis(g.serializeNs(0)));
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(10 * S, MIB));
+    }
+
+    /** No fixed first time: a small exchange at a steady rate writes its first image, and so measures one. */
+    @Test
+    public void theFirstEstimateComesFromTheSizeOfTheState() {
+        final long largest = 1_000_000_000;
+        final ProducerWindowGuard g = at(16 * MIB, 0, 20_000_000); // a second of it is more than the budget
+        final long now = 10 * S;
+        assertEquals("a size nobody knows is the largest", 5 * S, g.serializeNs(largest));
+        assertEquals(ProducerWindowGuard.Decision.WINDOW_BUDGET, g.decide(now, largest));
+        g.stateBytes(10_000_000);
+        assertEquals(50_000_000, g.serializeNs(largest));
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(now, largest));
+        g.stateBytes(500_000_000);
+        assertEquals("2.5 s at 20 MB/s", ProducerWindowGuard.Decision.WINDOW_BUDGET, g.decide(now, largest));
+        // measured: 100 MB in 200 ms; the state has doubled since, as another producer's image says
+        g.serialized(200_000_000, 100_000_000);
+        assertEquals(200_000_000, g.serializeNs(0));
+        g.stateBytes(200_000_000);
+        assertEquals(400_000_000, g.serializeNs(0));
+        g.stateBytes(-1);
+        g.stateBytes(50_000_000);
+        assertEquals("never below what was measured", 200_000_000, g.serializeNs(0));
+    }
+
+    /** An image of 10 MB took 60 s once: it puts off one image, then its size counts again. */
+    @Test
+    public void aSlowImageNeverStopsTheNextOnesForGood() {
+        final ProducerWindowGuard g = at(16 * MIB, 0, 1_000_000);
+        g.serialized(60 * S, 10_000_000);
+        assertEquals(ProducerWindowGuard.Decision.WINDOW_BUDGET, g.decide(10 * S, 0));
+        g.deferred();
+        assertEquals(50_000_000, g.serializeNs(0));
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(10 * S, 0));
+        g.serialized(10_000_000, 10_000_000);
+        g.deferred();
+        assertEquals("a fast one stays as measured", 10_000_000, g.serializeNs(0));
+    }
+
+    /** At a low rate an image is taken however long the last one took. */
+    @Test
+    public void anImageAboveTheClientsLivenessTimeoutIsTaken() {
+        final ProducerWindowGuard g = at(16 * MIB, 0, 100);
+        g.serialized(60 * S, 1_000_000_000);
+        assertEquals(ProducerWindowGuard.Decision.PRODUCE, g.decide(10 * S, 0));
+    }
+
+    @Test
+    public void theTimeForAnImageFollowsItsSize() {
+        assertEquals(10 * S, ImageTime.allowedNs(10 * S, -1));
+        assertEquals(74 * S, ImageTime.allowedNs(10 * S, 1L << 30));
+        assertEquals(74_000, ImageTime.allowedMs(10_000, 1L << 30));
     }
 
     @Test
@@ -128,10 +173,10 @@ public class ProducerWindowGuardTest {
                 "SHADOW_PRODUCER_RATE_WINDOW_MS must be 1000..3600000 ms: 999");
         refused(() -> new ProducerWindowGuard(MIB, 50, 3_600_001, 1_000),
                 "SHADOW_PRODUCER_RATE_WINDOW_MS must be 1000..3600000 ms: 3600001");
-        refused(() -> new ProducerWindowGuard(MIB, 50, 10_000, 0),
-                "SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS must be 1..600000 ms: 0");
+        refused(() -> new ProducerWindowGuard(MIB, 50, 10_000, -1),
+                "SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS must be 0..600000 ms: -1");
         refused(() -> new ProducerWindowGuard(MIB, 50, 10_000, 600_001),
-                "SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS must be 1..600000 ms: 600001");
+                "SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS must be 0..600000 ms: 600001");
     }
 
     static void refused(final Runnable r, final String text) {

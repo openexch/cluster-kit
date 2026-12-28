@@ -25,6 +25,7 @@ public final class TestSettings {
     public static final long RETENTION_RECHECK_MAX_MS = 60_000;
     public static final long RETENTION_OFFBOX_ALARM_BYTES = 2L << 30;
     public static final long RETENTION_OFFBOX_STALE_MS = 3_600_000;
+    public static final long RETENTION_OFFBOX_MAX_HOLD_BYTES = 4L << 30;
 
     public static final long JOURNAL_RETENTION_POLL_MS = 60_000;
     public static final long JOURNAL_RETENTION_PASS_TIMEOUT_MS = 10_000;

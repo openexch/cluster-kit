@@ -95,7 +95,9 @@ continuous load without requiring equality with a constantly moving commit
 counter. In an idle cluster, observing the same applied checkpoint with a fresh
 consensus heartbeat renews the proof. Missing information never becomes ready.
 `needsReseed` is terminal for the current process; it cannot be cleared by
-subsequent ticks or role observations.
+subsequent ticks or role observations. The reseed itself also sets aside
+(renames, never deletes) any journal folder that the engine keeps outside the
+member's cluster and archive directories.
 
 The local commit counter does not expose the follower's highest leader-notified
 commit. A follower therefore also observes Aeron's existing `CommitPosition`

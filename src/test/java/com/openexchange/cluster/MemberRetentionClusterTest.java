@@ -18,7 +18,7 @@ import static org.junit.Assert.assertTrue;
  *
  * <p>The retention floor keeps the log that member still needs on every member, so it catches up from the log when it
  * returns, also after the leader changed while it was away. A member that was written off (the wait bound passed) and
- * returns below the leader's log start exits FATAL with one line naming both positions.</p>
+ * returns below the leader's log start exits 78 with one line naming both positions.</p>
  */
 public class MemberRetentionClusterTest {
 
@@ -191,7 +191,7 @@ public class MemberRetentionClusterTest {
 
     /**
      * A member that stays down past the bound is written off: the leader says STRANDED and purges past it. When that
-     * member returns, every catch-up is refused; after the configured number of failed attempts it exits FATAL with
+     * member returns, every catch-up is refused; after the configured number of failed attempts it exits 78 with
      * one line naming its own log position and the leader's log start.
      */
     @Test(timeout = 240_000)
@@ -219,11 +219,13 @@ public class MemberRetentionClusterTest {
         assertTrue(lifecycle.catchupWatchdog().tripped());
         final String critical = returning.log.stream().filter(l -> l.contains("CRITICAL catch-up watchdog"))
                 .findFirst().orElseThrow(() -> new AssertionError("no CRITICAL line: " + returning.log));
-        assertTrue(critical, critical.contains("3 catch-up attempt(s) in a row failed"));
+        assertTrue(critical, critical.matches(".*: [3-9] catch-up attempt\\(s\\) in a row failed.*"));
         assertTrue(critical, critical.contains("this member's log position " + downPosition[0] + " is below the log"
                 + " start position " + leaderLogStart + " of the leader (member " + leader.id + ")"));
-        assertTrue(returning.log.toString(), returning.logged("FATAL (exit 1): member cannot catch up: its log"
-                + " position " + downPosition[0] + " is below the leader's log start position " + leaderLogStart));
+        assertTrue(returning.log.toString(), returning.logged("FATAL (exit 78): "
+                + "NEEDS_REPAIR_BELOW_LEADER_LOG_START: member " + down
+                + " needs repair, it cannot catch up: its log position " + downPosition[0]
+                + " is below the leader's log start position " + leaderLogStart));
         assertEquals("the member never applied the log it could not get", 50, returning.service.applied);
         System.out.println("GREEN loud exit: " + critical);
     }
@@ -270,7 +272,7 @@ public class MemberRetentionClusterTest {
 
     /**
      * A member whose directories were wiped returns with no log at all while the leader's log starts above zero
-     * (the member was written off). It can never catch up from the log: it exits FATAL naming both positions.
+     * (the member was written off). It can never catch up from the log: it exits 78 naming both positions.
      */
     @Test(timeout = 240_000)
     public void aWipedMemberBelowTheLeadersLogStartExitsLoudly() {

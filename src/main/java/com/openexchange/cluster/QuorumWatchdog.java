@@ -180,9 +180,10 @@ public final class QuorumWatchdog {
     /** Start the clock now and poll once a second on a daemon thread until disarmed, tripped or stopping. */
     QuorumWatchdog startDaemon(final String name) {
         start(System.nanoTime());
+        final WatchdogPoll polls = new WatchdogPoll("quorum", lifecycle::log);
         final Thread t = new Thread(() -> {
             while (!disarmed && !tripped && !stopped && !lifecycle.stopRequested()) {
-                if (poll(System.nanoTime())) {
+                if (polls.trips(() -> poll(System.nanoTime()))) {
                     return;
                 }
                 try {

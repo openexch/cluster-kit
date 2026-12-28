@@ -169,6 +169,10 @@ public final class SnapshotCadence {
      * An unparseable value throws rather than falling back: a typo that silently
      * restores the default is a cluster that looks configured and is not, and
      * this is the setting whose absence costs the ledger.</p>
+     *
+     * <p>With {@code SNAPSHOT_MODE=shadow} snapshots must be well over 10 seconds apart: a pair of images is known to
+     * every member only after about that long, and an engine with {@code FullImageFallback} writes full images after
+     * three snapshots without one.</p>
      */
     public static SnapshotCadence fromEnv() {
         final long bytes = longFromEnv("SNAPSHOT_LOG_BYTES", "snapshot.log.bytes",

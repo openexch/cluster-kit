@@ -49,13 +49,14 @@ public class SnapshotLogPrunerOffBoxTest {
                             .aeronDirectoryName(rig.rig.fixture.aeronDirectoryName())
                             .controlRequestChannel("aeron:ipc")
                             .controlResponseChannel("aeron:ipc"),
-                    rig.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    0, () -> true)
                     .wake(() -> requestPass.getAndSet(false));
             if (retentionGivenUp) {
                 PrunerSeams.retentionFloorGivenUp(p);
             }
             pruner = PrunerSeams.offBox(p, new OffBoxWatermark(rig.clusterDir, "core", 0, () -> GENESIS, mode,
-                    TestSettings.RETENTION_OFFBOX_ALARM_BYTES, TestSettings.RETENTION_OFFBOX_STALE_MS), () -> LOG_BYTES, POLL_MS,
+                    TestSettings.RETENTION_OFFBOX_ALARM_BYTES, TestSettings.RETENTION_OFFBOX_STALE_MS,
+                    TestSettings.RETENTION_OFFBOX_MAX_HOLD_BYTES), () -> LOG_BYTES, POLL_MS,
                     RECHECK_MAX_MS, offBoxOff);
             pruner.start();
         }
@@ -63,6 +64,13 @@ public class SnapshotLogPrunerOffBoxTest {
         void set(final long position) {
             PrunerSeams.tool("set", "--cluster-dir", dir, "--engine", "core", "--cluster-id", "0", "--genesis-id",
                     String.valueOf(GENESIS), "--log-position-bytes", String.valueOf(position), "--source", "test");
+        }
+
+        /** The re-check's pass is over too: it is counted after its purge, and {@link #pass} waits for the count. */
+        void setAndAwaitPurge(final long position, final String what) throws InterruptedException {
+            final long before = pruner.prunesRun();
+            set(position);
+            await(() -> rig.logStart() == base(position) && pruner.prunesRun() > before, what);
         }
 
         /** Requests one purge pass and waits until it has run. */
@@ -81,7 +89,7 @@ public class SnapshotLogPrunerOffBoxTest {
 
         @Override
         public void close() {
-            pruner.stop();
+            PrunerSeams.stopped(pruner);
         }
     }
 
@@ -109,8 +117,7 @@ public class SnapshotLogPrunerOffBoxTest {
 
             // X = 300000: the purge goes to the segment below X, never past it
             final long x1 = 300_000;
-            m.set(x1);
-            await(() -> rig.logStart() == base(x1), "the purge behind the first watermark");
+            m.setAndAwaitPurge(x1, "the purge behind the first watermark");
             m.assertNotPast(x1);
             assertNull(m.pruner.lastError());
             m.pass();
@@ -122,8 +129,7 @@ public class SnapshotLogPrunerOffBoxTest {
             Thread.sleep(3 * RECHECK_MAX_MS);
             assertEquals("nothing moved: the re-check only reads", passes, m.pruner.prunesRun());
             final long x2 = 600_000;
-            m.set(x2);
-            await(() -> rig.logStart() == base(x2), "the purge behind the risen watermark");
+            m.setAndAwaitPurge(x2, "the purge behind the risen watermark");
             assertTrue("a re-check ran the pass", m.pruner.wakesByRecheck() > rechecks);
             m.assertNotPast(x2);
 

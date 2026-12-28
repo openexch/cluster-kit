@@ -25,10 +25,11 @@ auth policy, its image format), the engine passes it in.
 
 | Package | What it holds |
 |---|---|
-| `com.openexchange.cluster` | Snapshots and retention: `SnapshotCadence` (leader-side snapshot trigger, by log bytes with a timer floor), `SnapshotEnvelope` (magic, version, length, CRC32C around a snapshot payload), `SnapshotLayouts` (the snapshot layouts one build reads, the current and the previous one, and the layout it writes, picked by the recorded behaviour version), `WireCeiling` (the ingress wire gate: a frame above the recorded ceiling is dropped from its header before the jar range is consulted; the ceiling only rises; a jar below it stops), `SnapshotImageReader`, `SnapshotLogPruner`, `ArchiveHousekeeping`, `RetentionWatermark`, `ReaderRegistry`, `ClusterMemberPositions`, `StagingArchive`, `BundleCapture`. Archive boot: `ArchiveBoot` (record checksums, format marker, tail repair after a hard stop, host-restart verify and cut), `ArchiveDurability` (the four required durability settings), `ArchiveLossAck` (the host-restart loss flag and its acknowledgement). Node process: `EngineLifecycle`, `QuorumWatchdog`, `NodeEndpoint` (`/health`, `/ready`, `/metrics`), `ExactGet` (every node route takes exactly its path and GET with no body, and no query unless it parses its own: 404, 405 with `Allow: GET`, 400), `UnknownSettings` (an environment variable or system property under a process's own prefixes that it does not read refuses the boot, exit 78, naming it), `NodeReadiness`, `ConsensusReadiness`, `ConsensusCommitObserver`, `StallMetrics` (Aeron's duty-cycle and snapshot-duration counters as `/metrics` series), `LogTimestamps` (one time format at the start of every log line). Wiring: `ClusterPorts` (UDP offsets 1..5 and the HTTP endpoint at offset 6), `ConsensusChannel` (the consensus term), `TimerPort`, `TermTimerId`. Driver and transport checks: `EmbeddedDriverDir` (refuses a live driver's directory, replaces a stale one), `SocketBufferProbe` (the kernel's grant of a socket buffer against the configured size). |
+| `com.openexchange.cluster` | Snapshots and retention: `SnapshotCadence` (leader-side snapshot trigger, by log bytes with a timer floor), `SnapshotEnvelope` (magic, version, length, CRC32C around a snapshot payload), `SnapshotLayouts` (the snapshot layouts one build reads, the current and the previous one, and the layout it writes, picked by the recorded behaviour version), `WireCeiling` (the ingress wire gate: a frame above the recorded ceiling is dropped from its header before the jar range is consulted; the ceiling only rises; a jar below it stops), `SnapshotImageReader`, `SnapshotLogPruner`, `ArchiveHousekeeping`, `RetentionWatermark`, `ReaderRegistry`, `ClusterMemberPositions`, `StagingArchive`, `BundleCapture`. Archive boot: `ArchiveBoot` (record checksums, format marker, tail repair after a hard stop, host-restart verify and cut), `ArchiveDurability` (the four required durability settings), `ArchiveLossAck` (the host-restart loss flag and its acknowledgement). Node process: `EngineLifecycle`, `RepeatedErrorLog` (the first Aeron error of a kind in full, then one line with the count every 10 s), `QuorumWatchdog`, `NodeEndpoint` (`/health`, `/ready`, `/metrics`), `ExactGet` (every node route takes exactly its path and GET with no body, and no query unless it parses its own: 404, 405 with `Allow: GET`, 400), `UnknownSettings` (an environment variable or system property under a process's own prefixes that it does not read refuses the boot, exit 78, naming it), `NodeReadiness`, `ConsensusReadiness`, `ConsensusCommitObserver`, `StallMetrics` (Aeron's duty-cycle and snapshot-duration counters as `/metrics` series), `LogTimestamps` (one time format at the start of every log line). Wiring: `ClusterPorts` (UDP offsets 1..5 and the HTTP endpoint at offset 6), `ConsensusChannel` (the consensus term), `TimerPort`, `TermTimerId`. Driver and transport checks: `EmbeddedDriverDir` (refuses a live driver's directory, replaces a stale one), `SocketBufferProbe` (the kernel's grant of a socket buffer against the configured size). |
 | `com.openexchange.cluster.auth` | Session authentication and authorisation shared by both engines: credentials, principals, key table, `ClusterAuthenticator`, `ClassAuthorisationService`. See [docs/auth.md](docs/auth.md). |
-| `com.openexchange.cluster.journal` | Journal retention: `JournalRetention` (the one purge owner for a member's journal recordings: a record goes only when every registered reader has applied it), `JournalRetentionAgent` (its thread inside a member), `JournalReaders` and `JournalReaderTool` (the reader cursor files and the command that writes them), `JournalProfile` (what an engine tells the kit about one journal), `RecordingTail` (the last message of a recording, read without a replay that starts inside a frame). See "Journal retention" below. |
+| `com.openexchange.cluster.journal` | Journal retention: `JournalRetention` (the one purge owner for a member's journal recordings: a record goes only when every registered reader has applied it), `JournalRetentionAgent` (its thread inside a member), `JournalReaders` and `JournalReaderTool` (the reader cursor files and the command that writes them), `JournalProfile` (what an engine tells the kit about one journal), `RecordingTail` (the last message of a recording, read without a replay that starts inside a frame), `JournalTail` (the end of a member's own journal, read by its engine) and `TailReadBudget` (how many bytes those reads may replay per window). See "Journal retention" below. |
 | `com.openexchange.cluster.log` | `ClusterLogReader` (reads a committed cluster log without a cluster), `ReplayContainer`, `ShadowEngine` (the apply interface an engine implements), `SkipWindow`. |
+| `com.openexchange.cluster.member` | The shadow mode of a cluster member: `ShadowRestore` (restores a member whose own snapshot is a stub from a shadow, the local log or a peer), `MemberShadowProducer` (a follower writes an image of its engine at the snapshot position), `MemberShadowHousekeeping` (the member's catalog, floor, retention, puller and attestation on the pruner thread), `SnapshotModeSettings` and `MemberShadowBoot` (settings and boot checks), `FullImageFallback` (full images while no pair of images arrives). An engine binds `MemberShadowEngine` and `RestorableEngine`. |
 | `com.openexchange.cluster.replica` | The replica process: a non-member that follows the cluster through `ClusterBackup`, applies the log into its own engine instance and writes shadow images, with a trust check after every restore. See [docs/replica.md](docs/replica.md). |
 | `com.openexchange.cluster.shadow` | Shadow images: a verified engine image at a log position written by a non-leader producer, plus the catalog, loader, floor and retention that use it. The follower producer's kit side: `ShadowProducerSettings`, `ProducerDesignation`, `ProducerWindowGuard`, `CrashedWriteSweep`, `WitnessAlarm`. See [docs/shadow.md](docs/shadow.md). |
 | `com.openexchange.cluster.time` | `ClusterTime` (the unit of cluster time as one value: durations in ms converted into cluster units, saturating; buckets; conversions out to ms and µs), `ClusterTimeUnitSetting` (`CLUSTER_TIME_UNIT`, the consensus module's clock), `MicrosecondClusterClock` (the consensus module's clock in microseconds of the epoch). |
@@ -103,18 +104,19 @@ the kit's tests set, not a fallback.
 | `TRANSPORT_EXTERNAL_DRIVER_TIMEOUT_MS` / `-Dtransport.external.driver.timeout.ms` | `EngineLifecycle` | Required by every process (`install` and `installMember`). deploy value `30000` |
 | `ENGINE_QUORUM_WAIT_MS` / `-Dengine.quorum.wait.ms` | `EngineLifecycle`, `QuorumWatchdog` | Required by a member (`installMember`). deploy value `120000` |
 | `ENGINE_REJOIN_WAIT_MS` / `-Dengine.rejoin.wait.ms` | `EngineLifecycle`, `RejoinWatchdog` | Required by a member (`installMember`). deploy value `60000`. After this process has known a leader, a stretch without a leader (election state INIT, CANVASS, NOMINATE, CANDIDATE_BALLOT or FOLLOWER_BALLOT) that lasts this long **while a quorum of members is reachable** logs one CRITICAL line and exits 1 for a supervised restart. A peer counts as reachable only once its consensus module has left startup recovery, so a peer still loading its snapshot (a restore that may take minutes) never starts this wait. Size it above the election timeouts. It must exceed `ENGINE_REJOIN_PEER_WINDOW_MS`, or the boot is refused. |
-| `ENGINE_REJOIN_PEER_WINDOW_MS` / `-Dengine.rejoin.peer.window.ms` | `EngineLifecycle`, `RejoinWatchdog`, `PeerReachability` | Required by a member (`installMember`). deploy value `10000` (1000..600000). How long a gap in the evidence of a reachable quorum is bridged before the rejoin watchdog's clock is cleared. Set it no shorter than the media driver's publication connection timeout; with an external driver, no shorter than its client liveness timeout plus that connection timeout. See [Rejoin and peer reachability](#rejoin-and-peer-reachability). |
+| `ENGINE_REJOIN_PEER_WINDOW_MS` / `-Dengine.rejoin.peer.window.ms` | `EngineLifecycle`, `RejoinWatchdog`, `PeerReachability` | Required by a member (`installMember`). deploy value `10000` (1000..600000). How long a gap in the evidence of a reachable quorum is bridged before the rejoin watchdog's clock is cleared, and, with one poll (1 s) on top, how long a follower may wait for the log image of a leader that is gone before it logs one CRITICAL line and exits 1. It must exceed the consensus module's leader heartbeat timeout, or the watchdogs refuse to arm (Aeron's default for that timeout is 10 s, so an engine that runs with this value sets a shorter one). Set it no shorter than the media driver's publication connection timeout; with an external driver, no shorter than its client liveness timeout plus that connection timeout. See [Rejoin and peer reachability](#rejoin-and-peer-reachability). |
 | `ENGINE_LEADER_ELECT_WAIT_MS` / `-Dengine.leader.elect.wait.ms` | `EngineLifecycle`, `RejoinWatchdog` | Required by a member (`installMember`). deploy value `300000` (10000..3600000). How long a leader elect may stay in election state LEADER_LOG_REPLICATION or LEADER_READY, counted only **while a quorum of members is reachable**, before it logs one CRITICAL line and exits 1 for a supervised restart. Aeron leaves those states only once a quorum of followers reports its position, without a timeout. Size it above the time followers need to replicate the longest log a new leader may send them. It must exceed `ENGINE_REJOIN_PEER_WINDOW_MS`, or the boot is refused. |
 | `ENGINE_REJOIN_PROBE_TERM_LENGTH` / `-Dengine.rejoin.probe.term.length` | `EngineLifecycle`, `PeerReachability` | Required by a member (`installMember`). deploy value `65536` (bytes, a power of two in 65536..1073741824). Term length of the rejoin watchdog's peer probe publications, which carry no data and open on a sparse term of their own instead of the consensus channel's. Each probe costs three terms on this member and as much again for the image on each peer, for as long as the member runs. A value outside the range or not a power of two refuses the boot. |
 | `ENGINE_REJOIN_PROBE_STREAM_ID` / `-Dengine.rejoin.probe.stream.id` | `EngineLifecycle`, `PeerReachability` | Required by a member (`installMember`). deploy value `4306` (1..2147483647). Stream id of the participation subscription each member opens on its own consensus endpoint once its consensus module has left startup recovery, and of the peer probes aimed at it. Every member of a cluster must use the same value. A value outside the range refuses the boot; a value equal to the consensus stream id (`aeron.cluster.consensus.stream.id`) refuses to arm the watchdogs. |
-| `ENGINE_CATCHUP_REFUSALS` / `-Dengine.catchup.refusals` | `EngineLifecycle`, `CatchupWatchdog` | Required by a member (`installMember`). deploy value `3` (1..1000). Failed catch-up attempts in a row after which a member reads the leader's log start; a member below it exits 1. See [Log retention](#log-retention-and-a-member-that-was-away). |
-| `ENGINE_CATCHUP_REFUSAL_WAIT_MS` / `-Dengine.catchup.refusal.wait.ms` | `EngineLifecycle`, `CatchupWatchdog` | Required by a member (`installMember`). deploy value `30000` (1000..3600000). The time bound next to the count: catch-up attempts failing for this long trigger the same read. |
+| `ENGINE_CATCHUP_REFUSALS` / `-Dengine.catchup.refusals` | `EngineLifecycle`, `CatchupWatchdog` | Required by a member (`installMember`). deploy value `3` (1..1000). Failed catch-up attempts in a row after which a member reads the leader's log start; a member below it exits 78. Also how many readings in a row have to agree (at least 2). See [Log retention](#log-retention-and-a-member-that-was-away). |
+| `ENGINE_CATCHUP_REFUSAL_WAIT_MS` / `-Dengine.catchup.refusal.wait.ms` | `EngineLifecycle`, `CatchupWatchdog` | Required by a member (`installMember`). deploy value `30000` (1000..3600000). The time bound next to the count: catch-up attempts failing for this long, or a leader's log not joined for this long, trigger the same read. It never ends a member by itself. |
 | `RETENTION_FLOOR` / `-Dretention.floor` | `SnapshotLogPruner` | Required by a member (`installMember`). deploy value `apply`. `report` computes and logs the retention floor without applying it. |
 | `RETENTION_MEMBER_WAIT_MS` / `-Dretention.member.wait.ms` | `SnapshotLogPruner`, `RetentionWatermark` | Required by a member (`installMember`). deploy value `1800000` (1000..604800000). How long the retention floor waits for a member that does not move before the purge proceeds without it. |
 | `RETENTION_MEMBER_WAIT_BYTES` / `-Dretention.member.wait.bytes` | `SnapshotLogPruner`, `RetentionWatermark` | Required by a member (`installMember`). deploy value `2147483648` (1048576..1099511627776). How far behind the newest snapshot a member may be before the floor stops waiting for it. |
 | `RETENTION_PROBE_TIMEOUT_MS` / `-Dretention.probe.timeout.ms` | `SnapshotLogPruner`, `CatchupWatchdog`, `LogExtent` | Required by a member (`installMember`). deploy value `5000` (100..60000). How long one read of the leader's log start from the leader's archive may take. |
 | `RETENTION_RECHECK_MAX_MS` / `-Dretention.recheck.max.ms` | `SnapshotLogPruner` | Required by a member (`installMember`). deploy value `60000` (1000..3600000). After a purge pass the retention floor stopped, the floor is read again without a new snapshot: one poll interval later, then doubling up to this bound; a floor that rose starts a purge pass at once (a follower follows its leader's log start). |
-| `RETENTION_OFFBOX` / `-Dretention.offbox` | `SnapshotLogPruner`, `OffBoxWatermark` | Required by a member (`installMember`). deploy value `off`. `required`: the purge never passes the member's off-box watermark, and a watermark that is missing, invalid, foreign or above the commit position holds the whole log. `report`: the same evaluation, logged and exported, not applied. `off` with a watermark file present refuses the start. |
+| `RETENTION_OFFBOX` / `-Dretention.offbox` | `SnapshotLogPruner`, `OffBoxWatermark` | Required by a member (`installMember`). deploy value `off`. `required`: the purge never passes the member's off-box watermark, and a watermark that is missing, invalid, foreign or above the commit position holds the whole log, in every case for at most `RETENTION_OFFBOX_MAX_HOLD_BYTES`. `report`: the same evaluation, logged and exported, not applied. `off` with a watermark file present refuses the start. A member that ran with `required` and starts with `off` without a file prints one CRITICAL line at that start. |
+| `RETENTION_OFFBOX_MAX_HOLD_BYTES` / `-Dretention.offbox.max.hold.bytes` | `OffBoxWatermark` (the log and the journals) | Required under `RETENTION_OFFBOX=required`, no default (65536..1099511627776, and at least one segment of the archive that records the log; anything else refuses the start). Under `off` and `report` it may be left out and is checked when given. The most log, in bytes behind the member's commit position, that is held for the off-box copy; past it the purge goes on and the gap is recorded. See [the limit of the hold](#the-limit-of-the-hold). |
 | `RETENTION_OFFBOX_ALARM_BYTES` / `-Dretention.offbox.alarm.bytes` | `OffBoxWatermark` | Required by a member (`installMember`). deploy value `2147483648` (1048576..1099511627776). Log bytes held for the off-box copy above which every purge pass prints a CRITICAL line. An alarm, not a limit. |
 | `RETENTION_OFFBOX_STALE_MS` / `-Dretention.offbox.stale.ms` | `OffBoxWatermark` | Required by a member (`installMember`). deploy value `3600000` (1000..604800000). Age of the watermark file above which every purge pass prints a CRITICAL line. It does not change the floor. |
 | `JOURNAL_RETENTION_<JOURNAL>` / `-Djournal.retention.<journal>` | `JournalRetention`, `JournalRetentionAgent` | Required by a member with journals: the host reads it (`JournalRetention.Settings.fromEnv`), not `install`. deploy value `off`. One setting per journal of the engine (the core's are `JOURNAL_RETENTION_MONEY` and `JOURNAL_RETENTION_ORDER`, the matching engine's is `JOURNAL_RETENTION_SETTLEMENT`). `off`: nothing of the journal is ever purged. `report`: evaluated, logged and exported, nothing purged. `readers`: the member purges its journal recordings behind the registered readers. |
@@ -213,6 +215,7 @@ java -cp <engine jar> com.openexchange.cluster.OffBoxWatermarkTool
           --log-position-bytes <p> --source <name> [--allow-lower]
   release --cluster-dir <dir> --genesis-id <g> --up-to-log-position-bytes <p> --reason <text>
   show    --cluster-dir <dir>
+  gaps    --cluster-dir <dir>
   clear   --cluster-dir <dir> --genesis-id <g>
 ```
 
@@ -234,7 +237,8 @@ and fsync of the directory. Anything else in the file makes it invalid.
 
 With `RETENTION_OFFBOX=required` the pruner reads the file on every wake and
 purges to the lowest of the node's own floor, the retention floor and the
-off-box floor. Nothing is remembered between two reads:
+off-box floor. Nothing is remembered between two reads. The floor below is the
+hold without its limit (next section):
 
 | File and identity | State | Off-box floor |
 |---|---|---|
@@ -248,10 +252,81 @@ off-box floor. Nothing is remembered between two reads:
 Under `off` the states are `OFF` (no file) and `IGNORED` (a file appeared
 after the start, CRITICAL on every pass); neither bounds the purge.
 
-Unlike the retention floor this bound has no wait and no give-up. A dead
-archiver holds the log, the disk grows, and the alarm lines fire
-(`RETENTION_OFFBOX_ALARM_BYTES`, `RETENTION_OFFBOX_STALE_MS`). The only way
-past is an operator's decision, per member: `release` raises the floor to the
+#### The limit of the hold
+
+**An unreachable store costs history off the hosts, never a disk and never an
+engine.** The hold keeps at most `RETENTION_OFFBOX_MAX_HOLD_BYTES` (H) behind
+the member's commit position (C). The bound the purge takes is the greater of
+the floor above and `C - H`, in every state of the file: a store that is away,
+and a file that is missing, invalid or foreign. While the commit position
+cannot be read there is no limit; the log does not grow then.
+
+- **What counts.** Bytes of the cluster log, from the off-box position to the
+  commit position. A journal follows the same limit through the log position
+  its records carry: under the limit a record at or below `C - H` is no longer
+  held for the copy. The bytes of the journals themselves do not count. The
+  disk needs H for the log, plus one segment and what is recorded until the
+  next purge, plus the journal records written over the same stretch of log.
+- **What does not change.** The purge takes the lowest of its bounds. The
+  newest snapshot, the shadow floor, the retention floor (a member that was
+  away) and the readers of a journal hold past the limit exactly as without it.
+- **The alarms.** When the copy is a quarter of H behind, one WARNING line,
+  repeated hourly. When the log on disk (C less where the archive says the log
+  starts) is more than four segments past H, one CRITICAL line, repeated hourly
+  and at once when the cause changes. It names what holds the log: a standing
+  replay with its session id, a deletion the archive has not finished, the
+  retention floor, the member's own floor or its newest snapshot. H has to be
+  larger than the log between two snapshots, or this alarm comes with every one.
+- **The gap.** Log the member no longer has and the copy does not have either.
+  It is judged on every wake, by the position that was really copied (never by
+  a release, which copies nothing) against the real start of the log. So log
+  purged at the limit is a gap, and log purged under a release, log above a
+  position lowered with `--allow-lower`, and log purged before
+  `RETENTION_OFFBOX=required` was set. A purge that makes one is recorded before
+  it is asked for, in `<clusterDir>/retention/offbox-gaps` (`OffBoxWatermarkTool gaps`):
+  `gap=genesis_id=<g> from_bytes=<a> to_bytes=<b> opened_at_epoch_ms=<ms>
+  extended_at_epoch_ms=<ms> closed_at_epoch_ms=<ms or -1>`, one line per gap,
+  sealed and replaced like the watermark file. `from` is the off-box position,
+  or the start of the member's log when the file does not say one. One CRITICAL
+  line when the gap opens, then one an hour while it is open. A record that cannot
+  be written does not stop the purge: it is said, kept in memory and written on
+  a later wake. An invalid record is set aside as `offbox-gaps.invalid-<ms>`.
+- **Afterwards.** The gap closes by itself when a `VALID` `log_position_bytes`
+  is at or past its end, and the log is held at that position again. An outage
+  after that is a new gap. Only a gap of the member's own genesis id grows or
+  closes. A copy that resumes needs a snapshot taken after the gap.
+
+A gap is one member's record: another member may still hold that log.
+
+**The archiver closes its replay as soon as the store is away.** The purge can
+meet a replay of the log it wants to remove (a copy that is catching up). The
+archive refuses that purge; the pruner says so and tries again. A replay that
+stands therefore holds the log past the limit until it is closed, and only the
+alarm above tells.
+
+The pruner thread outlives every refusal of the archive and every pass that
+fails: it tries again, with twice the wait each time up to
+`RETENTION_RECHECK_MAX_MS`. It ends only on a stop, on the loss of the media
+driver, on the close of the engine's Aeron client and on a Java `Error` in a
+purge pass, which may have been recorded and not done. After such an error the
+member ends too: the thread hands it to the error handler of the engine's Aeron
+client (exit 4 through `AgentExit`), and the restart works everything out again.
+An `Error` in the wake hook (the shadow housekeeping) ends only that step:
+`shadow_housekeeping_failures_total` counts it and the next wake runs.
+`SnapshotLogPruner.healthProblem()` is the text for `/health` (null: all well):
+a thread that was not started, has ended or has not woken for five minutes, and
+every open problem.
+
+An archive writes a line a second to every client session and ends a session
+that has half a term of its response channel unread, after about 34 minutes on
+the 256 KiB term of `StagingArchive.LOCAL_CONTROL_CHANNEL`. The recordings and
+replays of the session go on, but every later call of the client fails. An owner
+that keeps a client between two tasks calls `ArchiveSessions.read` in its own
+loop and opens a new client when that returns false. The kit's own owners do;
+`archive_sessions_reopened_total` counts the clients they replaced.
+
+`RETENTION_OFFBOX_ALARM_BYTES` and `RETENTION_OFFBOX_STALE_MS` stay alarms. An
+operator can end the hold earlier, per member: `release` raises the floor to the
 released position, and while it is above the durable position every pass
 prints `[RETENTION] CRITICAL: off-box hold released by operator up to <P>
 (durable <X>): ...; reason: <text>`. The next `set` at or above the released
@@ -271,7 +346,15 @@ engines export under their own prefix: `retention_offbox_mode` (0 off, 1
 report, 2 required), `retention_offbox_state` (0 VALID, 1 ABSENT, 2 INVALID,
 3 UNBOUND, 4 FOREIGN, 5 AHEAD, 6 IGNORED, 7 OFF),
 `retention_offbox_position_bytes`, `retention_offbox_held_bytes`,
-`retention_offbox_age_ms`, `retention_offbox_released_bytes`.
+`retention_offbox_age_ms`, `retention_offbox_released_bytes`,
+`retention_offbox_max_hold_bytes` (H, -1: none), `retention_offbox_behind_bytes`
+(commit position less the copied position, -1 when not `VALID`),
+`retention_offbox_gaps` (gaps recorded, kept over restarts),
+`retention_offbox_gap_open`, `retention_offbox_gap_from_bytes`,
+`retention_offbox_gap_to_bytes` (the last gap, -1: none), and in every mode
+`retention_log_bytes` (commit position less the real start of the log, -1: not
+known) and `retention_pruner_wake_age_ms` (since the pruner last woke, worked
+out when it is read, so a dead thread cannot keep it low; -1: never started).
 
 A follower never purges past the leader's log start, so a leader that holds
 also holds its followers. Each member obeys its own setting: set the same
@@ -308,19 +391,31 @@ presents it to the source archive when it replicates
 (`StagingArchive.launch(root, sourceCredentials)`).
 
 A member that returns below the leader's log start cannot catch up: the leader
-refuses every catch-up replay and the member times out and tries again. After
-`ENGINE_CATCHUP_REFUSALS` failed attempts in a row (or
-`ENGINE_CATCHUP_REFUSAL_WAIT_MS` of failing) the member's `CatchupWatchdog`
-reads its own log position and the leader's log start. A member with no log
-recording at all (its directories were wiped) counts at its newest snapshot's
-position, or 0. Below the log start it logs one line and exits 1:
+refuses every catch-up replay and the member times out and tries again. When the
+leader's log holds several leadership terms, a member without state does not even
+get there: Aeron replicates a log to it that starts at the leader's log start,
+then tries to truncate it to 0 on every message of the leader, and the member
+stays in CANVASS with an error for each. After `ENGINE_CATCHUP_REFUSALS` failed
+attempts in a row (or `ENGINE_CATCHUP_REFUSAL_WAIT_MS` of failing), or when it
+has not joined the leader's log for `ENGINE_CATCHUP_REFUSAL_WAIT_MS` whatever
+its election did, the member's `CatchupWatchdog` reads how far its own state and
+log reach and where the leader's log starts. A log that does not reach back to
+its newest valid snapshot (or to 0 without one) does not count: the member then
+stands at that snapshot, or 0. The member ends only when the leader's log starts
+above it in `ENGINE_CATCHUP_REFUSALS` readings in a row (at least 2), one second
+apart, from the same leader in the same term; another leader starts the count
+again, and time alone never ends a member. It then logs one line and exits 78:
 
 ```
-CRITICAL catch-up watchdog: 3 catch-up attempt(s) in a row failed over 2006 ms: this member's log position 16256 is below the log start position 393216 of the leader (member 2). ...
+CRITICAL catch-up watchdog: member 0 needs repair: 4 catch-up attempt(s) in a row failed over 4012 ms: this member's log position 16256 is below the log start position 393216 of the leader (member 2). ... reason=NEEDS_REPAIR_BELOW_LEADER_LOG_START step=reseed this member; exiting 78
 ```
 
-A supervisor that restarts it gets the same exit again: the member is loud
-until it is reseeded. When the positions say the log is there, or the leader's
+A restart cannot help, so a supervisor must not repeat it (the units set
+`RestartPreventExitStatus=78`): the member stays down until it is reseeded, and
+this line is its last error. A reseed replaces the member's cluster and archive
+directories; set aside (rename, never delete) any journal folder that the engine
+keeps outside these directories too, or the engine may refuse the journal of
+another state. When the positions say the log is there, or the leader's
 archive cannot be read, the member does not exit; it logs what it found and
 checks again after the same number of further failures. A leader archive that
 refuses the member's credential is named as such (`CRITICAL ... authentication
@@ -410,7 +505,7 @@ are at that moment; nothing is remembered between passes. The states
 | `TAIL_UNKNOWN` (7) | the member's own journal tail cannot be read | hold |
 | `AHEAD` (8) | a reader's bound is above the member's own journal tail | hold; it clears when the member catches up |
 | `MISSING` (9) | a required or release-forbidden reader has no file | hold, said as below |
-| `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required` and the off-box watermark is not VALID | hold |
+| `OFFBOX_HOLD` (10) | `RETENTION_OFFBOX=required`, the off-box watermark is not VALID and the hold is below its limit | hold |
 | `RELEASE_FORBIDDEN` (11) | the file of a release-forbidden reader carries any release | hold, CRITICAL |
 
 A reader file that is missing is said once per reader when it begins, again once
@@ -479,7 +574,8 @@ through a bounded replay, and the base qualifies when that record is a whole
 record of the journal's schema, its sequence is at most `safeSeq + 1`, its
 epoch is the member's genesis (where the journal's records carry one), and,
 under `RETENTION_OFFBOX=required`, its log position is at or below the
-off-box floor. An active recording keeps two whole segments below its head. A
+off-box floor (or the limit of the hold, when that is higher). An active
+recording keeps two whole segments below its head. A
 stopped recording whose last sequence is at or below `safeSeq` is deleted
 whole, unless it is the recording that carries the member's journal tail; any
 other stopped recording keeps its last segment. A recording whose records
@@ -663,6 +759,20 @@ refuses the boot.
 While no quorum is reachable the member stays up, not ready, and says so once
 per election when the wait passes.
 
+A follower that joins its leader's log has a third case. When the leader goes
+away before the follower's service has joined, Aeron 1.54.3 waits without a
+limit: the consensus module for the service, the service for the image of that
+leader. The member never votes again, so a three member cluster that lost one
+member has no leader, and where the old leader came back the cluster looks
+healthy one member short. The watchdog reads the driver's counters: in
+FOLLOWER_LOG_AWAIT or FOLLOWER_CATCHUP_AWAIT, once the image of the awaited
+session is gone and nothing reads earlier log, the member exits 1 after
+`ENGINE_REJOIN_PEER_WINDOW_MS` plus one poll with a quorum reachable. The driver
+itself keeps the image of a dead leader for its image liveness and linger
+timeouts first (10 s each by Aeron's defaults). A slow service behind a living
+leader keeps its image and is waited for, however long. Counters that cannot be
+read, or a driver without a sign of life, never count as a missing image.
+
 A leader elect has the same gate with its own, longer wait
 (`ENGINE_LEADER_ELECT_WAIT_MS`). Aeron 1.53 leaves LEADER_LOG_REPLICATION and
 LEADER_READY only once a quorum of followers reports its append position, with
@@ -749,9 +859,9 @@ The engine keeps the returned `TailReport` for the life of the process (it holds
 the lock), calls `verifyAfterLaunch` once the archive runs, adds
 `TailReport.metrics(prefix)` and `ArchiveLossAck.metricsLines` to `/metrics`,
 and passes its archive directory to `EngineLifecycle.watchQuorum(context,
-archiveDir, peerArchiveCredentials)` so the catch-up watchdog exits 78
-instead of 1 when a member with a pending loss flag can no longer catch up
-(`HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
+archiveDir, peerArchiveCredentials)` so the catch-up watchdog names the
+loss when a member with a pending loss flag can no longer catch up (exit 78,
+`HOST_RESTART_CUT_BELOW_LEADER_LOG_START` when it cut its log, else
 `FLAGGED_LOSS_BELOW_LEADER_LOG_START`).
 
 ## License

@@ -18,7 +18,9 @@ import org.agrona.concurrent.NanoClock;
 import org.agrona.concurrent.UnsafeBuffer;
 import org.agrona.concurrent.status.CountersReader;
 
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -135,7 +137,11 @@ public final class ShadowWriter {
     }
 
     private final Aeron aeron;
-    private final AeronArchive archive;
+    /** Replaced by the writing thread only, when its session has ended ({@link #tend}). */
+    private volatile AeronArchive archive;
+    private long tendedNs;
+    private java.util.function.Supplier<AeronArchive> reconnect;
+    private String reconnectFailure;
     private final ShadowProducer producer;
     private final ShadowSelfCheck selfCheck;
     private final String ipcTermLength;
@@ -155,8 +161,14 @@ public final class ShadowWriter {
     private long writeIds;
     private final IdleStrategy idle;
     private final UnsafeBuffer trailerBuffer = new UnsafeBuffer(new byte[ShadowTrailer.LENGTH]);
-    private long producerSeq;
+    private volatile long producerSeq; // read by the housekeeping: every number below it is done with
     private long lastWrittenPosition;
+    /** The aliases of failed writes whose recording subscription may still be open. */
+    private final java.util.Set<String> unstopped = new java.util.LinkedHashSet<>();
+    /** The alias of the write in progress once the archive was asked to record it. */
+    private String started;
+    /** The trailer of the write in progress went out. */
+    private boolean trailerOffered;
 
     /**
      * @param ipcTermLength              {@code SHADOW_TERM_LENGTH}, {@code 64k}..{@code 16m} (every reader on
@@ -262,6 +274,68 @@ public final class ShadowWriter {
         return this;
     }
 
+    /** How the writing thread gets a new archive client when the archive ended the session of this one. */
+    public ShadowWriter reconnect(final java.util.function.Supplier<AeronArchive> reconnect) {
+        this.reconnect = Objects.requireNonNull(reconnect, "reconnect");
+        return this;
+    }
+
+    /** The archive client in use now: the host closes it after the writing thread has ended. */
+    public AeronArchive archive() {
+        return archive;
+    }
+
+    /** {@link #tend} at most once a second: the thread also wakes for other reasons. */
+    void idle() {
+        final long now = clock.nanoTime();
+        if (now - tendedNs >= ShadowWriterThread.TEND_NS) {
+            tend();
+            tendedNs = now;
+        }
+    }
+
+    /** Between two writes, on the writing thread: keeps the archive session read, which only a write does else. */
+    void tend() {
+        if (reconnect == null || com.openexchange.cluster.ArchiveSessions.read(archive)) {
+            stopLeft();
+            return;
+        }
+        org.agrona.CloseHelper.quietClose(archive);
+        try {
+            archive = reconnect.get();
+            com.openexchange.cluster.ArchiveSessions.reopened();
+            reconnectFailure = null;
+        } catch (final RuntimeException failed) {
+            if (reconnectFailure == null) {
+                System.err.println("[SHADOW-WRITER] CRITICAL: no new session with the archive, no image can be written;"
+                        + " it is tried again: " + failed);
+            }
+            reconnectFailure = failed.toString();
+        }
+    }
+
+    /**
+     * Each open recording subscription takes one of the recordings the archive runs at once. A write whose session ended
+     * could not stop its own, so it is stopped here, by the alias of that very write.
+     */
+    private void stopLeft() {
+        for (final java.util.Iterator<String> it = unstopped.iterator(); it.hasNext(); ) {
+            final String alias = it.next();
+            final List<Long> open = new ArrayList<>();
+            try {
+                archive.listRecordingSubscriptions(0, 100, alias, ShadowAlias.STREAM_ID, false,
+                        (controlSessionId, correlationId, subscriptionId, streamId, channel) -> open.add(subscriptionId));
+                for (final long subscriptionId : open) {
+                    archive.stopRecording(subscriptionId);
+                    System.out.println("[SHADOW-WRITER] stopped the recording that a failed write left open: " + alias);
+                }
+                it.remove();
+            } catch (final RuntimeException later) {
+                return; // the next look tries it again
+            }
+        }
+    }
+
     public ShadowProducer producer() {
         return producer;
     }
@@ -301,6 +375,8 @@ public final class ShadowWriter {
     public WriteResult write(final ShadowImageBuffer image, final int engineId, final ShadowKind kind,
                              final LogCursor at, final ShadowIdentitySource id) {
         inFlight.set(++writeIds);
+        trailerOffered = false;
+        started = null;
         try {
             final WriteResult r = doWrite(image, engineId, kind, at, id);
             if (r.ok()) {
@@ -314,6 +390,7 @@ public final class ShadowWriter {
                 counters.set(ShadowCounters.Counter.WRITE_RECORD_NS_LAST, r.recordNs());
                 counters.set(ShadowCounters.Counter.LAST_WRITE_COMPLETED_NS, clock.nanoTime());
             } else {
+                left(r, at);
                 counters.incrementWriteFailed(r.reason());
                 switch (r.reason()) {
                     case ABORTED -> counters.increment(ShadowCounters.Counter.WRITE_ABORTED_TOTAL);
@@ -400,9 +477,11 @@ public final class ShadowWriter {
         final String channel = ShadowAlias.channel(alias, ipcTermLength);
         // W6
         final ExclusivePublication publication;
+        started = alias;
         try {
             publication = faults.addPublication(archive, channel, ShadowAlias.STREAM_ID);
         } catch (final ArchiveException ae) {
+            started = null; // refused: nothing is recorded
             if (off.contains(NegativeControl.ARCHIVE_EXCEPTION_RELABELLED)) {
                 return WriteResult.refused(Reason.UNEXPECTED, ae.toString());
             }
@@ -459,8 +538,7 @@ public final class ShadowWriter {
             final long offerNs = clock.nanoTime() - offerStart;
             // W8
             final long recordStart = clock.nanoTime();
-            recordDeadline = recordStart + recordTimeoutNs;
-            boolean trailerOffered = false;
+            recordDeadline = recordStart + ImageTime.allowedNs(recordTimeoutNs, bodyLength);
             try {
                 awaitRecorded(publication, counterId, recordingId, recordDeadline);
                 // W9
@@ -535,6 +613,28 @@ public final class ShadowWriter {
         } finally {
             CloseHelper.quietClose(publication);
         }
+    }
+
+    /**
+     * What a failed write left in the archive. Its recording was purged, or it stays there and uses its number up: no
+     * later recording has the same one, and the sweep removes it when it is no whole image. Its recording subscription
+     * may still be open, which {@link #tend} looks for.
+     */
+    private void left(final WriteResult r, final LogCursor at) {
+        if (started == null) {
+            return; // never reached the archive
+        }
+        unstopped.add(started);
+        if (r.reason() == Reason.RECORD_TIMEOUT && !trailerOffered) {
+            return; // left as documented for the same position again
+        }
+        if (r.purge().kind() == Purge.Kind.PURGED || lastWrittenPosition >= at.logPosition()) {
+            return;
+        }
+        if (trailerOffered) {
+            lastWrittenPosition = at.logPosition(); // it may be a whole image
+        }
+        producerSeq++;
     }
 
     private long digestOf(final DirectBuffer payload, final int payloadLength) {
@@ -635,7 +735,7 @@ public final class ShadowWriter {
         if (recordingId < 0) {
             quietStopRecording(channel, publication.sessionId());
         } else {
-            final long deadline = clock.nanoTime() + recordTimeoutNs;
+            final long deadline = clock.nanoTime() + ImageTime.allowedNs(recordTimeoutNs, publication.position());
             try {
                 while (archive.getStopPosition(recordingId) == AeronArchive.NULL_POSITION) {
                     if (clock.nanoTime() - deadline > 0) {

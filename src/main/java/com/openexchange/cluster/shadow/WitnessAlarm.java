@@ -36,6 +36,7 @@ public final class WitnessAlarm {
     private final long windowNs;
     private final Set<NegativeControl> off;
     private final ShadowOrigins origins;
+    private boolean everyFollower;
     private long sinceNs = -1;
     private long lastLineNs = -1;
     private volatile boolean missingReplica;
@@ -56,6 +57,12 @@ public final class WitnessAlarm {
         }
         this.windowNs = windowNs;
         this.off = off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off);
+    }
+
+    /** Every follower writes and no replica is expected: what is missing is a second follower's image. */
+    public WitnessAlarm everyFollower() {
+        this.everyFollower = true;
+        return this;
     }
 
     /** The newest VERIFIED position group that holds at least one VERIFIED ALIGNED copy, or null. */
@@ -107,6 +114,10 @@ public final class WitnessAlarm {
                 missing.remove(k);
             }
         }
+        if (everyFollower) {
+            missing.clear();
+            missing.add(ProducerKind.FOLLOWER);
+        }
         if (sinceNs < 0) {
             sinceNs = nowNs;
         }
@@ -119,7 +130,8 @@ public final class WitnessAlarm {
         if (lastLineNs < 0 || nowNs - lastLineNs >= windowNs) {
             lastLineNs = nowNs;
             line = "no two-producer anchor for " + TimeUnit.NANOSECONDS.toMinutes(nowNs - sinceNs) + " min: newest"
-                    + " ALIGNED at P=" + position + " has producers " + producers + "; missing kind " + kinds(missing);
+                    + " ALIGNED at P=" + position + " has producers " + producers + (everyFollower ? "; a second follower's image is missing"
+                    : "; missing kind " + kinds(missing));
         }
         return new Result(true, line, position, producers, missing);
     }

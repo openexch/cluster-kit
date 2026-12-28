@@ -182,9 +182,32 @@ positions plus the pins: the floor's anchor and margin shadows, every
 restorable VERIFIED shadow between them, the newest VERIFIED shadow, and the
 restore base, which is the newest VERIFIED position at or below `P_cm` and the
 one below it, witnessed or not. The base stays pinned while the floor has no
-anchor (after a restart, or with one producer). The pins are at most three
-positions, so retention keeps at most `SHADOW_RETAIN_N` + 3 positions. It
-never purges CONFLICT, FOREIGN, CORRUPT, HEADER_INVALID, TRAILER_MISMATCH,
+anchor (after a restart, or with one producer). These pins are at most three
+positions.
+
+A member also pins for a former leader that returns
+(`ShadowRetention.returningMember`). A leader holds no shadow and purges its log
+behind the ones its peers hold, so an old leader that starts again needs one
+from a peer at or below its own newest snapshot, however many snapshots were
+taken meanwhile. The last snapshot it took as leader is at or below the base
+position of the term that replaced it, and every member has the bases in its
+`RecordingLog`. For each term, the newest VERIFIED position at or below its base
+and the one before stay until the local log is purged past the base of the next
+term; those of the newest term always stay. They outlive the term's own base
+because an old leader that goes on as a follower holds no image before the first
+pair of the new term is verified, and the log kept for it then starts above that
+base. An unreadable `RecordingLog` or log start purges nothing in that pass.
+
+`shadow_returning_pins` counts the positions only this pin keeps. With `E`
+elections and `S` verified positions in the held log there are at most
+`min(2 x (E + 1), S + 4)`: two positions without any election in the log, and
+elections without a snapshot between them share their images. Below the start of
+the log there are at most four: two for the newest term that began there, two for
+the first term after it. A position holds one copy per producer, each at most
+`SHADOW_PRODUCER_BUFFER_MB`. Above 6 positions a CRITICAL line says that many
+elections and a held log keep them.
+
+Retention never purges CONFLICT, FOREIGN, CORRUPT, HEADER_INVALID, TRAILER_MISMATCH,
 TRAILER_VERSION_UNSUPPORTED, ALIAS_*, SCAN_ERROR, ACTIVE, TOO_SHORT or
 NO_TRAILER copies; those are counted `shadow_retention_skipped_non_usable` and
 removing them is an operator action (`force` plus a reason).
@@ -220,7 +243,8 @@ recording session closes, so a copy the catalog still lists as ACTIVE is
 unknown: it is read again next pass, like SCAN_ERROR, never refused for its
 content. Only a stopped, complete copy is classified by the local catalog and
 verified by the deep read. A copy that reaches its bound (`SHADOW_PULL_TIMEOUT_MS`
-or the startup deadline) before it was judged is a TIMEOUT.
+or the startup deadline, each plus the time its size needs at 16 MiB/s) before
+it was judged is a TIMEOUT.
 
 | Class | Action |
 |---|---|
@@ -262,8 +286,9 @@ bounded caller, such as a member's restore that scans before and after its
 startup pull.
 
 Settings: `SHADOW_PULL_PERIOD_MS` 5000 (500..3 600 000),
-`SHADOW_PULL_STARTUP_WAIT_MS` 60 000 (1000..86 400 000, the one bound of a
-startup pull), `SHADOW_PULL_TIMEOUT_MS` 120 000 (1000..86 400 000),
+`SHADOW_PULL_STARTUP_WAIT_MS` 60 000 (1000..86 400 000, the bound for
+finding and starting a copy; a copy on its way gets the time its size needs),
+`SHADOW_PULL_TIMEOUT_MS` 120 000 (1000..86 400 000),
 `SHADOW_PULL_RETRY_BACKOFF_MS` 5000 (100..3 600 000, doubling to 8x, reset on
 success), `SHADOW_PULL_MAX_INFLIGHT` 1 (1..3; sources per node x inflight <= 3
 per source), `SHADOW_PULL_REPLICATION_ENDPOINT` and
@@ -325,7 +350,9 @@ restore then has only SKIP, which needs its money journal to reach the
 shadow's journal seq; when the journal is behind, the restore halts with the
 FATAL text (it never replays the purged log). Bring it back as a wiped member:
 restore its cluster and archive directories from a peer (the runbook line of
-the halt text), or wipe and reseed it; do not lower the snapshot with
+the halt text), or wipe and reseed it, and set aside
+(rename, never delete) any journal folder that the engine keeps outside these
+directories; do not lower the snapshot with
 `invalidate-latest-snapshot`, its log below the purge is gone. Counters: `shadow_leader_remote_floor_position`,
 `shadow_leader_remote_holders`, `shadow_leader_remote_floor_applied_total`,
 `shadow_leader_remote_listings_total`,
@@ -361,22 +388,25 @@ is the primary source and it produces at the next P_cm without an election.
 Designation decides only whether this node writes a copy of its own image into
 its own archive; no replicated value reads it.
 
+With `SHADOW_PRODUCER=every-follower` there is no designation: each follower
+writes at each P_cm, and the two followers of a three-member cluster are the two
+producers. No replica is needed; while one of the followers is down there is no
+pair. Every other rule below is the same.
+
 The image is serialized inside the member's own `onTakeSnapshot`, after the
 stub was offered, at exactly P_cm; the self-check, offer, recording and
 registration run on the writer thread with its own archive client. Producer
 identity is `F<memberId>`. The writer is armed once per process after the
 ADOPT: the seq over header-bearing copies and header-less TOO_SHORT aliases of
 this producer, the position over its usable copies only. `CrashedWriteSweep`
-purges this producer's crashed writes from before this process through
+purges this producer's crashed writes through
 `ShadowRetention.purge` (`shadow_crashed_writes_purged_total`).
 
 Every false guard leg is a counted skip (`shadow_producer_skipped_total{reason}`),
 never a fault: `not_shadow_mode`, `full_image`, `producer_none`, `skip_window`,
 `not_ready`, `leader`, `leader_unknown`, `leader_mismatch`, `not_designated`,
-`unarmed`, `busy`, `liveness_bound` (the last serialize above half the client
-liveness timeout), `window_budget` (`ProducerWindowGuard`: the serialize would
-fill more than `SHADOW_PRODUCER_WINDOW_BUDGET_PCT` of the log receiver window
-at the recent ingress rate), `capacity` (the image does not fit
+`unarmed`, `busy`, `window_budget` (`ProducerWindowGuard`: the serialize would
+fill too much of the log receiver window at the recent ingress rate, see below), `capacity` (the image does not fit
 `SHADOW_PRODUCER_BUFFER_MB`; caught inside the shadow branch, the callback
 returns normally). A write in flight when the node becomes LEADER is aborted
 and its partial recording purged. On an external driver a driver loss halts
@@ -384,14 +414,141 @@ the member (exit 1) after the client driver timeout; a write the writer
 finishes over IPC before that timeout is a normal complete copy.
 
 Settings (`ShadowProducerSettings`, one parser; refusal text without a host
-prefix): `SHADOW_PRODUCER` designated-follower | none (none logs CRITICAL: the
+prefix): `SHADOW_PRODUCER` designated-follower | every-follower | none (none logs CRITICAL: the
 two-producer anchor depends on other producers), `SHADOW_TERM_LENGTH` 4m
 (64k..16m, power of two), `SHADOW_PRODUCER_BUFFER_MB` 512 (1..2047),
 `SHADOW_WRITE_CONNECT_TIMEOUT_MS` 10000, `SHADOW_WRITE_OFFER_TIMEOUT_MS` 30000,
 `SHADOW_WRITE_RECORD_TIMEOUT_MS` 60000 (each 1..86 400 000),
-`SHADOW_PRODUCER_WINDOW_BUDGET_PCT` 50 (1..100),
-`SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS` 1000 (1..600 000),
+`SHADOW_PRODUCER_WINDOW_BUDGET_PCT` 50 (1..100; designated-follower only),
+`SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS` 0 (0..600 000; 0: from the size of the
+state),
 `SHADOW_PRODUCER_RATE_WINDOW_MS` 10000 (1000..3 600 000).
+
+After a start a member first reads back the images it holds, one per
+`SHADOW_DEEP_READ_PACE_MS`, and writes none before that is done
+(`shadow_producer_armed` 0, skip reason `unarmed`). With one producer started
+less than that ago, the next snapshot has no pair.
+
+### An image that outlasts the log window
+
+While a follower serializes, it takes nothing from its log window. As long as the
+log of that time fits the window, nothing is lost and no commit waits. Above it
+the follower drops log that nobody sends again: it leaves the log and catches up
+from the leader's archive, and commits wait when too few others are left. So an
+image is skipped (`window_budget`) when it would fill too much of the window at
+the rate of the last `SHADOW_PRODUCER_RATE_WINDOW_MS`: more than
+`SHADOW_PRODUCER_WINDOW_BUDGET_PCT` of it with
+`SHADOW_PRODUCER=designated-follower`, more than 90 % of it with
+`every-follower`, where the budget setting has no effect. The time it takes is the last one measured in
+this process, scaled to the size of the newest image the member holds, or
+of the newest snapshot when that is a full one and newer; before the first, that
+size at 200 MB/s. A size nobody knows counts as the size of the image buffer.
+A slow encoding is reported in a WARNING line.
+
+Reading and writing an image never costs the member its Aeron client: the work
+serves it on the way (`LongWork`). The limits on reading, copying and recording
+an image are the configured time plus the time its bytes need at 16 MiB/s
+(`ImageTime`).
+
+Beside a full snapshot the image is a copy of bytes at hand, and the member stood
+still for their encoding already. That copy is always taken, and the time of the
+encoding is what the next image is judged by.
+
+Without an image the log is never cut. `OverdueImageRule` bounds that with
+`SHADOW_PRODUCER=designated-follower`:
+
+- A measured time longer than at 200 MB/s puts off one image and is then dropped, so one
+  slow image never stops the next ones.
+- After 2 skips in a row the third is taken. When it fits 90 % of the window,
+  that is so whoever is away. A size nobody knows is judged in the same way.
+- One above 90 % is not taken while another member is away or more than one
+  window behind: the majority would hang on the follower that stands still. The follower asks the other
+  members' archives itself (every 10 seconds, only after a skip); an answer older
+  than 30 seconds, or none, counts as away.
+- If that lasts, every third image is taken all the same from 70 % used of the
+  volume of the member's cluster directory on.
+
+With `SHADOW_PRODUCER=every-follower` each follower takes its image at every
+snapshot while it fits 90 % of the window; each decides alone. One above that is
+never taken beside a stub, because both followers would stand still at once.
+After three snapshots without a pair `FullImageFallback` writes full ones, and
+the copy beside each measures the encoding again. A measured time is kept until
+then. When the encoding stays above 90 %, the members alternate between full
+snapshots and three stubs without a pair, by the fallback's own rule for a
+return. An engine in this mode must wire `FullImageFallback`: without it a
+CRITICAL line comes at the first snapshot and `shadow_producer_fallback_missing`
+reads 1, because nothing then bounds the log.
+
+`shadow_producer_overdue_fitting_taken_total` counts those that fit the window,
+`shadow_producer_overdue_taken_total` and
+`shadow_producer_overdue_taken_disk_total` the others. Whether images arrive:
+`shadow_snapshots_without_pair` (snapshots after the newest one with a verified
+pair; -1 on the leader), `shadow_log_growth_bytes_per_second`,
+`shadow_disk_free_bytes` and `shadow_disk_full_seconds` (free bytes over the
+growth, as if nothing were cut). From 5 snapshots on, and every 5 more, a
+follower prints a CRITICAL line with these numbers.
+
+### The memory of the image buffer
+
+A member that writes images takes `SHADOW_PRODUCER_BUFFER_MB` of direct memory
+at the first wake after its genesis. `MemberShadowBoot.settings` refuses the
+start when the JVM's limit (`-XX:MaxDirectMemorySize`, else the heap's limit)
+less what is taken already does not hold it, and names both sizes; a replica
+refuses `REPLICA_SHADOW_BUFFER_MB` in the same way. When the memory went to
+something else after the start, the member writes no images but goes on purging
+and reading images back: `/health` says so through
+`SnapshotLogPruner.healthProblem()`, `shadow_housekeeping_failures_total` counts
+every wake without the buffer, `shadow_producer_armed` stays 0, and it is tried
+again, every 10 minutes at most while the memory looks short (each try is a full
+garbage collection).
+`shadow_producer_serialize_bytes_last` (-1: none yet) against
+`shadow_producer_buffer_bytes` shows how full the buffer was.
+
+### Full images while no pair arrives
+
+`FullImageFallback` is for an engine that prefers a pause at each snapshot to a
+log that grows while one producer is down. An engine that does not call it
+writes stubs only, and its log grows until a pair arrives.
+
+The service asks `onSnapshot` before each snapshot. When none of the member's
+last 3 snapshots has a witnessed image, it writes full images, and the producer
+writes its shadow beside each (otherwise no pair could form again). It returns
+to stubs when the snapshot just before had a witnessed image 2 times in a row;
+an older pair does not count, because the full image after it may have freed the
+log it needs. A member that needs full images again within 10 snapshots of a
+return must see twice as many pairs, up to 8. Inside a skip window the snapshot
+is always a stub.
+
+While two images of one position disagree, no member changes to full images, and
+a member that already writes them keeps its log (`CONFLICT_HOLD`): the log shows
+which image is right. A leader holds no shadows and does not see a conflict of
+its followers; its followers keep their logs.
+
+Each snapshot in this state logs one CRITICAL line, `<engine> member <id> writes
+full snapshots, because no second verified image has arrived since <time>. ...
+Check member <id>.`, and `snapshot_full_fallback` reads 1
+(`snapshot_full_fallback_total`, `snapshot_full_fallback_pairs_needed`). The
+state is per member and not persisted.
+
+**After a start.** The engine calls `startedFrom(FULL | STUB | NOTHING)` once,
+after the restore and before the first snapshot; without it the first snapshot
+is refused with an exception. After `FULL` the member writes full images from
+the first snapshot on and returns to stubs by the rule above: the log below that
+snapshot may be gone, and a stub that finds no image would leave the member with
+nothing to start from. That is a normal start: one notice line, no CRITICAL one,
+and `snapshot_full_fallback` reads 1 meanwhile. When 3 snapshots pass without a
+pair the CRITICAL lines begin, as after any other start. After `STUB` or
+`NOTHING` it starts with stubs.
+
+**Snapshots closer together than a pair needs.** A pair is known to every member
+only after both followers have read the image back and the leader has asked their
+archives: about 10 seconds with the defaults, more with a large state. Two
+snapshots in a row change nothing. After three whose pairs are not known yet the
+members write full images although every follower is healthy, and return to stubs
+at the normal pace. So keep `SNAPSHOT_INTERVAL_MINUTES` and the time in which the
+log grows by `SNAPSHOT_LOG_BYTES` well above that. In the metrics it is
+`snapshot_full_fallback` 1 while `shadow_snapshots_without_pair` falls back to 0
+between the snapshots.
 
 ### The floor-side witness alarm
 
@@ -399,7 +556,8 @@ two-producer anchor depends on other producers), `SHADOW_TERM_LENGTH` 4m
 `two-producers`: when the newest VERIFIED position holding an ALIGNED copy has
 fewer than two witnesses for longer than the host's window, one CRITICAL line
 per window, `no two-producer anchor for <n> min: newest ALIGNED at P=<p> has
-producers [<list>]; missing kind <R (replica)|F (designated follower)>`, and
+producers [<list>]; missing kind <R (replica)|F (designated follower)>` (with
+`every-follower`: `; a second follower's image is missing`), and
 `shadow_floor_witness_missing{kind}` reads 1 while it holds. The first
 evaluation with two producers clears it (`two-producer anchor restored: ...`).
 A leader's catalog is frozen (it neither pulls nor produces), so a leader does
@@ -412,6 +570,11 @@ not evaluate; leading resets the alarm. Readiness never reads it.
 - A RECORD_TIMEOUT before the trailer leaves `producerSeq` and
   `lastWrittenPosition` unchanged, so a retry at the same `P_s` reuses the seq.
   The position is the same, so the copies group together.
+- The archive session ends inside a write: that write fails. Before the trailer
+  its recording is a half image (NO_TRAILER, never used) and the crashed-write
+  sweep removes it; after the trailer it may be a whole image, so its position
+  counts as written. Its seq is never used again. With its next session the
+  writer stops the recording subscription that write left open, by its alias.
 - An `ArchiveException` from `stopRecording` after a fully recorded trailer
   goes through the abort cleanup and PURGES the complete recording. That loses
   a write but never produces a wrong one, and a retry is possible.

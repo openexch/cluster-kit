@@ -55,13 +55,23 @@ public final class StagingArchive implements AutoCloseable {
     /** Segment size matches the live core archive, so purge arithmetic agrees. */
     private static final int SEGMENT_FILE_LENGTH = 64 * 1024 * 1024;
 
+    /**
+     * The term of an archive's local control channel. A client's session takes two logs of three terms each in the
+     * driver's directory, which is memory, so the term is short: an eighth of it holds the longest message with room.
+     * It also says how long a client may leave the archive's line a second unread ({@link ArchiveSessions}): half the
+     * term, about 34 minutes.
+     */
+    public static final int LOCAL_CONTROL_TERM_LENGTH = 256 * 1024;
+    public static final String LOCAL_CONTROL_CHANNEL = "aeron:ipc?term-length=" + LOCAL_CONTROL_TERM_LENGTH;
+
     private static final long REPLICATION_TIMEOUT_NS = TimeUnit.MINUTES.toNanos(10);
 
     /** Recordings fetched per listRecordings call while sweeping. */
     private static final int LIST_BATCH = 100;
 
     private final ArchivingMediaDriver mediaDriver;
-    private final AeronArchive archive;
+    private final AeronArchive.Context client;
+    private AeronArchive archive;
     private final File archiveDir;
     /** Holds the archive lock for as long as this staging archive is open. */
     private final ArchiveBoot.TailReport boot;
@@ -78,10 +88,11 @@ public final class StagingArchive implements AutoCloseable {
      */
     private final ReplicationOutcome outcome;
 
-    private StagingArchive(final ArchivingMediaDriver mediaDriver, final AeronArchive archive,
-                           final File archiveDir, final ReplicationOutcome outcome,
+    private StagingArchive(final ArchivingMediaDriver mediaDriver, final AeronArchive.Context client,
+                           final AeronArchive archive, final File archiveDir, final ReplicationOutcome outcome,
                            final ArchiveBoot.TailReport boot) {
         this.mediaDriver = mediaDriver;
+        this.client = client;
         this.archive = archive;
         this.archiveDir = archiveDir;
         this.outcome = outcome;
@@ -149,7 +160,7 @@ public final class StagingArchive implements AutoCloseable {
                 .aeronDirectoryName(aeronDir.getAbsolutePath())
                 .archiveDir(archiveDir)
                 .controlChannel(control)
-                .localControlChannel("aeron:ipc?term-length=16m")
+                .localControlChannel(LOCAL_CONTROL_CHANNEL)
                 // Where the SOURCE archive sends the replayed data. Ephemeral
                 // port: nothing dials us, we dial out and tell them where to reply.
                 .replicationChannel("aeron:udp?endpoint=localhost:0")
@@ -170,7 +181,7 @@ public final class StagingArchive implements AutoCloseable {
         try {
             mediaDriver = ArchivingMediaDriver.launch(driverContext, archiveContext);
             boot.verifyAfterLaunch(archiveContext, durability.archiveLevel(ArchiveRole.STAGING));
-            archive = AeronArchive.connect(new AeronArchive.Context()
+            final AeronArchive.Context client = new AeronArchive.Context()
                     .controlRequestChannel(archiveContext.localControlChannel())
                     .controlResponseChannel(archiveContext.localControlChannel())
                     .aeronDirectoryName(aeronDir.getAbsolutePath())
@@ -178,8 +189,9 @@ public final class StagingArchive implements AutoCloseable {
                     // before there is somebody to receive it.
                     .recordingSignalConsumer((controlSessionId, correlationId, recordingId,
                                               subscriptionId, position, signal) ->
-                            outcome.onSignal(correlationId, recordingId, position, signal)));
-            return new StagingArchive(mediaDriver, archive, archiveDir, outcome, boot);
+                            outcome.onSignal(correlationId, recordingId, position, signal));
+            archive = AeronArchive.connect(client.clone());
+            return new StagingArchive(mediaDriver, client, archive, archiveDir, outcome, boot);
         } catch (final RuntimeException e) {
             CloseHelper.quietClose(archive);
             CloseHelper.quietClose(mediaDriver);
@@ -188,7 +200,13 @@ public final class StagingArchive implements AutoCloseable {
         }
     }
 
+    /** The client of this archive; a new one when its session ended while a long copy of files asked it nothing. */
     public AeronArchive archive() {
+        if (!ArchiveSessions.read(archive)) {
+            CloseHelper.quietClose(archive);
+            archive = AeronArchive.connect(client.clone());
+            ArchiveSessions.reopened();
+        }
         return archive;
     }
 
@@ -223,7 +241,7 @@ public final class StagingArchive implements AutoCloseable {
         // returns here, so this is the only reliable way to tell THIS replication's
         // completion from the previous one's. Matching on the destination recording
         // id instead would conflate two copies into the same archive.
-        final long replicationId = archive.replicate(srcRecordingId,
+        final long replicationId = archive().replicate(srcRecordingId,
                 AeronArchive.Configuration.CONTROL_STREAM_ID_DEFAULT, srcControlChannel, params);
         outcome.await(replicationId, dstRecordingId);
 
@@ -256,7 +274,7 @@ public final class StagingArchive implements AutoCloseable {
      */
     public long purgeBelow(final long recordingId, final long position) {
         final long[] descriptor = new long[3]; // startPosition, segmentFileLength, termBufferLength
-        final int found = archive.listRecording(recordingId,
+        final int found = archive().listRecording(recordingId,
                 (controlSessionId, correlationId, id, startTimestamp, stopTimestamp,
                  startPosition, stopPosition, initialTermId, segmentFileLength, termBufferLength,
                  mtuLength, sessionId, streamId, strippedChannel, originalChannel, sourceIdentity) -> {
@@ -273,7 +291,7 @@ public final class StagingArchive implements AutoCloseable {
         if (newStart <= descriptor[0]) {
             return 0;
         }
-        return archive.purgeSegments(recordingId, newStart);
+        return archive().purgeSegments(recordingId, newStart);
     }
 
     /**
@@ -295,7 +313,7 @@ public final class StagingArchive implements AutoCloseable {
      * @return count of segment files deleted
      */
     public long purgeRecording(final long recordingId) {
-        return archive.purgeRecording(recordingId);
+        return archive().purgeRecording(recordingId);
     }
 
     /**
@@ -326,7 +344,7 @@ public final class StagingArchive implements AutoCloseable {
         while (true) {
             final int before = found.size();
             final long start = from;
-            final int count = archive.listRecordings(start, LIST_BATCH,
+            final int count = archive().listRecordings(start, LIST_BATCH,
                     (controlSessionId, correlationId, id, startTimestamp, stopTimestamp,
                      startPosition, stopPosition, initialTermId, segmentFileLength,
                      termBufferLength, mtuLength, sessionId, streamId, strippedChannel,
@@ -342,7 +360,7 @@ public final class StagingArchive implements AutoCloseable {
             if (id == keepRecordingId) {
                 continue;
             }
-            archive.purgeRecording(id);
+            archive().purgeRecording(id);
             deleted.add(id);
         }
         return deleted;
@@ -364,7 +382,7 @@ public final class StagingArchive implements AutoCloseable {
     /** Descriptor of a local recording, or null if the catalog has no valid entry for it. */
     public Descriptor describe(final long recordingId) {
         final Descriptor[] found = {null};
-        archive.listRecording(recordingId,
+        archive().listRecording(recordingId,
                 (controlSessionId, correlationId, id, startTimestamp, stopTimestamp,
                  startPosition, stopPosition, initialTermId, segmentFileLength, termBufferLength,
                  mtuLength, sessionId, streamId, strippedChannel, originalChannel, sourceIdentity) ->
@@ -377,7 +395,7 @@ public final class StagingArchive implements AutoCloseable {
     /** Stop position of a local recording, or -1 if it does not exist. */
     public long stopPosition(final long recordingId) {
         final long[] stop = {-1};
-        archive.listRecording(recordingId,
+        archive().listRecording(recordingId,
                 (controlSessionId, correlationId, id, startTimestamp, stopTimestamp,
                  startPosition, stopPosition, initialTermId, segmentFileLength, termBufferLength,
                  mtuLength, sessionId, streamId, strippedChannel, originalChannel, sourceIdentity) ->

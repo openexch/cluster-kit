@@ -79,6 +79,12 @@ public final class PrunerSeams {
         return pruner;
     }
 
+    /** How often {@code pruner} wakes, and the bound of its re-check. */
+    public static SnapshotLogPruner paces(final SnapshotLogPruner pruner, final long pollIntervalMs,
+                                          final long recheckMaxMs) {
+        return pruner.pollIntervalMs(pollIntervalMs).recheckMaxMs(recheckMaxMs);
+    }
+
     /**
      * Gives {@code pruner} a retention floor that cannot be worked out and whose member wait has already passed:
      * the retention floor answers "no constraint" from the first pass on.
@@ -86,6 +92,45 @@ public final class PrunerSeams {
     public static SnapshotLogPruner retentionFloorGivenUp(final SnapshotLogPruner pruner) {
         return pruner.membersQuery(timeoutMs -> null, () -> true, ArchiveCredentialsRig.PEER.archiveSupplier())
             .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, 1, 1);
+    }
+
+    /**
+     * Makes {@code pruner} the LEADER (member 0) of a cluster whose member 1 is alive at {@code laggingPosition}: the
+     * retention floor holds the log for it, for the member wait of {@link TestSettings}.
+     */
+    public static SnapshotLogPruner leaderOfALaggingMember(final SnapshotLogPruner pruner, final long ownPosition,
+                                                           final long laggingPosition, final boolean heard) {
+        final long nowNs = 1_000_000_000L;
+        final long appendedNs = heard ? nowNs : 0; // 0: this leader has not heard from it in this term
+        return pruner.membersQuery(timeoutMs -> new ClusterMemberPositions.Snapshot(nowNs, 0, 0,
+                List.of(new ClusterMemberPositions.Member(0, ownPosition, nowNs, null),
+                    new ClusterMemberPositions.Member(1, laggingPosition, appendedNs, null))), () -> true,
+                ArchiveCredentialsRig.PEER.archiveSupplier())
+            .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, TestSettings.RETENTION_MEMBER_WAIT_MS,
+                TestSettings.RETENTION_MEMBER_WAIT_BYTES);
+    }
+
+    /** Stops {@code pruner} and waits for its thread, whose archive client must not outlive the test's media driver. */
+    public static void stopped(final SnapshotLogPruner pruner) {
+        final Thread thread = pruner.thread;
+        pruner.stop();
+        if (thread != null) {
+            try {
+                thread.join(20_000);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** The negative control of the hold's limit: the hold has no end while {@code off}. */
+    public static void holdLimitOff(final boolean off) {
+        OffBoxWatermark.limitOffForTest = off;
+    }
+
+    /** What {@code pruner} says about its health when its last wake is {@code ageMs} old. */
+    public static String healthAt(final SnapshotLogPruner pruner, final long ageMs) {
+        return pruner.healthProblem(ageMs);
     }
 
     /** Runs the watermark tool; fails the test on any exit but 0. */

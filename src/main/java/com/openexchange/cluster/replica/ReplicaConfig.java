@@ -1198,6 +1198,11 @@ public final class ReplicaConfig {
                 throw refused("REPLICA_SHADOW_BUFFER_MB", "=" + shadowBufferMb + " out of range [16,"
                         + MAX_SHADOW_BUFFER_MB + "] (H14: one image buffer is int-sized)");
             }
+            final String tooLarge = com.openexchange.cluster.DirectMemory.refusal("REPLICA_SHADOW_BUFFER_MB="
+                    + shadowBufferMb, shadowBufferMb * 1024L * 1024L);
+            if (tooLarge != null) {
+                throw new IllegalArgumentException(tooLarge);
+            }
             if (retrievedSetsKeep < 1) {
                 throw refused("REPLICA_RETRIEVED_SETS_KEEP", "must be >= 1: " + retrievedSetsKeep);
             }

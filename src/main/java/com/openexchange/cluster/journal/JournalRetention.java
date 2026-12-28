@@ -53,7 +53,8 @@ import java.util.function.Consumer;
  *       <td>hold</td></tr>
  *   <tr><td>the member's own journal tail cannot be read</td><td>TAIL_UNKNOWN</td><td>hold</td></tr>
  *   <tr><td>a reader's bound is above the member's own tail</td><td>AHEAD</td><td>hold</td></tr>
- *   <tr><td>the off-box watermark is required and not VALID</td><td>OFFBOX_HOLD</td><td>hold</td></tr>
+ *   <tr><td>the off-box watermark is required and not VALID, and the hold is below its limit
+ *       ({@link OffBoxWatermark#MAX_HOLD_BYTES_ENV})</td><td>OFFBOX_HOLD</td><td>hold</td></tr>
  *   <tr><td>otherwise</td><td>VALID</td><td>{@code safeSeq} = the minimum over the readers of
  *       {@code max(applied, released)}, and of {@code applied} alone for a release-forbidden reader</td></tr>
  * </table>
@@ -771,12 +772,12 @@ public final class JournalRetention {
         long logFloor = OffBoxWatermark.NO_CONSTRAINT;
         if (offBox != null && offBox.mode() == OffBoxWatermark.Mode.REQUIRED) {
             final OffBoxWatermark.Evaluation e = offBox.evaluation();
-            if (e == null || e.state != OffBoxWatermark.State.VALID) {
+            if (e == null || (e.state != OffBoxWatermark.State.VALID && !e.limited())) {
                 return Evaluation.hold(mode, State.OFFBOX_HOLD, null, "the off-box watermark is "
                     + (e == null ? "not evaluated" : e.state + (e.detail == null ? "" : ": " + e.detail)) + " ("
                     + OffBoxWatermark.MODE_ENV + "=required holds the journal)");
             }
-            logFloor = e.floor;
+            logFloor = e.boundedFloor();
         }
         return new Evaluation(mode, State.VALID, null, null, safeSeq, logFloor);
     }

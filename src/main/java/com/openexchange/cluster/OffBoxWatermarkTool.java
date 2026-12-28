@@ -18,8 +18,12 @@ import java.util.function.LongSupplier;
  *         --log-position-bytes P --source NAME [--allow-lower]
  * release --cluster-dir DIR --genesis-id G --up-to-log-position-bytes P --reason TEXT
  * show    --cluster-dir DIR
+ * gaps    --cluster-dir DIR
  * clear   --cluster-dir DIR --genesis-id G
  * </pre>
+ *
+ * <p>{@code gaps} prints what the member recorded of log it purged at the limit of the hold without an off-box copy
+ * ({@link OffBoxGaps}).</p>
  *
  * <p>Every value is a named flag with its unit in the name. A positional argument, an unknown flag, a missing flag
  * or a repeated flag is a usage error. Exit codes: 0 done, 64 usage, 65 refused input, 1 I/O failure.</p>
@@ -37,6 +41,7 @@ public final class OffBoxWatermarkTool {
         "          --log-position-bytes <p> --source <name> [--allow-lower]",
         "  release --cluster-dir <dir> --genesis-id <g> --up-to-log-position-bytes <p> --reason <text>",
         "  show    --cluster-dir <dir>",
+        "  gaps    --cluster-dir <dir>",
         "  clear   --cluster-dir <dir> --genesis-id <g>",
         "Exit codes: 0 done, 64 usage, 65 refused input, 1 I/O failure.");
 
@@ -84,6 +89,8 @@ public final class OffBoxWatermarkTool {
                         clock);
                 case "show":
                     return show(flags(args, Set.of(CLUSTER_DIR), Set.of()), out, err);
+                case "gaps":
+                    return gaps(flags(args, Set.of(CLUSTER_DIR), Set.of()), out, err);
                 case "clear":
                     return clear(flags(args, Set.of(CLUSTER_DIR, GENESIS_ID), Set.of()), out);
                 default:
@@ -245,6 +252,23 @@ public final class OffBoxWatermarkTool {
             return EXIT_REFUSED;
         }
         out.print(new String(read.record.encode(), java.nio.charset.StandardCharsets.US_ASCII));
+        return EXIT_OK;
+    }
+
+    /** The gaps the member recorded: log it purged at the limit of the hold without an off-box copy. */
+    private static int gaps(final Map<String, String> flags, final PrintStream out, final PrintStream err)
+        throws IOException {
+        final File dir = clusterDir(flags);
+        final OffBoxGaps.Read read = OffBoxGaps.read(dir);
+        if (read.invalid() != null) {
+            err.println("[OFFBOX] refused: the file at " + OffBoxGaps.file(dir) + " is invalid: " + read.invalid());
+            return EXIT_REFUSED;
+        }
+        if (read.gaps().isEmpty()) {
+            out.println("[OFFBOX] no gap recorded at " + OffBoxGaps.file(dir));
+            return EXIT_OK;
+        }
+        out.print(OffBoxGaps.text(read.gaps()));
         return EXIT_OK;
     }
 

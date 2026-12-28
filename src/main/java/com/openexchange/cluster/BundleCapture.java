@@ -530,7 +530,8 @@ public final class BundleCapture {
         if (d == null) {
             throw new IllegalStateException("[BUNDLE] no catalog entry for staged snapshot recording " + recordingId);
         }
-        return StubPeek.peek(staging.archive().context().aeron(), staging.archive(), SystemNanoClock.INSTANCE,
+        final AeronArchive archive = staging.archive();
+        return StubPeek.peek(archive.context().aeron(), archive, SystemNanoClock.INSTANCE,
                 recordingId, d.startPosition(), d.stopPosition(), SystemNanoClock.INSTANCE.nanoTime()
                         + PEEK_TIMEOUT_NS);
     }

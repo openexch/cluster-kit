@@ -162,7 +162,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private final ReplicaConfig cfg;
     private final ReplicaEngine binding;
     private final Aeron aeron;
-    private final AeronArchive archive;
+    private volatile AeronArchive archive;
+    private long archiveReadNs;
     private final AeronArchive.Context writerArchiveContext;
     private final BackupEvents events;
     private final ReplicaReadiness readiness;
@@ -196,7 +197,6 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private volatile long restoredPosition = -1;
     private volatile long shadowsRefused;
     private volatile long appliedClusterTime = -1;
-    private volatile long firstProducerSeq = -1;
     /** The genesis of the local usable shadows at bootstrap (the geneses rule leaves at most one), 0 when there are none. */
     private volatile long localShadowGenesis;
     /** The moved-aside dir name a decided re-bootstrap asks the process close for, null when none. */
@@ -321,18 +321,18 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
             @Override
             public List<Long> candidates() {
-                return ClusterIdentityCheck.candidates(archive, cfg.snapshotStreamIds());
+                return ClusterIdentityCheck.candidates(ReplicaFollower.this.archive, cfg.snapshotStreamIds());
             }
 
             @Override
             public ClusterIdentityCheck.Markers markers(final long recordingId) {
-                return ClusterIdentityCheck.markers(aeron, archive, clock, recordingId,
+                return ClusterIdentityCheck.markers(aeron, ReplicaFollower.this.archive, clock, recordingId,
                         clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs));
             }
 
             @Override
             public long genesisOf(final long recordingId) {
-                return ClusterIdentityCheck.genesisOf(aeron, archive, clock, recordingId,
+                return ClusterIdentityCheck.genesisOf(aeron, ReplicaFollower.this.archive, clock, recordingId,
                         clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs), binding, cfg.clusterId);
             }
         });
@@ -427,6 +427,28 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     }
 
     /**
+     * Once a second: while the log is followed nothing else uses this client. A replay outlives the session it was
+     * asked for on, so the one being read goes on, and the new client can stop it.
+     */
+    private void readArchiveSession() {
+        final long nowNs = clock.nanoTime();
+        if (nowNs - archiveReadNs < TimeUnit.SECONDS.toNanos(1)) {
+            return;
+        }
+        archiveReadNs = nowNs;
+        if (com.openexchange.cluster.ArchiveSessions.read(archive)) {
+            return;
+        }
+        CloseHelper.quietClose(archive);
+        try {
+            archive = AeronArchive.connect(writerArchiveContext.clone().aeron(aeron).ownsAeronClient(false));
+            com.openexchange.cluster.ArchiveSessions.reopened();
+        } catch (final RuntimeException failed) {
+            System.err.println("[REPLICA] no new session with the replica's archive; it is tried again: " + failed);
+        }
+    }
+
+    /**
      * The mismatch hold: nothing is applied or written; this thread only keeps its liveness tick so {@code /health}
      * reads the process as alive (it is: it serves its evidence) until the process is stopped.
      */
@@ -437,6 +459,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         System.err.println("[REPLICA] follower held at " + applied + ": " + fence.reason());
         while (running) {
             readiness.followerTick();
+            readArchiveSession();
             sleepQuietly(100);
         }
     }
@@ -759,6 +782,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         while (running) {
             logView.beginPass();
             readiness.followerTick();
+            readArchiveSession();
             final long l = currentLogRecordingId();
             if (l >= 0) {
                 final Recording r = describe(l);
@@ -820,7 +844,6 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 maxSeq = Math.max(maxSeq, e.alias().producerSeq());
             }
         }
-        firstProducerSeq = maxSeq + 1;
         final long bufferBytes = (long)cfg.shadowBufferMb * 1024 * 1024;
         imageBuffer = new ShadowImageBuffer(new UnsafeBuffer(ByteBuffer.allocateDirect(
                 (int)Math.min(Integer.MAX_VALUE, bufferBytes + ShadowImageBuffer.OVERHEAD))));
@@ -848,7 +871,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         // only a full replay from genesis is trusted at once; a restore is UNVERIFIED until the first
         // byte-equal ALIGNED compare with a member snapshot
         final Set<Integer> snapshotStreams = cfg.snapshotStreamIds();
-        trust = new AlignmentTrust(ClusterIdentityCheck.retrieved(aeron, archive, clock, logView,
+        trust = new AlignmentTrust(ClusterIdentityCheck.retrieved(aeron, () -> archive, clock, logView,
                 TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs), events::newestReportedServiceSnapshot,
                 () -> ClusterIdentityCheck.retrievalProgress(aeron.countersReader(), snapshotStreams), binding,
                 cfg.clusterId), clock, cfg.verifyWaitMs, cfg.engineId, cfg.clusterId, cfg.off);
@@ -876,6 +899,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 TimeUnit.MILLISECONDS.toNanos(cfg.writeOfferTimeoutMs),
                 TimeUnit.MILLISECONDS.toNanos(cfg.writeRecordTimeoutMs), maxSeq + 1, maxPos, shadowCounters,
                 ReplicaContexts.writerIdle(cfg));
+        writer.reconnect(() -> AeronArchive.connect(writerArchiveContext.clone().aeron(aeron).ownsAeronClient(false)));
         writerThread = new ShadowWriterThread(writer, policy, this::onWriterError, shadowCounters);
         writerThread.fenceLatch(() -> fence.reason() != null); // read by the writer thread before each write starts
         policy.attachWriter(ShadowTriggerPolicy.port(writerThread));
@@ -927,6 +951,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         while (running && fence.reason() == null) {
             logView.beginPass();
             readiness.followerTick();
+            readArchiveSession();
             int work = 0;
             clearNotTakenWhenTheStreakEnded();
             if (image == null && subscription == null) {
@@ -1538,6 +1563,11 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
     // ------------------------------------------------------------------------------------------------ close
 
+    /** The reader's and the writer's client of the replica's archive, for the tests. */
+    java.util.List<AeronArchive> archiveClients() {
+        return java.util.List.of(archive, writer.archive());
+    }
+
     /** Stops the reader thread, then the writer thread (aborting an in-flight write), then the clients. */
     @Override
     public void close() {
@@ -1553,7 +1583,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         if (t != null && t.isAlive()) {
             System.err.println("[REPLICA] reader thread did not stop within " + (cfg.loadTimeoutMs + 7_000) + " ms");
         }
-        CloseHelper.quietClose(writerArchive);
+        CloseHelper.quietCloseAll(writerArchive, writer == null ? null : writer.archive(), archive);
     }
 
     private static void joinQuietly(final Thread t, final long ms) {
@@ -1713,11 +1743,12 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     }
 
     /**
-     * The producer seq this process's writer starts at, -1 before bootstrap. Every copy of this producer with a lower
-     * seq predates this process (a TOO_SHORT or NO_TRAILER one is a crashed write nobody owns).
+     * The producer seq the writer uses next, -1 before bootstrap. Every copy of this producer with a lower seq is done
+     * with (a TOO_SHORT or NO_TRAILER one is a write that died, and nobody else removes it).
      */
-    public long firstProducerSeq() {
-        return firstProducerSeq;
+    public long nextProducerSeq() {
+        final ShadowWriter w = writer;
+        return w == null ? -1 : w.nextProducerSeq();
     }
 
     public long restoreAttempts() {

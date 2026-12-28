@@ -82,6 +82,12 @@ final class ShadowRig implements AutoCloseable {
                 ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off));
     }
 
+    ShadowWriter writer(final io.aeron.archive.client.AeronArchive client, final ShadowProducer p,
+                        final ShadowWriter.Faults faults) {
+        return new ShadowWriter(fixture.aeron(), client, p, new HashChainSelfCheck(), T, CLOCK, TIMEOUT_NS, TIMEOUT_NS,
+                TIMEOUT_NS, 1, -1, counters, faults, EnumSet.noneOf(NegativeControl.class));
+    }
+
     ShadowCatalog catalog() {
         return catalog(ShadowCatalog.DEFAULT_LIST_BATCH, Set.of());
     }
@@ -330,8 +336,12 @@ final class ShadowRig implements AutoCloseable {
     }
 
     int recordingSubscriptions() {
+        return recordingSubscriptions(fixture.archive());
+    }
+
+    int recordingSubscriptions(final AeronArchive archive) {
         final int[] n = {0};
-        fixture.archive().listRecordingSubscriptions(0, 1000, "", ShadowAlias.STREAM_ID, true,
+        archive.listRecordingSubscriptions(0, 1000, "", ShadowAlias.STREAM_ID, true,
                 (controlSessionId, correlationId, subscriptionId, streamId, strippedChannel) -> n[0]++);
         return n[0];
     }

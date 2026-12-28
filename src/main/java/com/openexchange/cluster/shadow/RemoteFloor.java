@@ -391,7 +391,8 @@ public final class RemoteFloor implements AutoCloseable {
                 System.out.println("[SHADOW-FLOOR] leader: source " + s.endpoint.text() + " answers its attestation"
                         + " listing again");
             }
-        } catch (final RuntimeException unreachable) {
+        } catch (final RuntimeException | Error unreachable) {
+            // an Error too: nothing starts this thread again, and without its listings a leader frees no log
             if (!running) {
                 return; // the close ended the listing: the loop closes the clients
             }

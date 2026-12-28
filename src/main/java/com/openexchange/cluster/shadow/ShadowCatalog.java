@@ -745,7 +745,8 @@ public final class ShadowCatalog {
         if (verdicts.abandoned(e.key().archiveId(), e.recordingId())) {
             return abandoned();
         }
-        final DeepRead.Outcome o = DeepRead.read(replay, e, null, clock.nanoTime() + replayTimeoutNs, counters,
+        final DeepRead.Outcome o = DeepRead.read(replay, e, null, clock.nanoTime()
+                + ImageTime.allowedNs(replayTimeoutNs, e.header().payloadLength()), counters,
                 off.contains(NegativeControl.IMAGE_LABEL_UNCHECKED));
         return record(verdicts, counters, e, o);
     }

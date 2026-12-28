@@ -71,7 +71,8 @@ public final class ShadowImageLoader {
             return new LoadResult(LoadResult.Kind.REFUSED_TOO_LARGE, null,
                     "payload " + h.payloadLength() + " bytes, buffer " + into.capacity(), -1);
         }
-        final DeepRead.Outcome o = DeepRead.read(replay, entry, into, clock.nanoTime() + readTimeoutNs, counters,
+        final DeepRead.Outcome o = DeepRead.read(replay, entry, into, clock.nanoTime()
+                + ImageTime.allowedNs(readTimeoutNs, h.payloadLength()), counters,
                 false);
         final ShadowCatalog.DeepResult r = ShadowCatalog.record(verdicts, counters, entry, o);
         final int imageLength = (int)h.payloadLength() - ShadowImageBlock.LENGTH;

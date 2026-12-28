@@ -18,7 +18,6 @@ import io.aeron.cluster.RecordingLog;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.NanoClock;
 
-import java.io.File;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -69,6 +68,8 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
     private final NanoClock clock;
     private final ReplicaFollower.Halt halt;
     private final RetrievedSetTrim trim;
+    /** Read at every pass, five times a second. */
+    private final com.openexchange.cluster.RecordingLogReader recordingLog;
 
     private volatile boolean running = true;
     private AeronArchive archive;
@@ -112,6 +113,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         this.clock = Objects.requireNonNull(clock, "clock");
         this.halt = Objects.requireNonNull(halt, "halt");
         this.trim = new RetrievedSetTrim(cfg.retrievedSetsKeep);
+        this.recordingLog = new com.openexchange.cluster.RecordingLogReader(cfg.clusterDir());
         this.crashedWrites = new CrashedWriteSweep(new ShadowProducer(cfg.clusterId, ProducerKind.REPLICA, cfg.slot),
                 "[REPLICA-HK]", System.out::println, shadowCounters);
     }
@@ -168,17 +170,17 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
             readiness.housekeepingTick();
             follower.holdTick();
             try {
+                if (archive != null && !com.openexchange.cluster.ArchiveSessions.read(archive)) {
+                    dropSession();
+                    com.openexchange.cluster.ArchiveSessions.reopened();
+                }
                 serveSuspectPurge();
                 pass();
             } catch (final RuntimeException failed) {
                 errorsTotal++;
                 System.err.println("[REPLICA-HK] housekeeping pass failed (archive client reconnected next pass): "
                         + failed);
-                CloseHelper.quietClose(retention);
-                retention = null;
-                housekeeping = null;
-                CloseHelper.quietClose(archive);
-                archive = null;
+                dropSession();
             } catch (final Error fatal) {
                 halt.fatal("FATAL replica: housekeeping thread failed: " + fatal);
                 return;
@@ -222,7 +224,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
 
     private void trimRetrievedSets() {
         final Set<Long> pinned = pinned();
-        final RetrievedSetTrim.Pass t = trim.apply(cfg.clusterDir(), archive,
+        final RetrievedSetTrim.Pass t = trim.apply(recordingLog, archive,
                 pinned != null && !cfg.off.contains(ReplicaNegativeControl.SET_TRIM_OFF),
                 pinned == null ? Set.of() : pinned);
         retrievedSets = t.setsPresent();
@@ -269,10 +271,10 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
     /**
      * A {@code kill -9} in the middle of a write leaves a TOO_SHORT or NO_TRAILER recording of this replica's producer
      * that no writer will clean up: the kit's {@link CrashedWriteSweep} (shared with the member producer) purges this
-     * producer's copies whose seq is below the seq this process's writer started at, through retention.
+     * producer's copies whose seq is below the one its writer uses next, through retention.
      */
     private void sweepCrashedWrites(final ShadowCatalog.Scan scan) {
-        crashedWrites.sweep(scan, follower.firstProducerSeq(), retention);
+        crashedWrites.sweep(scan, follower.nextProducerSeq(), retention);
     }
 
     /**
@@ -391,6 +393,14 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         }
     }
 
+    private void dropSession() {
+        CloseHelper.quietClose(retention);
+        retention = null;
+        housekeeping = null;
+        CloseHelper.quietClose(archive);
+        archive = null;
+    }
+
     /** A history fence asks for the suspect purge; served at the start of this thread's next pass. */
     @Override
     public ReplicaFence.Pending request(final long above, final String reason) {
@@ -481,7 +491,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         // the floor requests a pass when a VERIFIED shadow appears; the purge point is also bounded by the newest
         // retrieved member set, which the backup fetches at its NEXT query, so a pass also runs when a newer set
         // arrives (otherwise L would reach the floor one member snapshot late)
-        final TreeMap<Long, List<RecordingLog.Entry>> setsNow = RetrievedSetTrim.sets(cfg.clusterDir());
+        final TreeMap<Long, List<RecordingLog.Entry>> setsNow = RetrievedSetTrim.sets(recordingLog);
         final long newestSetNow = setsNow.isEmpty() ? -1 : setsNow.firstKey();
         if (!floor.purgeRequested() && newestSetNow == lastPurgeSet) {
             return;
@@ -491,7 +501,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
                 follower.fenced()) != null) {
             return;
         }
-        if (!hasTermEntry(cfg.clusterDir(), l)) {
+        if (!hasTermEntry(l)) {
             refusedOnce("[REPLICA-HK] the backup RecordingLog has no term entry for L=" + l + " yet: no log purge");
             return;
         }
@@ -543,13 +553,8 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         logPurgePosition = Math.max(start, newStart);
     }
 
-    static boolean hasTermEntry(final File clusterDir, final long recordingId) {
-        if (!new File(clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
-            return false;
-        }
-        try (RecordingLog log = new RecordingLog(clusterDir, false)) {
-            return log.findLastTermRecordingId() == recordingId;
-        }
+    private boolean hasTermEntry(final long recordingId) {
+        return recordingLog.exists() && recordingLog.read().findLastTermRecordingId() == recordingId;
     }
 
     private void refusedOnce(final String line) {

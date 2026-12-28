@@ -29,6 +29,8 @@ public class OffBoxWatermarkEvaluateTest {
 
     private static final long COMMIT = 1_000_000;
     private static final long GENESIS = 17;
+    /** Above {@link #COMMIT}: the limit of the hold is not reached in this class (OffBoxHoldLimitTest has it). */
+    private static final long LIMIT = 1L << 30;
     private File clusterDir;
 
     @Before
@@ -44,7 +46,8 @@ public class OffBoxWatermarkEvaluateTest {
     }
 
     private Evaluation evaluate(final Mode mode, final long genesis, final long commit) {
-        return OffBoxWatermark.evaluate(mode, OffBoxWatermark.read(clusterDir), "core", 0, genesis, commit);
+        return OffBoxWatermark.evaluate(mode, OffBoxWatermark.read(clusterDir), "core", 0, genesis, commit,
+            LIMIT);
     }
 
     private void write(final String engine, final int clusterId, final long genesis, final long position,
@@ -211,7 +214,7 @@ public class OffBoxWatermarkEvaluateTest {
         final List<String> out = new ArrayList<>();
         final List<String> err = new ArrayList<>();
         final OffBoxWatermark required = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.REQUIRED,
-            10_000, 60_000);
+            10_000, 60_000, LIMIT);
 
         // absent: held everything below the other floor, CRITICAL, alarm
         Evaluation e = required.evaluate(COMMIT, 5_000);
@@ -259,7 +262,7 @@ public class OffBoxWatermarkEvaluateTest {
         // report: the same floor, said and not applied
         out.clear();
         final OffBoxWatermark report = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.REPORT, 10_000,
-            60_000);
+            60_000, LIMIT);
         e = report.evaluate(COMMIT, 5_000);
         report.reportPass(e, 500_000, 5_000, out::add, err::add);
         assertTrue(out.toString(), out.contains(
@@ -270,7 +273,8 @@ public class OffBoxWatermarkEvaluateTest {
         out.clear();
         err.clear();
         Files.delete(OffBoxWatermark.file(clusterDir));
-        final OffBoxWatermark off = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.OFF, 10_000, 60_000);
+        final OffBoxWatermark off = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.OFF, 10_000, 60_000,
+            OffBoxWatermark.NO_MAX_HOLD);
         off.reportPass(off.evaluate(COMMIT, 5_000), 500_000, 5_000, out::add, err::add);
         assertTrue(out.isEmpty() && err.isEmpty());
         assertEquals(State.OFF.code(), OffBoxWatermark.Gauge.STATE.read(off));
@@ -288,7 +292,7 @@ public class OffBoxWatermarkEvaluateTest {
             return; // the environment wins over the property
         }
         final OffBoxWatermark w = new OffBoxWatermark(clusterDir, "core", 0, () -> GENESIS, Mode.REQUIRED, 10_000,
-                60_000);
+                60_000, LIMIT);
         final String before = System.getProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP);
         try {
             System.setProperty(SnapshotLogPruner.RECHECK_MAX_MS_PROP, "1234");
@@ -314,7 +318,7 @@ public class OffBoxWatermarkEvaluateTest {
 
     /** A pruner with nothing wired: the constructor only stores its arguments. */
     private SnapshotLogPruner pruner() {
-        return new SnapshotLogPruner(clusterDir, null, null, 0, () -> true);
+        return new SnapshotLogPruner(clusterDir, null, 0, () -> true);
     }
 
     @Test
@@ -343,7 +347,7 @@ public class OffBoxWatermarkEvaluateTest {
         assertNull(OffBoxWatermark.offWithFileRefusal(Mode.REQUIRED, clusterDir));
         assertNull(OffBoxWatermark.offWithFileRefusal(Mode.REPORT, clusterDir));
         try {
-            OffBoxWatermark.checkBoot(clusterDir); // the launcher sets RETENTION_OFFBOX=off
+            OffBoxWatermark.checkBoot(clusterDir, 64 << 20); // the launcher sets RETENTION_OFFBOX=off
             fail("off with a file present must refuse the start");
         } catch (final IllegalArgumentException refused) {
             assertTrue(refused.getMessage(), refused.getMessage().startsWith("RETENTION_OFFBOX=off but "));

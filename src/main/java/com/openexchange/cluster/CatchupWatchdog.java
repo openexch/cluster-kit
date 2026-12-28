@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
- * A bounded, loud exit for a member that can never catch up: its log position is below the leader's log start.
+ * A bounded, loud exit for a member that can never catch up: its log ends below the leader's log start.
  *
  * <p>Why: a member that was down while the others purged their logs past its position restarts, finds the leader,
  * and asks for a catch-up replay from its own position. The leader's archive refuses every such replay (the
@@ -34,21 +34,35 @@ import java.util.function.Supplier;
  * {@link QuorumWatchdog} nor the {@link RejoinWatchdog} ever trips: the member sits not ready and says nothing but a
  * timeout warning. Only a reseed helps it, and nobody is told.</p>
  *
- * <p>Rule: a catch-up attempt is the election entering FOLLOWER_CATCHUP_INIT or FOLLOWER_CATCHUP_AWAIT. An attempt
- * that ends in a new election or in a no-leader state, without ever reaching FOLLOWER_CATCHUP, failed. After
- * {@link EngineLifecycle#CATCHUP_REFUSALS_ENV} failed attempts in a row, or once attempts have been failing for
- * {@link EngineLifecycle#CATCHUP_REFUSAL_WAIT_ENV}, the watchdog reads both positions: this member's log position
- * from its own archive (a member with no log recording, such as one whose directories were wiped, counts at its
- * newest snapshot's position, or 0), and the leader's log start position from the leader's archive, presenting the
- * member's peer credential the host passed to {@link EngineLifecycle#watchQuorum} (the leader and its log
- * recording are named by the leader's own NewLeadershipTerm message on the consensus stream). When the member's
- * position is below the leader's log start it logs one {@code CRITICAL} line naming both positions and records
- * {@link EngineLifecycle#fatal} with exit 1. A supervisor that restarts the member gets the same exit again after
- * the same number of attempts: the member is loud until it is reseeded.</p>
+ * <p>That is the path with one leadership term in the log. With several, Aeron 1.54.3 first lets the member replicate
+ * the leader's log up to the next term's start ({@code Election.onNewLeadershipTerm}). The replica starts where the
+ * leader's log starts; it does not reach back to this member's state, and from then on every message of the leader
+ * makes the member truncate it to 0, which its archive refuses. The member stays in CANVASS, writes an error for
+ * every such message and never enters a catch-up state.</p>
+ *
+ * <p>Two signs ask for the positions. (1) A catch-up attempt is the election entering FOLLOWER_CATCHUP_INIT or
+ * FOLLOWER_CATCHUP_AWAIT. An attempt that ends in a new election or in a no-leader state, without ever reaching
+ * FOLLOWER_CATCHUP, failed; {@link EngineLifecycle#CATCHUP_REFUSALS_ENV} failed attempts in a row, or attempts that
+ * have been failing for {@link EngineLifecycle#CATCHUP_REFUSAL_WAIT_ENV}, are the first sign. (2) The second is an
+ * election that has not been joined for that same wait, whatever states it went through. Neither ends a member.</p>
+ *
+ * <p>The verdict is the positions' alone: the leader's log start is above what this member can continue from
+ * ({@link LogExtent#reach}) in {@link EngineLifecycle#CATCHUP_REFUSALS_ENV} readings in a row (never fewer than
+ * {@value #MIN_READINGS}), {@value #CONFIRM_INTERVAL_MS} ms apart, all with the same reach and from the same leader in
+ * the same leadership term. Another leader starts the count again: its log may begin earlier.</p>
+ *
+ * <p>The positions: this member's reach from its own archive and recording log, and the leader's log start position
+ * from the leader's archive, presenting the member's peer credential the host passed to
+ * {@link EngineLifecycle#watchQuorum} (the leader and its log recording are named by the leader's own
+ * NewLeadershipTerm message on the consensus stream). When the reach is below the leader's log start the watchdog logs
+ * one {@code CRITICAL} line that names the member and both positions and says that it needs repair, and records
+ * {@link EngineLifecycle#fatal} with {@link EngineLifecycle#EXIT_CONFIG}: a restart would end the same way, so no
+ * supervisor repeats it, and what it reads as the member's last error is this line.</p>
  *
  * <p>When the positions say otherwise, or the leader's log start cannot be read, the watchdog does not exit: it
- * logs one line with what it found and checks again after the same number of further failures (or the same wait).
- * A catch-up that is joined (FOLLOWER_CATCHUP and later, or CLOSED) clears the count.</p>
+ * logs what it found and checks again after the same number of further failures (or the same wait). A catch-up that is
+ * joined (FOLLOWER_CATCHUP and later, or CLOSED) clears the count and the wait. INIT before the first election (the
+ * service still loads its snapshot) starts no wait.</p>
  *
  * <p>When the archive's loss flag ({@link ArchiveLossAck}) is pending, log is missing on this member and a restart
  * cannot help, only a reseed does: the line carries the flag's text and the exit is
@@ -58,15 +72,27 @@ import java.util.function.Supplier;
  * <p>The poller reads the election counters under the poll lock and stops before the components close
  * ({@link EngineLifecycle#awaitStop}). The position check runs outside the lock, on archive clients of its own that
  * share one Aeron client on the consensus module's driver directory (embedded or external driver alike); it is
- * opened at the first failed attempt, so a member that never fails a catch-up opens nothing.</p>
+ * opened at the first failed attempt or the end of the first wait, so a member that joins in time opens nothing.</p>
  */
 public final class CatchupWatchdog {
     static final long POLL_INTERVAL_MS = 50;
+    /** Between two readings, and between opening the probe for the wait and the first of them. */
+    static final long CONFIRM_INTERVAL_MS = 1_000;
+    private static final long CONFIRM_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(CONFIRM_INTERVAL_MS);
+    static final long MIN_READINGS = 2;
+    /** The reason in the CRITICAL line and the exit when no loss is flagged. */
+    public static final String NEEDS_REPAIR = "NEEDS_REPAIR_BELOW_LEADER_LOG_START";
 
     /** What the position check found; {@code unknown} names the reason when a position could not be read. */
-    record Diagnosis(long ownPosition, int leaderMemberId, long leaderLogStart, String unknown) {
+    record Diagnosis(long ownPosition, int leaderMemberId, long leadershipTermId, long leaderLogStart, String unknown) {
         static Diagnosis unknown(final String why) {
-            return new Diagnosis(-1, -1, -1, why);
+            return new Diagnosis(-1, -1, -1, -1, why);
+        }
+
+        /** The same finding: this member did not move, and the same leader in the same term says it. */
+        boolean repeats(final Diagnosis earlier) {
+            return earlier != null && earlier.ownPosition == ownPosition && earlier.leaderMemberId == leaderMemberId
+                    && earlier.leadershipTermId == leadershipTermId;
         }
 
         boolean belowLeaderLogStart() {
@@ -76,7 +102,7 @@ public final class CatchupWatchdog {
 
     /** The reads behind the watchdog; the production one is {@link ArchiveProbe}. */
     interface Probe extends AutoCloseable {
-        /** A catch-up attempt just failed: start whatever {@link #diagnose} needs. */
+        /** An attempt failed, or the wait passed: start whatever {@link #diagnose} needs; again, it does nothing. */
         void onRefusal();
 
         /** Called on every poll once started. */
@@ -89,6 +115,7 @@ public final class CatchupWatchdog {
     }
 
     private final EngineLifecycle lifecycle;
+    private final int memberId;
     private final LongSupplier electionState;
     private final LongSupplier elections;
     private final long refusalLimit;
@@ -106,19 +133,30 @@ public final class CatchupWatchdog {
     private long firstRefusalNs;
     private long nextCheckAtRefusals;
     private long nextCheckAtNs;
+    /** The second sign: the election is open since this time without having been joined. */
+    private boolean unjoined;
+    private long unjoinedNs;
+    private long nextWaitNs;
+    /** A sign was seen: the positions are read until they agree or say otherwise. */
+    private boolean reading;
+    private long nextReadNs;
+    private Diagnosis below;
+    private int belowReads;
+    private String lastFinding;
 
-    CatchupWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
-                    final long refusalLimit, final long waitMs, final Probe probe) {
-        this(lifecycle, electionState, elections, refusalLimit, waitMs, probe, null);
+    CatchupWatchdog(final EngineLifecycle lifecycle, final int memberId, final LongSupplier electionState,
+                    final LongSupplier elections, final long refusalLimit, final long waitMs, final Probe probe) {
+        this(lifecycle, memberId, electionState, elections, refusalLimit, waitMs, probe, null);
     }
 
-    CatchupWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
-                    final long refusalLimit, final long waitMs, final Probe probe,
+    CatchupWatchdog(final EngineLifecycle lifecycle, final int memberId, final LongSupplier electionState,
+                    final LongSupplier elections, final long refusalLimit, final long waitMs, final Probe probe,
                     final Supplier<ArchiveLossAck.Status> lossFlag) {
         if (refusalLimit <= 0 || waitMs <= 0) {
             throw new IllegalArgumentException("catch-up refusal bounds must be positive");
         }
         this.lifecycle = lifecycle;
+        this.memberId = memberId;
         this.electionState = electionState;
         this.elections = elections;
         this.refusalLimit = refusalLimit;
@@ -131,7 +169,7 @@ public final class CatchupWatchdog {
     static CatchupWatchdog of(final EngineLifecycle lifecycle, final ConsensusModule.Context context,
                               final long refusalLimit, final long waitMs, final File archiveDir,
                               final CredentialsSupplier peerArchiveCredentials) {
-        return new CatchupWatchdog(lifecycle,
+        return new CatchupWatchdog(lifecycle, context.clusterMemberId(),
                 QuorumWatchdog.counterValue(context.electionStateCounter(), ElectionState.CLOSED.code()),
                 QuorumWatchdog.counterValue(context.electionCounter(), QuorumWatchdog.STATE_UNAVAILABLE),
                 refusalLimit, waitMs,
@@ -226,31 +264,74 @@ public final class CatchupWatchdog {
         if (isJoined(code)) {
             refusals = 0;
             inAttempt = false;
-        } else if (attempt && !inAttempt) {
+            clearWait();
+            return false;
+        }
+        if (attempt && !inAttempt) {
             inAttempt = true;
             attemptElection = election;
         }
-        if (refusals == 0) {
-            return false;
+        if (!unjoined && (QuorumWatchdog.isNoLeader(code) || QuorumWatchdog.isLeaderKnown(code))) {
+            unjoined = true;
+            unjoinedNs = nowNs;
+            nextWaitNs = nowNs + waitNs;
         }
-        probe.poll();
-        return refusals >= nextCheckAtRefusals || nowNs - nextCheckAtNs >= 0;
+        if (!reading) {
+            if (refusals > 0 && (refusals >= nextCheckAtRefusals || nowNs - nextCheckAtNs >= 0)) {
+                reading = true;
+                nextReadNs = nowNs;
+            } else if (unjoined && nowNs - nextWaitNs >= 0) {
+                // the probe has to hear the leader name itself before the first reading
+                reading = true;
+                nextReadNs = nowNs + CONFIRM_INTERVAL_NS;
+                probe.onRefusal();
+            }
+        }
+        if (refusals > 0 || reading) {
+            probe.poll();
+        }
+        return reading && nowNs - nextReadNs >= 0;
+    }
+
+    private void clearWait() {
+        unjoined = false;
+        reading = false;
+        below = null;
+        belowReads = 0;
+        lastFinding = null;
     }
 
     private synchronized boolean conclude(final Diagnosis d, final long nowNs) {
         if (tripped || stopped) {
             return false;
         }
-        final long failingMs = TimeUnit.NANOSECONDS.toMillis(nowNs - firstRefusalNs);
-        final String counted = refusals + " catch-up attempt(s) in a row failed over " + failingMs + " ms";
+        final String counted = refusals > 0
+                ? refusals + " catch-up attempt(s) in a row failed over "
+                        + TimeUnit.NANOSECONDS.toMillis(nowNs - firstRefusalNs) + " ms"
+                : "the leader's log was not joined for " + TimeUnit.NANOSECONDS.toMillis(nowNs - unjoinedNs) + " ms";
         if (!d.belowLeaderLogStart()) {
+            reading = false;
+            below = null;
+            belowReads = 0;
+            nextWaitNs = nowNs + waitNs;
             nextCheckAtRefusals = refusals + refusalLimit;
             nextCheckAtNs = nowNs + waitNs;
+            final String finding = d.unknown() != null ? d.unknown() : "not below " + d.leaderMemberId();
+            if (refusals == 0 && finding.equals(lastFinding)) {
+                return false; // a slow member says it once, not once a wait
+            }
+            lastFinding = finding;
             lifecycle.log("catch-up watchdog: " + counted + "; " + (d.unknown() != null
                     ? "the leader's log start position could not be read (" + d.unknown() + ")"
                     : "this member's log position " + d.ownPosition() + " is not below the log start position "
                             + d.leaderLogStart() + " of the leader (member " + d.leaderMemberId() + ")")
                     + "; not exiting, still trying to catch up");
+            return false;
+        }
+        belowReads = d.repeats(below) ? belowReads + 1 : 1;
+        below = d;
+        if (belowReads < Math.max(MIN_READINGS, refusalLimit)) {
+            nextReadNs = nowNs + CONFIRM_INTERVAL_NS;
             return false;
         }
         tripped = true;
@@ -261,35 +342,41 @@ public final class CatchupWatchdog {
             final boolean cut = ArchiveLossAck.logCut(loss);
             final String reason = cut ? "HOST_RESTART_CUT_BELOW_LEADER_LOG_START"
                     : "FLAGGED_LOSS_BELOW_LEADER_LOG_START";
-            lifecycle.log("CRITICAL catch-up watchdog: " + counted + ": this member's log position "
-                    + d.ownPosition() + " is below the log start position " + d.leaderLogStart() + " of the leader"
+            lifecycle.log("CRITICAL catch-up watchdog: member " + memberId + " needs repair: " + counted
+                    + ": this member's log position " + d.ownPosition() + " is below the log start position "
+                    + d.leaderLogStart() + " of the leader"
                     + " (member " + d.leaderMemberId() + ") " + (cut ? "after this member cut its log at a host restart"
                     : "with a possible loss flagged on this member") + " ("
-                    + loss.healthText() + "); reason=" + reason + " step=reseed this member; exiting "
+                    + loss.healthText() + "); reason=" + reason + " step=reseed this member "
+                    + EngineLifecycle.JOURNAL_ASIDE + "; exiting "
                     + EngineLifecycle.EXIT_CONFIG);
-            lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, reason + ": log position " + d.ownPosition()
+            lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, reason + ": member " + memberId + " needs repair: log position "
+                    + d.ownPosition()
                     + (cut ? " (cut after a host restart)" : " (with a possible loss flagged)")
                     + " is below the leader's log start position " + d.leaderLogStart()
-                    + " (leader member " + d.leaderMemberId() + "); reseed this member");
+                    + " (leader member " + d.leaderMemberId() + "); reseed this member " + EngineLifecycle.JOURNAL_ASIDE);
             return true;
         }
-        lifecycle.log("CRITICAL catch-up watchdog: " + counted + ": this member's log position " + d.ownPosition()
-                + " is below the log start position " + d.leaderLogStart() + " of the leader (member "
+        lifecycle.log("CRITICAL catch-up watchdog: member " + memberId + " needs repair: " + counted
+                + ": this member's log position " + d.ownPosition() + " is below the log start position "
+                + d.leaderLogStart() + " of the leader (member "
                 + d.leaderMemberId() + "). The leader no longer holds the log this member needs, so it can never"
-                + " catch up from the log and has to be reseeded (" + EngineLifecycle.CATCHUP_REFUSALS_ENV + " "
-                + refusalLimit + ", " + EngineLifecycle.CATCHUP_REFUSAL_WAIT_ENV + " " + waitMs + " ms); exiting "
-                + EngineLifecycle.EXIT_FATAL);
-        lifecycle.fatal(EngineLifecycle.EXIT_FATAL, "member cannot catch up: its log position " + d.ownPosition()
-                + " is below the leader's log start position " + d.leaderLogStart() + " (leader member "
-                + d.leaderMemberId() + ")");
+                + " catch up from the log, a restart does not help and it has to be reseeded, "
+                + EngineLifecycle.JOURNAL_ASIDE + " (" + EngineLifecycle.CATCHUP_REFUSALS_ENV + " "
+                + refusalLimit + ", " + EngineLifecycle.CATCHUP_REFUSAL_WAIT_ENV + " " + waitMs + " ms); reason="
+                + NEEDS_REPAIR + " step=reseed this member; exiting " + EngineLifecycle.EXIT_CONFIG);
+        lifecycle.fatal(EngineLifecycle.EXIT_CONFIG, NEEDS_REPAIR + ": member " + memberId
+                + " needs repair, it cannot catch up: its log position " + d.ownPosition()
+                + " is below the leader's log start position " + d.leaderLogStart() + " (leader member " + d.leaderMemberId() + "); reseed this member " + EngineLifecycle.JOURNAL_ASIDE);
         return true;
     }
 
     /** Poll every 50 ms on a daemon thread until tripped or stopping: an attempt lasts one election timeout. */
     CatchupWatchdog startDaemon(final String name) {
+        final WatchdogPoll polls = new WatchdogPoll("catch-up", lifecycle::log);
         final Thread t = new Thread(() -> {
             while (!tripped && !stopped && !lifecycle.stopRequested()) {
-                if (poll(System.nanoTime())) {
+                if (polls.trips(() -> poll(System.nanoTime()))) {
                     return;
                 }
                 try {
@@ -327,6 +414,7 @@ public final class CatchupWatchdog {
         private String failure;
         private boolean closed;
         private int leaderMemberId = -1;
+        private long leadershipTermId = -1;
         private long leaderRecordingId = -1;
 
         ArchiveProbe(final ConsensusModule.Context context, final Consumer<String> log, final long timeoutMs,
@@ -400,18 +488,20 @@ public final class CatchupWatchdog {
             if (templateId == NewLeadershipTermDecoder.TEMPLATE_ID
                     && headerDecoder.blockLength() >= NewLeadershipTermDecoder.BLOCK_LENGTH) {
                 termDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder);
-                accept(termDecoder.leaderMemberId(), termDecoder.leaderRecordingId());
+                accept(termDecoder.leaderMemberId(), termDecoder.leadershipTermId(), termDecoder.leaderRecordingId());
             } else if (templateId == CommitPositionDecoder.TEMPLATE_ID
                     && headerDecoder.blockLength() >= CommitPositionDecoder.BLOCK_LENGTH) {
                 commitDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder);
-                accept(commitDecoder.leaderMemberId(), -1);
+                accept(commitDecoder.leaderMemberId(), commitDecoder.leadershipTermId(), -1);
             }
         }
 
-        private void accept(final int memberId, final long recordingId) {
-            if (memberId == context.clusterMemberId() || ClusterMember.findMember(members, memberId) == null) {
-                return;
+        private void accept(final int memberId, final long termId, final long recordingId) {
+            if (memberId == context.clusterMemberId() || ClusterMember.findMember(members, memberId) == null
+                    || termId < leadershipTermId) {
+                return; // the last one: a leader that was replaced and does not know it yet
             }
+            leadershipTermId = termId;
             if (memberId != leaderMemberId) {
                 leaderMemberId = memberId;
                 leaderRecordingId = recordingId;
@@ -424,6 +514,7 @@ public final class CatchupWatchdog {
         public Diagnosis diagnose() {
             final Aeron client;
             final int leaderId;
+            final long termId;
             final long recordingId;
             synchronized (this) {
                 if (closed) {
@@ -437,6 +528,7 @@ public final class CatchupWatchdog {
                 }
                 client = aeron;
                 leaderId = leaderMemberId;
+                termId = leadershipTermId;
                 recordingId = leaderRecordingId;
             }
             if (leaderId < 0) {
@@ -455,8 +547,7 @@ public final class CatchupWatchdog {
                     .messageTimeoutNs(TimeUnit.MILLISECONDS.toNanos(timeoutMs))
                     .aeron(client)
                     .ownsAeronClient(false))) {
-                // a member with no log recording (wiped, or never recorded) counts at its snapshot, or 0
-                own = LogExtent.localPosition(archive, context.clusterDir());
+                own = LogExtent.reach(archive, context.clusterDir());
             } catch (final RuntimeException e) {
                 return Diagnosis.unknown("this member's own log position could not be read: " + e);
             }
@@ -472,7 +563,7 @@ public final class CatchupWatchdog {
                     return Diagnosis.unknown("the archive of the leader (member " + leaderId + ") at "
                             + leader.archiveEndpoint() + " holds no log recording");
                 }
-                return new Diagnosis(own, leaderId, extent.startPosition, null);
+                return new Diagnosis(own, leaderId, termId, extent.startPosition, null);
             } catch (final RuntimeException e) {
                 if (LogExtent.isCredentialRefused(e)) {
                     // named as the configuration error it is (the watchdog's line carries it), never as a timeout

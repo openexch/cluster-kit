@@ -49,7 +49,7 @@ public class FollowerFloorCredentialTest {
                             .aeronDirectoryName(follower.rig.fixture.aeronDirectoryName())
                             .controlRequestChannel("aeron:ipc")
                             .controlResponseChannel("aeron:ipc"),
-                    follower.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
                     1, "localhost:1", 0, "localhost:" + leaderPort, credentials, POLL_MS, RECHECK_MAX_MS, false);
             if (bounded) {
@@ -90,7 +90,7 @@ public class FollowerFloorCredentialTest {
                 followerStart[0] = follower.logStart();
                 return pruner.lastWatermarkReport() + " | lastError=" + pruner.lastError();
             } finally {
-                pruner.stop();
+                PrunerSeams.stopped(pruner);
                 System.setErr(err);
             }
         }
@@ -173,7 +173,7 @@ public class FollowerFloorCredentialTest {
                             .aeronDirectoryName(follower.rig.fixture.aeronDirectoryName())
                             .controlRequestChannel("aeron:ipc")
                             .controlResponseChannel("aeron:ipc"),
-                    follower.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
                     timeoutMs -> answer.get(), switching, POLL_MS, RECHECK_MAX_MS, stickyOff);
             pruner.start();
@@ -203,7 +203,7 @@ public class FollowerFloorCredentialTest {
                 }
                 return afterLeaderless;
             } finally {
-                pruner.stop();
+                PrunerSeams.stopped(pruner);
             }
         }
     }

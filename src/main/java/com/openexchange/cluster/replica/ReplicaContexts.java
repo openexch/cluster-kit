@@ -2,6 +2,7 @@
 package com.openexchange.cluster.replica;
 
 import com.openexchange.cluster.ClusterPorts;
+import com.openexchange.cluster.StagingArchive;
 import com.openexchange.cluster.auth.ArchiveAccess;
 import com.openexchange.cluster.auth.ClusterSessionClass;
 import io.aeron.archive.Archive;
@@ -44,8 +45,8 @@ public final class ReplicaContexts {
 
     /** The replica archive's own replication client: a stream id distinct from the cluster-archive client's (20). */
     public static final int ARCHIVE_CLIENT_RESPONSE_STREAM_ID = 21;
-    /** The local control channel at the default {@code REPLICA_DRIVER_TERM_LENGTH}; see {@link #localControlChannel}. */
-    public static final String LOCAL_CONTROL_CHANNEL = "aeron:ipc?term-length=" + ReplicaConfig.DEFAULT_DRIVER_TERM_LENGTH;
+    /** The replica archive's local control channel, for its requests and their responses. */
+    public static final String LOCAL_CONTROL_CHANNEL = StagingArchive.LOCAL_CONTROL_CHANNEL;
 
     private ReplicaContexts() {
     }
@@ -195,7 +196,7 @@ public final class ReplicaContexts {
                 .archiveDir(c.archiveDir())
                 .deleteArchiveOnStart(false)
                 .controlChannel(archiveControlChannel(c))
-                .localControlChannel(localControlChannel(c))
+                .localControlChannel(LOCAL_CONTROL_CHANNEL)
                 // replication into this archive: fixed p5, never used by the replica itself
                 .replicationChannel(transferChannel(c))
                 // the client this archive opens to a member archive when it replicates (the backup's snapshot
@@ -213,11 +214,6 @@ public final class ReplicaContexts {
                 .errorHandler(Objects.requireNonNull(errorHandler, "errorHandler"));
     }
 
-    /** The local control channel, its term length from {@code REPLICA_DRIVER_TERM_LENGTH}. */
-    public static String localControlChannel(final ReplicaConfig c) {
-        return "aeron:ipc?term-length=" + c.driverTermLength;
-    }
-
     /**
      * A client of the replica's own archive over IPC (the follower, the writer, housekeeping, the backup each take a
      * clone): it presents the config's owner credential, so only a client built from the same config is the owner.
@@ -226,8 +222,8 @@ public final class ReplicaContexts {
         return new AeronArchive.Context()
                 .credentialsSupplier(ArchiveAccess.ownerSupplier(c.archiveOwnerCredential))
                 .aeronDirectoryName(c.aeronDir)
-                .controlRequestChannel(localControlChannel(c))
-                .controlResponseChannel(localControlChannel(c));
+                .controlRequestChannel(LOCAL_CONTROL_CHANNEL)
+                .controlResponseChannel(LOCAL_CONTROL_CHANNEL);
     }
 
     /**

@@ -78,26 +78,32 @@ public final class LogExtent {
     }
 
     /**
-     * How far this member's own log reaches: the position of its log recording. A member whose recording log names
-     * no log recording at all (new or wiped directories, or seeded with a snapshot and nothing after it) has no log:
-     * its position is that of its newest valid snapshot, or 0 without one, which is where it asks the leader to
-     * replay from.
+     * The position this member can continue from without help: the end of its log recording, when that log reaches back
+     * to its newest valid snapshot (or to 0 without one); else that snapshot's position, or 0. A log that starts above
+     * the state it is to be applied to is of no use to the member: Aeron leaves such a recording behind when it
+     * replicates a leader's purged log to a member that has no state.
      *
      * @throws IllegalStateException when the recording log names a log recording the archive does not hold
      */
-    public static long localPosition(final AeronArchive archive, final File clusterDir) {
-        long newestSnapshot = 0;
+    static long reach(final AeronArchive archive, final File clusterDir) {
+        long state = 0;
+        final long recordingId;
         try (RecordingLog recordingLog = new RecordingLog(clusterDir, false)) {
-            if (recordingLog.findLastTermRecordingId() >= 0) {
-                return local(archive, clusterDir).position;
-            }
+            recordingId = recordingLog.findLastTermRecordingId();
             for (final RecordingLog.Entry entry : recordingLog.entries()) {
                 if (entry.type == RecordingLog.ENTRY_TYPE_SNAPSHOT && entry.isValid) {
-                    newestSnapshot = Math.max(newestSnapshot, entry.logPosition);
+                    state = Math.max(state, entry.logPosition);
                 }
             }
         }
-        return newestSnapshot;
+        if (recordingId < 0) {
+            return state;
+        }
+        final LogExtent log = byId(archive, recordingId);
+        if (log == null) {
+            throw new IllegalStateException("log recording " + recordingId + " is not in the archive");
+        }
+        return log.startPosition <= state ? Math.max(state, log.position) : state;
     }
 
     /** The recording {@code recordingId} of {@code archive}, or null when the archive does not hold it. */

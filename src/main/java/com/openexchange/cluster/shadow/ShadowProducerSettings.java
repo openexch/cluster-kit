@@ -13,16 +13,23 @@ import java.util.function.Function;
  * integer: <v>}.
  *
  * <pre>
- * SHADOW_PRODUCER                         designated-follower  designated-follower | none
+ * SHADOW_PRODUCER                         designated-follower  designated-follower | every-follower | none
  * SHADOW_TERM_LENGTH                      4m                   64k..16m, a power of two (the writer's own check)
  * SHADOW_PRODUCER_BUFFER_MB               512                  1..2047 (one int-sized off-heap image buffer)
  * SHADOW_WRITE_CONNECT_TIMEOUT_MS         10000                1..86400000
  * SHADOW_WRITE_OFFER_TIMEOUT_MS           30000                1..86400000
  * SHADOW_WRITE_RECORD_TIMEOUT_MS          60000                1..86400000
- * SHADOW_PRODUCER_WINDOW_BUDGET_PCT       50                   1..100
- * SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS   1000                 1..600000 (T_last before the first serialize)
+ * SHADOW_PRODUCER_WINDOW_BUDGET_PCT       50                   1..100 (designated-follower only; every-follower takes
+ *                                                              each image up to 90 % of the log window)
+ * SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS   0                    0..600000 (T_last before the first serialize; 0: from
+ *                                                              the size of the newest image)
  * SHADOW_PRODUCER_RATE_WINDOW_MS          10000                1000..3600000 (the R_recent horizon)
  * </pre>
+ *
+ * <p>{@code designated-follower}: one follower per term writes, a replica is the second producer.
+ * {@code every-follower}: each follower writes its own image, so the two followers of a three-member cluster are the
+ * two producers and no replica is needed; without either of them there is no pair. The
+ * engine must wire {@code FullImageFallback}, or nothing bounds the log while no pair arrives.</p>
  *
  * <p>{@code SHADOW_PRODUCER=none} is allowed with a CRITICAL boot line ({@link #criticalLines}): that member never
  * writes an ALIGNED shadow and the two-producer anchor depends on the other producers.</p>
@@ -33,7 +40,7 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
 
     /** {@code SHADOW_PRODUCER}. */
     public enum Mode {
-        DESIGNATED_FOLLOWER("designated-follower"), NONE("none");
+        DESIGNATED_FOLLOWER("designated-follower"), EVERY_FOLLOWER("every-follower"), NONE("none");
 
         private final String text;
 
@@ -52,7 +59,8 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
                     return m;
                 }
             }
-            throw new IllegalArgumentException(PRODUCER + " '" + value.trim() + "' (expected designated-follower|none)");
+            throw new IllegalArgumentException(PRODUCER + " '" + value.trim()
+                    + "' (expected designated-follower|every-follower|none)");
         }
     }
 
@@ -78,8 +86,8 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
     public static final int DEFAULT_WINDOW_BUDGET_PCT = 50;
     public static final int MIN_WINDOW_BUDGET_PCT = 1;
     public static final int MAX_WINDOW_BUDGET_PCT = 100;
-    public static final long DEFAULT_SERIALIZE_ESTIMATE_MS = 1_000;
-    public static final long MIN_SERIALIZE_ESTIMATE_MS = 1;
+    public static final long DEFAULT_SERIALIZE_ESTIMATE_MS = 0;
+    public static final long MIN_SERIALIZE_ESTIMATE_MS = 0;
     public static final long MAX_SERIALIZE_ESTIMATE_MS = 600_000;
     public static final long DEFAULT_RATE_WINDOW_MS = 10_000;
     public static final long MIN_RATE_WINDOW_MS = 1_000;
@@ -120,12 +128,18 @@ public record ShadowProducerSettings(Mode mode, String termLength, int bufferMb,
 
     /** True unless {@code SHADOW_PRODUCER=none}. */
     public boolean enabled() {
-        return mode == Mode.DESIGNATED_FOLLOWER;
+        return mode != Mode.NONE;
     }
 
     /** The image buffer in bytes. */
     public int bufferBytes() {
         return (int)Math.min(Integer.MAX_VALUE, (long)bufferMb * 1024 * 1024);
+    }
+
+    /** Why the image buffer does not fit in the direct memory of this JVM now, or null when it does. */
+    public String bufferRefusal() {
+        return com.openexchange.cluster.DirectMemory.refusal(BUFFER_MB + "=" + bufferMb,
+                (long)bufferBytes() + ShadowImageBuffer.OVERHEAD);
     }
 
     /** The CRITICAL lines a host prints at boot in shadow mode. */

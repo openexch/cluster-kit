@@ -362,4 +362,131 @@ public class ShadowRetentionTest {
                 () -> witnessPairPinned(Set.of(NegativeControl.RETENTION_ANCHOR_PIN_OFF,
                         NegativeControl.RETENTION_BASE_PIN_OFF)));
     }
+
+    /** One pass (N = 2) with the terms' bases at 0, 350 000 and 900 000 and the log starting at {@code logStart}. */
+    static Set<Long> kept(final long logStart, final Set<NegativeControl> off) {
+        try (Story s = story(2, off)) {
+            s.retention().returningMember(() -> logStart, () -> List.of(0L, 350_000L, 900_000L));
+            s.retention().apply(s.catalog().scan());
+            return new java.util.TreeSet<>(s.catalog().scan().usable().stream().map(LogicalShadow::logPosition).toList());
+        }
+    }
+
+    static void theOldLeadersBaseIsKept(final Set<NegativeControl> off) {
+        // the leader of the term before 350 000 stopped with a snapshot at P_1 or, had that one failed, at 200 000
+        assertEquals("the images an old leader restores from are kept while the log reaches back to its election",
+                Set.of(P_200, P_1, P_2, P_CM), kept(350_000, off));
+    }
+
+    @Test
+    public void theImagesOfAMemberThatReturnsAreHeldAsLongAsTheLog() {
+        theOldLeadersBaseIsKept(Set.of());
+        // deposed at 350 000, it went on as a follower and died before its first pair of the new term was verified
+        final Set<Long> deposed = Set.of(P_200, P_1, P_2, P_CM);
+        assertEquals("the log is purged past the election: the images stay for the whole next term", deposed,
+                kept(350_001, Set.of()));
+        assertEquals("up to the next election's base", deposed, kept(900_000, Set.of()));
+        assertEquals("past it they go", Set.of(P_2, P_CM), kept(900_001, Set.of()));
+        nc("the pin ends at the term's own base", "the images stay for the whole next term",
+                () -> assertEquals("the images stay for the whole next term", deposed, kept(350_001,
+                        Set.of(NegativeControl.RETENTION_RETURN_PIN_OWN_BASE))));
+        nc("no pin for a member that returns", "the images an old leader restores from are kept",
+                () -> theOldLeadersBaseIsKept(Set.of(NegativeControl.RETENTION_RETURN_PIN_OFF)));
+    }
+
+    /** The newest term's images stay without any other election, and a base equal to an image's position counts it. */
+    @Test
+    public void aPositionAtTheBaseOfTheElectionIsAtOrBelowIt() {
+        for (final long base : new long[] {P_1, P_1 - 1}) {
+            try (Story s = story(2, Set.of())) {
+                s.retention().returningMember(() -> 700_000, () -> List.of(0L, base));
+                s.retention().apply(s.catalog().scan());
+                assertEquals("base " + base, base == P_1 ? Set.of(P_200, P_1, P_2, P_CM)
+                        : Set.of(P_100, P_200, P_2, P_CM), new java.util.TreeSet<>(s.catalog().scan().usable().stream()
+                        .map(LogicalShadow::logPosition).toList()));
+            }
+        }
+    }
+
+    @Test
+    public void unreadableTermsPurgeNothing() {
+        unreadableTermsPurgeNothing(Set.of());
+        nc("unreadable terms count as none", "a pass with unreadable terms", () -> unreadableTermsPurgeNothing(
+                Set.of(NegativeControl.RETENTION_UNREADABLE_TERMS_PURGE)));
+    }
+
+    static void unreadableTermsPurgeNothing(final Set<NegativeControl> off) {
+        try (Story s = story(2, off)) {
+            final int before = s.catalog().scan().all().size();
+            s.retention().returningMember(() -> 0, () -> {
+                throw new IllegalStateException("recording.log unreadable");
+            });
+            s.retention().apply(s.catalog().scan());
+            assertEquals("a pass with unreadable terms purges nothing", before, s.catalog().scan().all().size());
+        }
+    }
+
+    @Test
+    public void manyElectionsWithASnapshotBetweenEachAreCountedAndSaid() {
+        final java.io.PrintStream err = System.err;
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (FloorRig r = new FloorRig()) {
+            final List<Long> bases = new java.util.ArrayList<>();
+            for (long p = P_100; p <= P_CM; p += 50_000) {
+                r.shadow(p, SAFE_SEQ);
+                bases.add(p + 1);
+            }
+            final ShadowCatalog c = r.rig.catalog();
+            c.verifyAllComplete();
+            try (ShadowRetention retention = new ShadowRetention(c, r.floor(), 2, r.hk)) {
+                retention.returningMember(() -> 0, () -> bases);
+                System.setErr(new java.io.PrintStream(out, true));
+                retention.apply(c.scan());
+                retention.apply(c.scan());
+                System.setErr(err);
+                assertEquals("every image is some old leader's", 15, c.scan().usable().size());
+                assertEquals("beyond the two newest", 13, r.hk.get(ShadowHousekeeping.Counter.RETURNING_PINS));
+                assertEquals("one line, not one per pass", 1, out.toString().split("images of 13 older positions", -1).length - 1);
+
+                retention.returningMember(() -> 700_002, () -> bases);
+                retention.apply(c.scan());
+                assertEquals("the log is gone, the images too, but for the terms that still count", 4,
+                        c.scan().usable().size());
+                assertEquals("beyond the two newest", 2, r.hk.get(ShadowHousekeeping.Counter.RETURNING_PINS));
+            }
+        } finally {
+            System.setErr(err);
+        }
+    }
+
+    static void aFullImageHoldsTheLogInAConflict(final Set<NegativeControl> off) {
+        try (FloorRig r = new FloorRig(true)) {
+            r.shadow(P_160, SAFE_SEQ);
+            final ShadowCatalog c = r.rig.catalog();
+            c.verifyAllComplete();
+            final ShadowFloor floor = r.floor(ShadowFloor.Margin.PREVIOUS_VERIFIED, off);
+            assertEquals(P_CM, floor.evaluate(c.scan()).floor());
+            floor.holdOnConflict();
+            assertEquals("no conflict: P_cm", P_CM, floor.evaluate(c.scan()).floor());
+            assertEquals("no scan yet: a conflict could be in it", 0, floor.evaluate((Scan)null).floor());
+            r.conflictAt(P_160, SAFE_SEQ);
+            c.verifyAllComplete();
+            assertEquals("the log is the evidence of a conflict", 0, floor.evaluate(c.scan()).floor());
+        }
+    }
+
+    @Test
+    public void aFullImageFreesNoLogWhileTwoImagesDisagree() {
+        aFullImageHoldsTheLogInAConflict(Set.of());
+        nc("a full image prunes in a conflict", "the log is the evidence of a conflict", () -> {
+            try (FloorRig r = new FloorRig(true)) {
+                r.shadow(P_160, SAFE_SEQ);
+                r.conflictAt(P_160, SAFE_SEQ);
+                final ShadowCatalog c = r.rig.catalog();
+                c.verifyAllComplete();
+                assertEquals("the log is the evidence of a conflict", 0, r.floor(ShadowFloor.Margin.PREVIOUS_VERIFIED,
+                        Set.of(NegativeControl.FLOOR_CONFLICT_HOLD_OFF)).holdOnConflict().evaluate(c.scan()).floor());
+            }
+        });
+    }
 }

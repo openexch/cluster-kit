@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.replica;
 
+import com.openexchange.cluster.AgentExit;
 import com.openexchange.cluster.ArchiveBoot;
 import com.openexchange.cluster.ArchiveRole;
 import com.openexchange.cluster.EngineLifecycle;
@@ -46,7 +47,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code cluster/} or edits the backup RecordingLog.</p>
  *
  * <p>Errors: the one AC:109-124 shape (count, log, {@code host.onError(t, external)}: driver loss halts at once with
- * exit 1). The backup's termination hook (an {@code AgentTerminationException} in the agent, e.g. STORAGE_SPACE,
+ * exit 1). An {@code Error} in an agent (archive, media driver, backup) halts at once with exit 4 ({@link AgentExit}):
+ * Aeron ends only that agent's thread. The backup's termination hook (an {@code AgentTerminationException} in the agent, e.g. STORAGE_SPACE,
  * CBA:1056-1064) is fatal unless the process is closing. A fenced follower and a refused bootstrap call
  * {@code host.fatal}. Exit codes are the lifecycle's: 1 fatal, 143 on a signal, never 0 on a fault.</p>
  *
@@ -62,8 +64,13 @@ public final class ReplicaProcess implements AutoCloseable {
         /** A fatal fault: exit 1 after the close (the lifecycle's backstop). */
         void fatal(String reason);
 
-        /** An Aeron error the handler saw (AC:109-124); driver loss in EXTERNAL mode halts here. */
+        /** An Aeron error the handler saw (AC:109-124); an {@code Error}, and driver loss in EXTERNAL mode, halt here. */
         void onError(Throwable t, boolean externalDriver);
+
+        /** The threads of the archive, the embedded driver and the backup; null: Aeron's own, nobody watches their end. */
+        default java.util.concurrent.ThreadFactory agentThreads() {
+            return null;
+        }
 
         /** External mode: wait for the aeronmd's {@code cnc.dat} or throw. */
         void awaitExternalDriver(String aeronDir, long timeoutMs);
@@ -87,6 +94,7 @@ public final class ReplicaProcess implements AutoCloseable {
 
     public static Host of(final EngineLifecycle lifecycle) {
         Objects.requireNonNull(lifecycle, "lifecycle");
+        final AgentExit agentExit = new AgentExit("Shadow replica", lifecycle);
         return new Host() {
             @Override
             public void fatal(final String reason) {
@@ -95,7 +103,15 @@ public final class ReplicaProcess implements AutoCloseable {
 
             @Override
             public void onError(final Throwable t, final boolean externalDriver) {
+                if (t instanceof Error error) {
+                    agentExit.end(error);
+                }
                 lifecycle.onError(t, externalDriver);
+            }
+
+            @Override
+            public java.util.concurrent.ThreadFactory agentThreads() {
+                return agentExit;
             }
 
             @Override
@@ -188,6 +204,11 @@ public final class ReplicaProcess implements AutoCloseable {
         final boolean external = cfg.driverMode == ReplicaConfig.DriverMode.EXTERNAL;
         final ReplayImageWait.MapFailures replayMapFailures = new ReplayImageWait.MapFailures();
         final ErrorHandler errorHandler = t -> {
+            if (t instanceof Error) {
+                aeronErrors.incrementAndGet();
+                host.onError(t, external); // first and alone: there may be no heap for a line or an event
+                return;
+            }
             replayMapFailures.onError(t); // the follower's pending replay ends at its mapping failure
             final long n = aeronErrors.incrementAndGet();
             System.err.println("[REPLICA] Aeron error #" + n + ": " + t);
@@ -206,8 +227,15 @@ public final class ReplicaProcess implements AutoCloseable {
                 host.fatal("FATAL replica: the cluster backup agent terminated (" + events.lastFailure() + ")");
             }
         });
+        final java.util.concurrent.ThreadFactory agentThreads = host.agentThreads();
+        if (agentThreads != null) {
+            backupCtx.threadFactory(agentThreads);
+        }
         cfg.faults.backupContext(backupCtx); // a test seam (the named-copy rig); NONE in production
         final Archive.Context archiveCtx = ReplicaContexts.archive(cfg, errorHandler);
+        if (agentThreads != null) {
+            archiveCtx.threadFactory(agentThreads); // SHARED: the archive's one thread
+        }
         // record checksums, the profile's sync level, the tail repair; held for the life of the process
         archiveBoot = ArchiveBoot.prepare(archiveCtx, ArchiveRole.REPLICA, cfg.archiveDurability, "replica",
                 engine.build(), line -> System.out.println("[REPLICA] " + line));
@@ -218,8 +246,11 @@ public final class ReplicaProcess implements AutoCloseable {
             backup = ClusterBackup.launch(backupCtx);
         } else {
             System.out.println("[REPLICA] Driver mode EMBEDDED: driver at " + cfg.aeronDir);
-            embedded = ClusterBackupMediaDriver.launch(ReplicaContexts.driver(cfg).errorHandler(errorHandler),
-                    archiveCtx, backupCtx);
+            final io.aeron.driver.MediaDriver.Context driverCtx = ReplicaContexts.driver(cfg).errorHandler(errorHandler);
+            if (agentThreads != null) {
+                driverCtx.sharedThreadFactory(agentThreads).nativeResourceAgentThreadFactory(agentThreads);
+            }
+            embedded = ClusterBackupMediaDriver.launch(driverCtx, archiveCtx, backupCtx);
         }
         archiveBoot.verifyAfterLaunch(archiveCtx, cfg.archiveDurability.archiveLevel(ArchiveRole.REPLICA));
         aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(cfg.aeronDir).errorHandler(errorHandler));
@@ -270,7 +301,8 @@ public final class ReplicaProcess implements AutoCloseable {
         metrics.activity(activity);
         final ReplicaActivity feed = activity;
         final ReplicaMetrics state = metrics;
-        endpoint = new NodeEndpoint(readiness::probe, metrics::body).withBuild(engine.build())
+        final ReplicaEngineMetrics ofEngine = new ReplicaEngineMetrics(engine::metrics, clock);
+        endpoint = new NodeEndpoint(readiness::probe, () -> state.body() + ofEngine.text()).withBuild(engine.build())
                 .jsonRoute("/activity", query -> {
                     final ReplicaActivity.Reply r = feed.reply(query, state::state);
                     return new NodeEndpoint.JsonReply(r.status(), r.body());
@@ -350,6 +382,11 @@ public final class ReplicaProcess implements AutoCloseable {
 
     public Aeron aeron() {
         return aeron;
+    }
+
+    /** The embedded driver with the archive and the backup in it; null with an external driver. */
+    ClusterBackupMediaDriver embedded() {
+        return embedded;
     }
 
     public long aeronErrors() {

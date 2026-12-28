@@ -178,24 +178,27 @@ public final class ArchiveBoot {
             case "ARCHIVE_NO_CHECKSUM_MARKER", "ARCHIVE_MARKER_INVALID", "ARCHIVE_CATALOG_MISSING",
                  "ARCHIVE_MARKER_CONTRADICTED" -> "this directory was not created with record checksums by this"
                     + " archive boot: copy it aside, restore this member (empty member directory, then rejoin from a"
-                    + " healthy quorum or restore from shadow or bundle per the member-restore runbook)";
+                    + " healthy quorum or restore from shadow or bundle per the member-restore runbook) " + EngineLifecycle.JOURNAL_ASIDE;
             case "CRC32C_UNAVAILABLE" -> "start the JVM with " + ADD_OPENS_FLAG
                     + " (the launcher is wrong; nothing on disk is touched)";
             case "HOST_BOOT_ID_UNAVAILABLE", "ARCHIVE_HOST_STATE_MISSING", "ARCHIVE_HOST_STATE_INVALID" ->
-                    "no guess about the host's history: fix the host's boot id source, or restore this member";
-            case "HOST_RESTART_UNEXPLAINED_DAMAGE" -> "not a lost write: copy the evidence aside, reseed this member";
+                    "no guess about the host's history: fix the host's boot id source, or restore this member "
+                    + EngineLifecycle.JOURNAL_ASIDE;
+            case "HOST_RESTART_UNEXPLAINED_DAMAGE" -> "not a lost write: copy the evidence aside, reseed this"
+                    + " member " + EngineLifecycle.JOURNAL_ASIDE;
             case "HOST_RESTART_DAMAGE_BELOW_TAIL" -> "a forced write was lost: copy the evidence aside, reseed this"
-                    + " member; check the disk and the recorded sync level";
+                    + " member " + EngineLifecycle.JOURNAL_ASIDE + "; check the disk and the recorded sync level";
             case "HOST_RESTART_SNAPSHOT_DAMAGED", "HOST_RESTART_CUT_BELOW_SNAPSHOT", "HOST_RESTART_CUT_BELOW_TERM_BASE",
                  "HOST_RESTART_CUT_BELOW_PEER_LOG_START", "HOST_RESTART_CUT_UNSUPPORTED_KIND",
                  "HOST_RESTART_JOURNAL_GAP", "HOST_RESTART_CUT_BELOW_LEADER_LOG_START", "HOST_RESTART_CATALOG_STALE",
                  "FLAGGED_LOSS_BELOW_LEADER_LOG_START" ->
-                    "reseed this member";
+                    "reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
             case "LOG_DATA_MISSING" -> "acknowledged log is missing on disk: copy the directory aside as evidence,"
-                    + " check the disk, reseed this member";
+                    + " check the disk, reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
             case "ARCHIVE_CHECKSUM_CONFIG" -> "remove the Aeron replay checksum property; replay checksums stay off";
             default -> "not a process-kill tail: copy the directory aside as evidence, restore this member (empty"
-                    + " member directory, then rejoin or restore per the member-restore runbook); if a majority"
+                    + " member directory, then rejoin or restore per the member-restore runbook) "
+                    + EngineLifecycle.JOURNAL_ASIDE + "; if a majority"
                     + " refuses, stop and escalate, do not edit files";
         };
     }

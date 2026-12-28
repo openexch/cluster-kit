@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.openexchange.cluster.journal;
 
+import com.openexchange.cluster.CountersFile;
 import com.openexchange.cluster.EngineLifecycle;
 import com.openexchange.cluster.OffBoxWatermark;
 import io.aeron.archive.client.AeronArchive;
@@ -122,7 +123,7 @@ public final class JournalRetentionAgent {
     private final Consumer<String> err;
 
     private OffBoxWatermark.Mode offBoxMode = OffBoxWatermark.Mode.OFF;
-    private LongSupplier commitPosition = () -> -1;
+    private long offBoxMaxHoldBytes = OffBoxWatermark.NO_MAX_HOLD;
     private volatile String passFailure;
     private volatile AgentState agentState = AgentState.NOT_RUNNING;
     private volatile String death;
@@ -172,16 +173,18 @@ public final class JournalRetentionAgent {
     }
 
     /**
-     * The off-box bound: under {@code required} no record is purged whose log position is above the off-box floor.
+     * The off-box bound: under {@code required} no record is purged whose log position is above the off-box floor,
+     * or above the limit of the hold when that is higher (the commit position less {@code maxHoldBytes}, in bytes of
+     * the cluster log as for the log itself; the bytes of a journal do not count).
      * The floor is worked out on every pass from the member's watermark file by {@link OffBoxWatermark#evaluate}, the
      * function the log pruner uses.
      *
      * @param mode           the member's {@code RETENTION_OFFBOX} mode
-     * @param commitPosition the member's commit position, below 0 when it cannot be read
+     * @param maxHoldBytes   the limit of the hold ({@link OffBoxWatermark#maxHoldBytesSetting})
      */
-    public JournalRetentionAgent offBox(final OffBoxWatermark.Mode mode, final LongSupplier commitPosition) {
+    public JournalRetentionAgent offBox(final OffBoxWatermark.Mode mode, final long maxHoldBytes) {
         this.offBoxMode = Objects.requireNonNull(mode, "mode");
-        this.commitPosition = Objects.requireNonNull(commitPosition, "commitPosition");
+        this.offBoxMaxHoldBytes = OffBoxWatermark.requireMaxHold(mode, maxHoldBytes);
         return this;
     }
 
@@ -222,6 +225,9 @@ public final class JournalRetentionAgent {
         // what was recorded since the pass before (RecordingTail). A local: no other thread, and no later thread of
         // this agent, can reach a port; a thread started after a stop begins with none.
         final Map<String, JournalRetention.AeronPort> ports = new LinkedHashMap<>();
+        // This thread's own mapping of the driver's counters file, for the commit position: the engine's Aeron client
+        // can close by itself while the thread reads. Opened by the first pass that needs it.
+        final CountersFile[] counters = {null};
         try {
             out.accept(JournalRetention.LOG + "started: " + settings + " (clusterDir=" + clusterDir + ")");
             while (mine()) {
@@ -234,7 +240,7 @@ public final class JournalRetentionAgent {
                     if (archive == null) {
                         archive = AeronArchive.connect(archiveContext.clone());
                     }
-                    failed = passAll(archive, ports);
+                    failed = passAll(archive, ports, counters);
                     passFailure = null; // the session connected; a journal's own failure is in its status
                     if (failed == null) {
                         agentState = AgentState.RUNNING;
@@ -283,7 +289,16 @@ public final class JournalRetentionAgent {
             }
             ports.clear();
             CloseHelper.quietClose(archive);
+            CloseHelper.quietClose(counters[0]);
         }
+    }
+
+    /** The consensus module's commit position, or -1 when its counter is not published. */
+    private long commitPosition(final CountersFile[] counters) {
+        if (counters[0] == null) {
+            counters[0] = CountersFile.open(CountersFile.driverDirectoryName(archiveContext));
+        }
+        return counters[0].clusterCounter(io.aeron.AeronCounters.CLUSTER_COMMIT_POSITION_TYPE_ID, clusterId);
     }
 
     /** Whether a failure is {@link #stop} interrupting a call in flight: a stop, not a failure. */
@@ -297,7 +312,8 @@ public final class JournalRetentionAgent {
      *
      * @return the first failure, or null when every journal's pass completed
      */
-    private Throwable passAll(final AeronArchive archive, final Map<String, JournalRetention.AeronPort> ports) {
+    private Throwable passAll(final AeronArchive archive, final Map<String, JournalRetention.AeronPort> ports,
+                              final CountersFile[] counters) {
         Throwable first = null;
         for (final JournalRetention retention : retentions) {
             final String journal = retention.profile().journal();
@@ -305,7 +321,7 @@ public final class JournalRetentionAgent {
                 if (!mine()) {
                     return new InterruptedException("the journal retention thread was stopped");
                 }
-                passOne(archive, retention, ports);
+                passOne(archive, retention, ports, counters);
             } catch (final Throwable t) {
                 if (stopping(t)) {
                     return t;
@@ -328,7 +344,7 @@ public final class JournalRetentionAgent {
     }
 
     private void passOne(final AeronArchive archive, final JournalRetention retention,
-                         final Map<String, JournalRetention.AeronPort> ports) {
+                         final Map<String, JournalRetention.AeronPort> ports, final CountersFile[] counters) {
         final String journal = retention.profile().journal();
         beforePass.accept(journal);
         final long genesis = genesisId.getAsLong();
@@ -336,8 +352,13 @@ public final class JournalRetentionAgent {
         JournalRetention.OffBox offBox = JournalRetention.OffBox.NONE;
         if (offBoxMode != OffBoxWatermark.Mode.OFF && retention.mode() != JournalRetention.Mode.OFF) {
             final OffBoxWatermark.Evaluation e = OffBoxWatermark.evaluate(offBoxMode,
-                OffBoxWatermark.read(clusterDir), engine, clusterId, genesis, commitPosition.getAsLong());
+                OffBoxWatermark.read(clusterDir), engine, clusterId, genesis, commitPosition(counters),
+                offBoxMaxHoldBytes);
             offBox = new JournalRetention.OffBox(offBoxMode, e);
+            if (e.limited()) {
+                out.accept(JournalRetention.LOG + "the off-box hold is at its limit (" + e + "): records of the "
+                    + journal + " journal up to log position " + e.limitFloor + " are held by its readers alone");
+            }
             if (offBoxMode == OffBoxWatermark.Mode.REPORT) {
                 out.accept(JournalRetention.LOG + OffBoxWatermark.MODE_ENV + "=report: the off-box floor (" + e
                     + ") is not applied to the " + journal + " journal");

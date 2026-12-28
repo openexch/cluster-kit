@@ -134,4 +134,21 @@ public class WitnessAlarmTest {
         assertEquals(8_000, WitnessAlarm.newestAligned(scan(standbyOnly, aligned)).logPosition());
         assertNull(WitnessAlarm.newestAligned(scan(standbyOnly)));
     }
+
+    @Test
+    public void withEveryFollowerWritingASecondFollowersImageIsMissingAndNoReplica() {
+        final WitnessAlarm a = new WitnessAlarm(WINDOW, ORIGINS).everyFollower();
+        final long p = 5_000_000;
+        final LogicalShadow one = group(p, copy(F1, p, ShadowKind.ALIGNED, ShadowEntry.State.VERIFIED));
+        assertNull(a.observe(0, one).criticalLine());
+        final String line = a.observe(WINDOW, one).criticalLine();
+        assertTrue(line, line.endsWith("has producers [F1]; a second follower's image is missing"));
+        assertEquals(0, a.missing(ProducerKind.REPLICA));
+        assertEquals(1, a.missing(ProducerKind.FOLLOWER));
+        final ShadowProducer f2 = new ShadowProducer(0, ProducerKind.FOLLOWER, 2);
+        final LogicalShadow two = group(p, copy(F1, p, ShadowKind.ALIGNED, ShadowEntry.State.VERIFIED),
+                copy(f2, p, ShadowKind.ALIGNED, ShadowEntry.State.VERIFIED));
+        assertEquals(Set.of("F1", "F2"), a.observe(WINDOW + 1, two).producers());
+        assertFalse(a.holding());
+    }
 }

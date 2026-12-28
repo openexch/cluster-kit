@@ -56,6 +56,14 @@ enum NegativeControl {
     RETENTION_ANCHOR_PIN_OFF,
     /** Retention does not pin the restore base at or below P_cm: without an anchor only the newest is pinned. */
     RETENTION_BASE_PIN_OFF,
+    /** Retention does not pin the base of a leader that left at an election the log still reaches back to. */
+    RETENTION_RETURN_PIN_OFF,
+    /** A term's pin for a former leader ends at the term's own base, not at the next term's. */
+    RETENTION_RETURN_PIN_OWN_BASE,
+    /** Unreadable terms count as no terms, and the pass purges. */
+    RETENTION_UNREADABLE_TERMS_PURGE,
+    /** A full newest image is pruned to P_cm although two images of one position disagree. */
+    FLOOR_CONFLICT_HOLD_OFF,
     /** The floor's anchor rule is read as any-verified whatever the setting says. */
     ANCHOR_RULE_IGNORED,
     /** Witnesses are counted per recording instead of per distinct producer. */
@@ -87,8 +95,6 @@ enum NegativeControl {
     WITNESS_PULL_OFF,
     /** Producer window guard: the window leg always produces. */
     WINDOW_GUARD_OFF,
-    /** Producer window guard: the liveness leg always produces. */
-    LIVENESS_BOUND_OFF,
     /** Crashed-write sweep: another producer's crashed copies are swept too. */
     SWEEP_OTHER_PRODUCERS,
     /** Puller: the current leader's archive endpoint is listed and pulled from like any source. */

@@ -64,4 +64,16 @@ public interface ReplicaEngine {
     default BuildInfo build() {
         return BuildInfo.of(getClass());
     }
+
+    /**
+     * The engine's own series for the replica's {@code /metrics}: whole Prometheus lines, appended after the replica's.
+     * Empty by default. The names must not be the replica's ({@code shadow_*}, {@code replica_*}).
+     *
+     * <p>Called once per scrape on a thread of its own, while the follower thread applies the log: read plain values and
+     * counters, take no lock the follower needs. An exception, a line that is no exposition line, or no answer within 500 ms
+     * costs this scrape the engine's series and nothing else ({@code shadow_replica_engine_metrics_missed_total}).</p>
+     */
+    default String metrics() {
+        return "";
+    }
 }

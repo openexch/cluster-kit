@@ -35,6 +35,10 @@ public class JournalRetentionOffBoxTest {
     private static final int SEG = FakeJournalArchive.SEG;
     private static final long COMMIT = JournalRig.logPositionOf(160);
 
+    /** The smallest limit of the hold; {@link #COMMIT} is below it, so only a raised commit position reaches it. */
+    private static final long LIMIT = OffBoxWatermark.MIN_MAX_HOLD_BYTES;
+
+    private long commit = COMMIT;
     private File clusterDir;
     private FakeJournalArchive archive;
     private final List<String> out = new ArrayList<>();
@@ -64,7 +68,7 @@ public class JournalRetentionOffBoxTest {
 
     private OffBox offBox(final OffBoxWatermark.Mode mode) {
         return new OffBox(mode, OffBoxWatermark.evaluate(mode, OffBoxWatermark.read(clusterDir), "core", 0, GENESIS,
-            COMMIT));
+            commit, LIMIT));
     }
 
     private Report pass(final OffBoxWatermark.Mode mode) {
@@ -136,6 +140,51 @@ public class JournalRetentionOffBoxTest {
         watermark(JournalRig.logPositionOf(60), GENESIS);
         assertEquals(State.VALID, pass(OffBoxWatermark.Mode.REQUIRED).evaluation.state);
         assertEquals(3L * SEG, archive.start(2));
+    }
+
+    /**
+     * The limit of the hold bounds the journal as it bounds the log: past it, records at or below the commit position
+     * less the limit go with no watermark, an invalid one or one that stands still. The readers hold beyond it.
+     */
+    @Test
+    public void theLimitOfTheHoldEndsItAndTheReadersStillHold() throws Exception {
+        // one byte below the limit: held from the start, as without a limit
+        commit = LIMIT;
+        assertEquals(State.OFFBOX_HOLD, pass(OffBoxWatermark.Mode.REQUIRED).evaluation.state);
+        assertTrue(archive.purges.isEmpty());
+
+        // the limit has moved to journalSeq 60's log position: the same cut as a watermark there
+        final long floor = JournalRig.logPositionOf(60);
+        commit = LIMIT + floor;
+        JournalAudit.Snapshot before = archive.snapshot();
+        Report report = pass(OffBoxWatermark.Mode.REQUIRED);
+        assertEquals(State.VALID, report.evaluation.state);
+        assertEquals(floor, report.evaluation.logFloor);
+        JournalAudit.check(before, archive.snapshot(), truth(floor));
+        assertEquals(3L * SEG, archive.start(2));
+
+        // an invalid file, then a valid one far behind: the limit decides both times
+        Files.createDirectories(OffBoxWatermark.file(clusterDir).getParent());
+        Files.write(OffBoxWatermark.file(clusterDir), new byte[] {'x', '\n'});
+        commit = LIMIT + JournalRig.logPositionOf(70);
+        assertEquals(State.VALID, pass(OffBoxWatermark.Mode.REQUIRED).evaluation.state);
+        assertEquals(4L * SEG, archive.start(2));
+        watermark(JournalRig.logPositionOf(10), GENESIS);
+        commit = LIMIT + JournalRig.logPositionOf(85);
+        assertEquals(JournalRig.logPositionOf(85), pass(OffBoxWatermark.Mode.REQUIRED).evaluation.logFloor);
+        assertEquals(5L * SEG, archive.start(2));
+
+        // the limit is past every record; the reader has applied 1..100: nothing above that goes
+        commit = 10 * LIMIT;
+        before = archive.snapshot();
+        report = pass(OffBoxWatermark.Mode.REQUIRED);
+        assertEquals(100, report.evaluation.safeSeq);
+        JournalAudit.check(before, archive.snapshot(), truth(10 * LIMIT));
+        assertEquals("only the reader bounds the purge", 6L * SEG, archive.start(2));
+
+        // a watermark above the limit is the floor again
+        watermark(9 * LIMIT + 5, GENESIS);
+        assertEquals(9 * LIMIT + 5, pass(OffBoxWatermark.Mode.REQUIRED).evaluation.logFloor);
     }
 
     @Test

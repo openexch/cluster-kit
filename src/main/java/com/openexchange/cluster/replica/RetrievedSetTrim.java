@@ -51,15 +51,17 @@ public final class RetrievedSetTrim {
 
     /** The valid SNAPSHOT entries of the backup RecordingLog, newest position first (read side, as {@code ArchiveHousekeeping.purgeBelow} reads them). */
     static TreeMap<Long, List<RecordingLog.Entry>> sets(final File clusterDir) {
+        return sets(new com.openexchange.cluster.RecordingLogReader(clusterDir));
+    }
+
+    static TreeMap<Long, List<RecordingLog.Entry>> sets(final com.openexchange.cluster.RecordingLogReader reader) {
         final TreeMap<Long, List<RecordingLog.Entry>> byPosition = new TreeMap<>(java.util.Comparator.reverseOrder());
-        if (!new File(clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
+        if (!reader.exists()) {
             return byPosition;
         }
-        try (RecordingLog log = new RecordingLog(clusterDir, false)) {
-            for (final RecordingLog.Entry e : log.entries()) {
-                if (e.type == RecordingLog.ENTRY_TYPE_SNAPSHOT && e.isValid) {
-                    byPosition.computeIfAbsent(e.logPosition, k -> new ArrayList<>()).add(e);
-                }
+        for (final RecordingLog.Entry e : reader.read().entries()) {
+            if (e.type == RecordingLog.ENTRY_TYPE_SNAPSHOT && e.isValid) {
+                byPosition.computeIfAbsent(e.logPosition, k -> new ArrayList<>()).add(e);
             }
         }
         return byPosition;
@@ -69,16 +71,16 @@ public final class RetrievedSetTrim {
      * @param purge false for the SET_TRIM_OFF control: measure, purge nothing
      */
     public Pass apply(final File clusterDir, final AeronArchive archive, final boolean purge) {
-        return apply(clusterDir, archive, purge, Set.of());
+        return apply(new com.openexchange.cluster.RecordingLogReader(clusterDir), archive, purge, Set.of());
     }
 
     /**
      * @param purge  false for the SET_TRIM_OFF control: measure, purge nothing
      * @param pinned positions never purged and not counted toward K
      */
-    public Pass apply(final File clusterDir, final AeronArchive archive, final boolean purge,
-                      final Set<Long> pinned) {
-        final TreeMap<Long, List<RecordingLog.Entry>> sets = sets(clusterDir);
+    public Pass apply(final com.openexchange.cluster.RecordingLogReader recordingLog, final AeronArchive archive,
+                      final boolean purge, final Set<Long> pinned) {
+        final TreeMap<Long, List<RecordingLog.Entry>> sets = sets(recordingLog);
         int index = 0;
         int present = 0;
         long bytes = 0;

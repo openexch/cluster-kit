@@ -531,7 +531,7 @@ public final class MemberCompat {
 
     private static String unreadable(final Path file, final String why) {
         return "member version check: " + file + " is unreadable (" + why + "); delete it only together with a"
-                + " reseed of this member";
+                + " reseed of this member, " + EngineLifecycle.JOURNAL_ASIDE;
     }
 
     /** Replace the file: temp file, fsync, atomic rename, fsync of the directory. */
@@ -559,7 +559,8 @@ public final class MemberCompat {
             writeSeen(clusterDir, seen);
         } catch (final IOException e) {
             throw new UncheckedIOException("member version check: cannot write " + seenFile(clusterDir) + " (" + e
-                    + "); delete it only together with a reseed of this member", e);
+                    + "); delete it only together with a reseed of this member, "
+                    + EngineLifecycle.JOURNAL_ASIDE, e);
         }
     }
 
@@ -599,7 +600,7 @@ public final class MemberCompat {
                 writeSeen(clusterDir, next);
             } catch (final IOException e) {
                 return "member version check: cannot write " + seenFile(clusterDir) + " (" + e + "); delete it only"
-                        + " together with a reseed of this member";
+                        + " together with a reseed of this member, " + EngineLifecycle.JOURNAL_ASIDE;
             }
         }
         return null;

@@ -138,6 +138,7 @@ public final class ReplicaMetrics {
         line(sb, "shadow_retrieved_sets_purged_total", hk == null ? 0 : hk.retrievedSetsPurgedTotal());
         line(sb, "shadow_retrieved_bytes", hk == null ? -1 : hk.retrievedBytes());
         line(sb, "shadow_log_purge_position", hk == null ? -1 : hk.logPurgePosition());
+        line(sb, "archive_sessions_reopened_total", com.openexchange.cluster.ArchiveSessions.reopenedTotal());
         line(sb, "shadow_replica_housekeeping_errors_total", hk == null ? 0 : hk.errorsTotal());
         line(sb, "shadow_replica_crashed_writes_purged_total", hk == null ? 0 : hk.crashedWritesPurgedTotal());
         line(sb, "shadow_replica_orphan_recordings", follower.orphanRecordings().size());

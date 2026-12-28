@@ -13,6 +13,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -22,11 +24,24 @@ import java.util.function.LongSupplier;
  * <p>The fact is about storage outside the cluster and it bounds a node-local delete, so it is not carried in the
  * replicated log. It lives in one small file per member, {@code <clusterDir>/retention/offbox-watermark}, written by
  * a command run on the member's host ({@link OffBoxWatermarkTool}). The log pruner reads the file on every pass and
- * never purges past it when {@link #MODE_ENV} is {@code required}.</p>
+ * does not purge past it when {@link #MODE_ENV} is {@code required}, up to the limit below.</p>
  *
  * <p>A purge cannot be undone, so every doubtful input holds the log: a lost file, an unreadable file, a file of
  * another cluster, a position above this member's commit position. Nothing is remembered between two evaluations;
  * the answer is always worked out from the file and the commit position as they are now.</p>
+ *
+ * <h2>The limit of the hold</h2>
+ *
+ * <p>A copy that is away must cost history off the hosts, never a disk or an engine. So the hold keeps at most
+ * {@link #MAX_HOLD_BYTES_ENV} bytes of log behind this member's commit position, whatever the state of the file:
+ * the bound the purge takes is the greater of the floor below and {@code commit position - limit}
+ * ({@link Evaluation#appliedFloor()}). The limit only ends <em>this</em> hold. The purge still takes the lowest of all
+ * its bounds, so this node's own snapshot, the shadow floor and the retention floor hold beyond it, and so do a
+ * journal's readers. Log purged past the floor is a gap in the off-box copy: it is recorded before it is purged
+ * ({@link OffBoxGaps}), counted, and said. The hold is whole again as soon as the off-box position is past the gap.</p>
+ *
+ * <p>The limit is counted from the commit position. While that cannot be read there is no limit: the consensus module
+ * is not up then, and the log does not grow.</p>
  *
  * <h2>The evaluation</h2>
  *
@@ -85,7 +100,28 @@ public final class OffBoxWatermark {
     public static final long MIN_STALE_MS = 1_000;
     public static final long MAX_STALE_MS = 604_800_000;
 
+    /**
+     * The most log, in bytes behind the commit position, that is held for the off-box copy. Required under
+     * {@code required}; under {@code off} and {@code report} it may be left out, and is checked when it is given.
+     */
+    public static final String MAX_HOLD_BYTES_ENV = "RETENTION_OFFBOX_MAX_HOLD_BYTES";
+    public static final String MAX_HOLD_BYTES_PROP = "retention.offbox.max.hold.bytes";
+    /** The shortest segment an archive can have; {@link #checkBoot} refuses a limit below the member's own segment. */
+    public static final long MIN_MAX_HOLD_BYTES = 1L << 16;
+    public static final long MAX_MAX_HOLD_BYTES = 1L << 40;
+    /** No limit was given ({@code off} and {@code report} only). */
+    public static final long NO_MAX_HOLD = -1;
+    /**
+     * How far past the limit the log may reach before it is an alarm, in segments: the one a purge cannot cut, and what
+     * is recorded between two passes.
+     */
+    static final int OVER_LIMIT_SEGMENTS = 4;
+    /** A line about a gap that stays open, or about a hold that stays long, is repeated this often. */
+    static final long REPEAT_MS = 3_600_000;
+
     public static final String DIRECTORY = "retention";
+    /** Beside it: the mode this member last ran with. */
+    static final String MODE_FILE_NAME = "offbox-last-mode";
     public static final String FILE_NAME = "offbox-watermark";
     public static final String FORMAT = "offbox-watermark/1";
     public static final String ENGINE_CORE = "core";
@@ -261,18 +297,38 @@ public final class OffBoxWatermark {
         public final Record record;
         /** Why the state is not VALID, in words; null when it is VALID or OFF. */
         public final String detail;
+        /** The hold ends here whatever the file says: the commit position less the limit; 0 while it is not reached. */
+        public final long limitFloor;
+        /** This member's commit position, below 0 when it could not be read. */
+        public final long commitPosition;
 
-        Evaluation(final Mode mode, final State state, final long floor, final Record record, final String detail) {
+        Evaluation(final Mode mode, final State state, final long floor, final Record record, final String detail,
+                   final long limitFloor, final long commitPosition) {
             this.mode = mode;
             this.state = state;
             this.floor = floor;
             this.record = record;
             this.detail = detail;
+            this.limitFloor = limitFloor;
+            this.commitPosition = commitPosition;
         }
 
-        /** The bound the purge takes: the floor under {@code required}, nothing under {@code off} and {@code report}. */
+        /** Where the hold ends: the floor of the table, or the limit of the hold when that is higher. */
+        public long boundedFloor() {
+            return Math.max(floor, limitFloor);
+        }
+
+        /**
+         * The bound the purge takes: {@link #boundedFloor()} under {@code required}, nothing under {@code off} and
+         * {@code report}.
+         */
         public long appliedFloor() {
-            return mode == Mode.REQUIRED ? floor : NO_CONSTRAINT;
+            return mode == Mode.REQUIRED ? boundedFloor() : NO_CONSTRAINT;
+        }
+
+        /** Whether the hold has reached its limit: log above the floor of the table is no longer held for the copy. */
+        public boolean limited() {
+            return mode == Mode.REQUIRED && limitFloor > floor;
         }
 
         /** Under {@code required} every state but VALID is a hold the operator must see. */
@@ -283,6 +339,7 @@ public final class OffBoxWatermark {
         @Override
         public String toString() {
             return "mode=" + mode.text() + " state=" + state + " floor=" + describe(floor)
+                + (limited() ? " limit=" + limitFloor : "")
                 + (detail == null ? "" : " (" + detail + ")");
         }
     }
@@ -291,6 +348,8 @@ public final class OffBoxWatermark {
     static volatile boolean skipDigestForTest;
     static volatile boolean absentIsNoConstraintForTest;
     static volatile boolean aheadCheckOffForTest;
+    /** The limit's negative control: the hold has no end. */
+    static volatile boolean limitOffForTest;
 
     private final File clusterDir;
     private final String engine;
@@ -299,12 +358,29 @@ public final class OffBoxWatermark {
     private final Mode mode;
     private final long alarmBytes;
     private final long staleMs;
+    private final long maxHoldBytes;
 
     private volatile State lastState;
     private volatile long lastPositionBytes = -1;
     private volatile long lastReleasedBytes = NO_RELEASE;
     private volatile long lastAgeMs = -1;
     private volatile long lastHeldBytes;
+    private volatile long lastBehindBytes = -1;
+    private volatile long lastLogBytes = -1;
+    /** The age of the pruner's last wake, asked when the gauge is read; set by the pruner this is wired into. */
+    private volatile LongSupplier wakeAgeMs = () -> -1;
+    private long overLimitSaidMs = NEVER;
+    private String overLimitSaid;
+
+    // The gaps. Written by the pruner thread only; the list is replaced, never changed.
+    private volatile List<OffBoxGaps.Gap> gaps;
+    private List<OffBoxGaps.Gap> gapsBeforePurge;
+    private String gapsInvalid;
+    private volatile boolean gapsUnsaved;
+    private long gapsUnsavedSaidMs = NEVER;
+    private long gapSaidMs = NEVER;
+    private long behindSaidMs = NEVER;
+    private static final long NEVER = Long.MIN_VALUE;
 
     /**
      * The watermark of this member, with the mode and the alarm thresholds read from the settings (environment
@@ -318,13 +394,18 @@ public final class OffBoxWatermark {
      */
     public OffBoxWatermark(final File clusterDir, final String engine, final int clusterId,
                            final LongSupplier genesisId) {
-        this(clusterDir, engine, clusterId, genesisId, modeSetting(), alarmBytesSetting(), staleMsSetting());
+        this(clusterDir, engine, clusterId, genesisId, modeSetting(), alarmBytesSetting(), staleMsSetting(),
+            maxHoldBytesSetting(modeSetting()));
     }
 
-    /** As above with the settings given (tests; a host that parses the settings itself). */
+    /**
+     * As above with the settings given (tests; a host that parses the settings itself).
+     *
+     * @param maxHoldBytes the limit of the hold; {@link #NO_MAX_HOLD} only under {@code off} and {@code report}
+     */
     public OffBoxWatermark(final File clusterDir, final String engine, final int clusterId,
                            final LongSupplier genesisId, final Mode mode, final long alarmBytes,
-                           final long staleMs) {
+                           final long staleMs, final long maxHoldBytes) {
         if (!ENGINE_CORE.equals(engine) && !ENGINE_MATCH.equals(engine)) {
             throw new IllegalArgumentException("engine must be core or match, got '" + engine + "'");
         }
@@ -335,34 +416,65 @@ public final class OffBoxWatermark {
         this.mode = java.util.Objects.requireNonNull(mode, "mode");
         this.alarmBytes = alarmBytes;
         this.staleMs = staleMs;
+        this.maxHoldBytes = requireMaxHold(mode, maxHoldBytes);
         this.lastState = mode == Mode.OFF ? State.OFF : State.ABSENT;
+        final OffBoxGaps.Read recorded = OffBoxGaps.read(clusterDir);
+        this.gaps = List.copyOf(recorded.gaps());
+        this.gapsInvalid = recorded.invalid();
+        this.gapsUnsaved = gapsInvalid != null; // said, set aside and started again on the first wake
+    }
+
+    /** {@code maxHoldBytes}, refused when {@code required} has none: a hold without an end is not a mode. */
+    public static long requireMaxHold(final Mode mode, final long maxHoldBytes) {
+        if (maxHoldBytes < MIN_MAX_HOLD_BYTES && (mode == Mode.REQUIRED || maxHoldBytes != NO_MAX_HOLD)) {
+            throw new IllegalArgumentException("the limit of the off-box hold must be at least " + MIN_MAX_HOLD_BYTES
+                + " bytes, got " + maxHoldBytes);
+        }
+        return maxHoldBytes;
     }
 
     // ------------------------------------------------------------------ settings
 
     /**
-     * Parse and range check the three settings without wiring anything, so a bad value refuses the start.
+     * Parse and range check the four settings without wiring anything, so a bad value refuses the start.
      *
      * @throws IllegalArgumentException naming the setting and its values or range
      */
     public static void checkSettings() {
-        modeSetting();
+        final Mode mode = modeSetting();
         alarmBytesSetting();
         staleMsSetting();
+        maxHoldBytesSetting(mode);
     }
 
     /**
-     * The boot check that needs the cluster directory: {@code off} with a watermark file present refuses the start.
-     * An explicit absence is the only way to "no constraint"; a setting that was lost must not become one.
+     * The boot check that needs the cluster directory and the archive's settings: {@code off} with a watermark file
+     * present refuses the start, and so does a limit of the hold below one log segment. An explicit absence is the only
+     * way to "no constraint"; a setting that was lost must not become one.
      *
+     * @param logSegmentBytes the segment file length of the archive that records the cluster log
      * @throws IllegalArgumentException with the refusal line
      */
-    public static void checkBoot(final File clusterDir) {
+    public static void checkBoot(final File clusterDir, final long logSegmentBytes) {
         checkSettings();
-        final String refusal = offWithFileRefusal(modeSetting(), clusterDir);
+        final Mode mode = modeSetting();
+        final String refusal = offWithFileRefusal(mode, clusterDir);
         if (refusal != null) {
             throw new IllegalArgumentException(refusal);
         }
+        final String tooShort = maxHoldRefusal(maxHoldBytesSetting(mode), logSegmentBytes);
+        if (tooShort != null) {
+            throw new IllegalArgumentException(tooShort);
+        }
+    }
+
+    /** The refusal line for a limit below one log segment, the least a purge removes; or null. */
+    static String maxHoldRefusal(final long maxHoldBytes, final long logSegmentBytes) {
+        if (logSegmentBytes <= 0) {
+            return "the log's segment length must be above 0, got " + logSegmentBytes;
+        }
+        return maxHoldBytes == NO_MAX_HOLD || maxHoldBytes >= logSegmentBytes ? null
+            : MAX_HOLD_BYTES_ENV + " " + maxHoldBytes + " is below one log segment (" + logSegmentBytes + " bytes)";
     }
 
     /** The refusal line for {@code off} with a file present, or null. */
@@ -402,6 +514,21 @@ public final class OffBoxWatermark {
     static long staleMsSetting() {
         return EngineLifecycle.rangedSetting(STALE_MS_ENV, STALE_MS_PROP, MIN_STALE_MS,
             MAX_STALE_MS);
+    }
+
+    /**
+     * The limit of the hold: required under {@code required}, else {@link #NO_MAX_HOLD} when it is not set. One that
+     * is set is range checked in every mode.
+     */
+    public static long maxHoldBytesSetting(final Mode mode) {
+        return maxHoldBytesSetting(mode, System.getenv(MAX_HOLD_BYTES_ENV), System.getProperty(MAX_HOLD_BYTES_PROP));
+    }
+
+    static long maxHoldBytesSetting(final Mode mode, final String envValue, final String propValue) {
+        final boolean unset = (envValue == null || envValue.isEmpty()) && (propValue == null || propValue.isEmpty());
+        return unset && mode != Mode.REQUIRED ? NO_MAX_HOLD
+            : EngineLifecycle.parseRanged(MAX_HOLD_BYTES_ENV, envValue, MAX_HOLD_BYTES_PROP, propValue,
+                MIN_MAX_HOLD_BYTES, MAX_MAX_HOLD_BYTES);
     }
 
     // ------------------------------------------------------------------ the file
@@ -562,6 +689,32 @@ public final class OffBoxWatermark {
         }
     }
 
+    // ------------------------------------------------------------------ the mode of the run before
+
+    /**
+     * Once per process, before the first purge: a member that ran with {@code required} and starts with {@code off}
+     * says so. With a watermark file the start is refused ({@link #checkBoot}); a store that was never reached left no
+     * file, and the hold would end without a word.
+     */
+    void noteMode(final Consumer<String> err) {
+        final Path file = clusterDir.toPath().resolve(DIRECTORY).resolve(MODE_FILE_NAME);
+        try {
+            final String before = Files.exists(file) ? Files.readString(file).trim() : null;
+            if (mode == Mode.OFF && Mode.REQUIRED.text.equals(before)) {
+                err.accept("[OFFBOX] CRITICAL: " + MODE_ENV + " was required when this member last ran and is off now."
+                    + " There is no watermark file: the off-box store was never reached, or the file was cleared. The"
+                    + " cluster log is purged from now on without a copy outside the cluster");
+            }
+            if (!mode.text.equals(before)) {
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, mode.text + "\n");
+                syncDirectory(file.getParent());
+            }
+        } catch (final IOException unreadable) {
+            err.accept("[OFFBOX] CRITICAL: the off-box mode of the run before is unknown (" + file + "): " + unreadable);
+        }
+    }
+
     // ------------------------------------------------------------------ evaluation
 
     /**
@@ -574,49 +727,57 @@ public final class OffBoxWatermark {
      * @param clusterId      this member's cluster id
      * @param genesisId      the genesis id this member has recorded, 0 or below while it has none
      * @param commitPosition this member's commit position, below 0 when it could not be read
+     * @param maxHoldBytes   the limit of the hold, {@link #NO_MAX_HOLD} for none ({@code off} and {@code report})
      */
     public static Evaluation evaluate(final Mode mode, final Read file, final String engine, final int clusterId,
-                                      final long genesisId, final long commitPosition) {
+                                      final long genesisId, final long commitPosition, final long maxHoldBytes) {
+        requireMaxHold(mode, maxHoldBytes);
+        final long limitFloor = mode == Mode.OFF || maxHoldBytes == NO_MAX_HOLD || commitPosition < 0
+            || limitOffForTest ? 0 : Math.max(0, commitPosition - maxHoldBytes);
         if (mode == Mode.OFF) {
             return file.absent()
-                ? new Evaluation(mode, State.OFF, NO_CONSTRAINT, null, null)
+                ? new Evaluation(mode, State.OFF, NO_CONSTRAINT, null, null, limitFloor, commitPosition)
                 : new Evaluation(mode, State.IGNORED, NO_CONSTRAINT, file.record,
-                    "a watermark file exists and " + MODE_ENV + "=off ignores it");
+                    "a watermark file exists and " + MODE_ENV + "=off ignores it", limitFloor, commitPosition);
         }
         if (file.absent()) {
             return new Evaluation(mode, State.ABSENT, absentIsNoConstraintForTest ? NO_CONSTRAINT : 0, null,
-                "no watermark file: nothing is known to be off-box");
+                "no watermark file: nothing is known to be off-box", limitFloor, commitPosition);
         }
         if (!file.valid()) {
-            return new Evaluation(mode, State.INVALID, 0, null, file.invalid);
+            return new Evaluation(mode, State.INVALID, 0, null, file.invalid, limitFloor, commitPosition);
         }
         final Record r = file.record;
         if (genesisId <= 0) {
-            return new Evaluation(mode, State.UNBOUND, 0, r, "this member has no recorded genesis id yet");
+            return new Evaluation(mode, State.UNBOUND, 0, r, "this member has no recorded genesis id yet",
+                limitFloor, commitPosition);
         }
         if (!r.engine.equals(engine) || r.clusterId != clusterId || r.genesisId != genesisId) {
             return new Evaluation(mode, State.FOREIGN, 0, r, "the file is for engine=" + r.engine + " cluster_id="
                 + r.clusterId + " genesis_id=" + r.genesisId + ", this member is engine=" + engine + " cluster_id="
-                + clusterId + " genesis_id=" + genesisId);
+                + clusterId + " genesis_id=" + genesisId, limitFloor, commitPosition);
         }
         if (!aheadCheckOffForTest) {
             if (commitPosition < 0) {
                 return new Evaluation(mode, State.AHEAD, 0, r,
-                    "this member's commit position could not be read, so the watermark cannot be checked against it");
+                    "this member's commit position could not be read, so the watermark cannot be checked against it",
+                    limitFloor, commitPosition);
             }
             if (r.logPositionBytes > commitPosition) {
                 return new Evaluation(mode, State.AHEAD, 0, r, "log_position_bytes " + r.logPositionBytes
-                    + " is above this member's commit position " + commitPosition);
+                    + " is above this member's commit position " + commitPosition, limitFloor, commitPosition);
             }
         }
-        return new Evaluation(mode, State.VALID, r.floor(), r, null);
+        return new Evaluation(mode, State.VALID, r.floor(), r, null, limitFloor, commitPosition);
     }
 
     /** Read the file now and evaluate it for this member. Updates the gauges. */
     public Evaluation evaluate(final long commitPosition, final long nowMs) {
         final Evaluation e = evaluate(mode, read(clusterDir), engine, clusterId, genesisId.getAsLong(),
-            commitPosition);
+            commitPosition, maxHoldBytes);
         lastState = e.state;
+        lastBehindBytes = e.state == State.VALID ? Math.max(0, commitPosition - e.record.logPositionBytes)
+            : -1;
         lastPositionBytes = e.state == State.VALID ? e.record.logPositionBytes : -1;
         lastReleasedBytes = e.state == State.VALID ? e.record.releasedUpToBytes : NO_RELEASE;
         lastAgeMs = e.record == null ? -1 : Math.max(0, nowMs - e.record.writtenAtEpochMs);
@@ -641,11 +802,12 @@ public final class OffBoxWatermark {
         final Record r = e.record;
         final long ageMs = r == null ? -1 : Math.max(0, nowMs - r.writtenAtEpochMs);
         final long held = e.floor == NO_CONSTRAINT || otherFloor == NO_CONSTRAINT ? 0
-            : Math.max(0, otherFloor - e.floor);
+            : Math.max(0, otherFloor - e.boundedFloor());
         lastHeldBytes = held;
         out.accept("[RETENTION] off-box: floor " + describe(e.floor) + " state " + e.state + " position "
             + (r == null ? -1 : r.logPositionBytes) + " seq " + (r == null ? -1 : r.seq) + " age " + ageMs
-            + " source " + (r == null ? "-" : r.source));
+            + " source " + (r == null ? "-" : r.source)
+            + (e.limited() ? " limited to " + e.limitFloor : ""));
         if (e.state == State.IGNORED) {
             err.accept("[RETENTION] CRITICAL: " + file(clusterDir) + " exists and " + MODE_ENV + "=off ignores it:"
                 + " this member purges without an off-box bound. Set " + MODE_ENV + "=required and restart, or"
@@ -654,9 +816,10 @@ public final class OffBoxWatermark {
         }
         if (e.state != State.VALID) {
             err.accept("[RETENTION] CRITICAL: off-box watermark " + e.state + ": " + e.detail + ". "
-                + (mode == Mode.REQUIRED ? "This member purges nothing until a correct watermark is set"
-                    + " (OffBoxWatermarkTool set)." : "Under " + MODE_ENV + "=required this member would purge"
-                    + " nothing."));
+                + (mode == Mode.REQUIRED ? (e.limited() ? "The hold has reached its limit of " + maxHoldBytes
+                    + " bytes and this member purges without an off-box copy" : "This member purges nothing")
+                    + " until a correct watermark is set (OffBoxWatermarkTool set)."
+                    : "Under " + MODE_ENV + "=required this member would purge nothing."));
         } else if (r.releasedUpToBytes > r.logPositionBytes) {
             err.accept("[RETENTION] CRITICAL: off-box hold released by operator up to " + r.releasedUpToBytes
                 + " (durable " + r.logPositionBytes + "): log in [" + r.logPositionBytes + ", "
@@ -669,14 +832,249 @@ public final class OffBoxWatermark {
         if (held > alarmBytes) {
             err.accept("[RETENTION] CRITICAL: " + held + " bytes of log are held for the off-box copy (above "
                 + ALARM_BYTES_ENV + " " + alarmBytes + "): the off-box position is " + describe(e.floor)
-                + " and this member could otherwise purge to " + otherFloor + ". The disk fills unless the"
-                + " archiver catches up or an operator releases the hold (OffBoxWatermarkTool release).");
+                + " and this member could otherwise purge to " + otherFloor + ". The disk use grows until the"
+                + " archiver catches up, an operator releases the hold (OffBoxWatermarkTool release)"
+                + (maxHoldBytes == NO_MAX_HOLD ? "." : " or the hold reaches its limit of " + maxHoldBytes
+                    + " bytes behind the commit position."));
         }
         if (ageMs > staleMs) {
             err.accept("[RETENTION] CRITICAL: the off-box watermark was written " + ageMs + " ms ago (above "
                 + STALE_MS_ENV + " " + staleMs + "), by " + r.source + " with seq " + r.seq
                 + ": the archiver is not refreshing it.");
         }
+    }
+
+    // ------------------------------------------------------------------ the gaps
+
+    /**
+     * On every wake of the pruner and before every purge: hold the gaps against the log as it is, write a record that
+     * could not be written before, and say when the hold is a quarter used.
+     *
+     * <p>A gap is log this member no longer has and the copy does not have either. So it is judged against the
+     * position that was really copied, never against the floor (an operator's release raises that one and copies
+     * nothing), and against the real start of the log, however the log came to start there: a purge at the limit or
+     * under a release, a copied position that was lowered, or a purge before {@code required} was set. A gap closes
+     * only when the copied position is at its end or past it.</p>
+     *
+     * @param logStart where this member's log starts now, below 0 when that is not known
+     */
+    void watch(final Evaluation e, final long logStart, final long nowMs, final Consumer<String> out,
+               final Consumer<String> err) {
+        if (mode != Mode.REQUIRED) {
+            return;
+        }
+        if (e.state == State.VALID && logStart >= 0) {
+            final long copied = e.record.logPositionBytes;
+            final int open = openGap();
+            if (copied < logStart) {
+                recordGap(copied, logStart, nowMs);
+            } else if (open >= 0 && copied >= gaps.get(open).toBytes()) {
+                final OffBoxGaps.Gap g = gaps.get(open);
+                replaceGap(open, new OffBoxGaps.Gap(g.genesisId(), g.fromBytes(), g.toBytes(), g.openedAtMs(),
+                    g.extendedAtMs(), nowMs));
+                gapSaidMs = NEVER;
+                out.accept("[RETENTION] off-box: the gap [" + g.fromBytes() + ", " + g.toBytes() + ") is closed: the"
+                    + " off-box position " + copied + " is past it, the log is held for the copy again");
+            }
+        }
+        saveGaps(nowMs, err);
+        sayGap(openGap(), e, nowMs, err);
+        if (e.commitPosition < 0 || e.state == State.AHEAD) {
+            return; // a member that is catching up reads a good watermark as AHEAD: nothing is known to be behind
+        }
+        final long behind = Math.max(0, e.commitPosition - (e.state == State.VALID ? e.record.logPositionBytes : 0));
+        if (behind >= maxHoldBytes / 4) {
+            if (due(behindSaidMs, nowMs)) {
+                behindSaidMs = nowMs;
+                err.accept("[RETENTION] WARNING: " + (e.state == State.VALID ? "the off-box copy is " + behind
+                    + " bytes behind the commit position " + e.commitPosition + ", a quarter or more of"
+                    : "where the off-box copy ends is not known (watermark " + e.state + ") at commit position "
+                    + e.commitPosition + ", past a quarter of") + " the hold's limit " + MAX_HOLD_BYTES_ENV + " "
+                    + maxHoldBytes + ". Past the limit the log is purged without a copy.");
+            }
+        } else if (behind < maxHoldBytes / 8) {
+            behindSaidMs = NEVER; // well below again: the next time is a new one
+        }
+    }
+
+    /** Why the log is as long as it is: a short name of the cause, and the words for it. */
+    record Held(String cause, String text) {
+    }
+
+    void pruner(final LongSupplier wakeAgeMs) {
+        this.wakeAgeMs = java.util.Objects.requireNonNull(wakeAgeMs, "wakeAgeMs");
+    }
+
+    /**
+     * On every wake, in every mode: how much log is on this member's disk, by where it really starts. Under
+     * {@code required}, log that reaches more than {@link #OVER_LIMIT_SEGMENTS} segments past the limit is an alarm:
+     * once, then hourly, and at once when another cause holds it.
+     *
+     * @param logStart     where this member's log starts now, below 0 when that is not known
+     * @param segmentBytes the log's segment length
+     * @param held         what keeps it, from the last purge pass
+     * @return the problem while there is one, else null
+     */
+    String logOnDisk(final Evaluation e, final long logStart, final long segmentBytes, final Held held,
+                     final long nowMs, final Consumer<String> err) {
+        final long bytes = e.commitPosition < 0 || logStart < 0 ? -1 : Math.max(0, e.commitPosition - logStart);
+        lastLogBytes = bytes;
+        if (mode != Mode.REQUIRED || bytes <= maxHoldBytes + OVER_LIMIT_SEGMENTS * segmentBytes) {
+            overLimitSaidMs = NEVER;
+            return null;
+        }
+        final String problem = "the log on disk is past the limit of the hold: " + bytes + " bytes from its start "
+            + logStart + " to the commit position " + e.commitPosition + ", " + MAX_HOLD_BYTES_ENV + " is "
+            + maxHoldBytes + "; held by " + held.text();
+        if (due(overLimitSaidMs, nowMs) || !held.cause().equals(overLimitSaid)) {
+            overLimitSaidMs = nowMs;
+            overLimitSaid = held.cause();
+            err.accept("[RETENTION] CRITICAL: " + problem + ". The disk use grows until that ends.");
+        }
+        return problem;
+    }
+
+    /**
+     * Before log segments are purged: when the purge goes past what is known to be copied, record the gap durably. A
+     * record that cannot be written does not stop the purge (a full disk is what the limit is there to prevent): it is
+     * kept in memory, said, and written on a later wake.
+     *
+     * @param previousStart the log's start before the purge
+     * @param newStart      the log's start after it
+     */
+    void beforePurge(final Evaluation e, final long previousStart, final long newStart, final long nowMs,
+                     final Consumer<String> err) {
+        gapsBeforePurge = null;
+        // where the copy ends is not known without a VALID file: then all of what goes counts as not copied
+        final long copied = e.state == State.VALID ? e.record.logPositionBytes : previousStart;
+        if (mode != Mode.REQUIRED || newStart <= copied) {
+            return;
+        }
+        gapsBeforePurge = gaps;
+        recordGap(copied, newStart, nowMs);
+        saveGaps(nowMs, err);
+    }
+
+    /** The purge {@link #beforePurge} announced went through: say the gap, once when it opens and then hourly. */
+    void purged(final Evaluation e, final long nowMs, final Consumer<String> err) {
+        if (gapsBeforePurge == null) {
+            return;
+        }
+        gapsBeforePurge = null;
+        saveGaps(nowMs, err); // the purge may have made the room the record needed
+        sayGap(shownGap(), e, nowMs, err);
+    }
+
+    /** The purge {@link #beforePurge} announced changed nothing: the record goes back. */
+    void purgeRefused(final long nowMs, final Consumer<String> err) {
+        if (gapsBeforePurge != null) {
+            if (!gaps.equals(gapsBeforePurge)) {
+                gaps = gapsBeforePurge;
+                gapsUnsaved = true;
+            }
+            gapsBeforePurge = null;
+            saveGaps(nowMs, err);
+        }
+    }
+
+    /** {@code [from, to)} is gone without a copy: the open gap grows to hold it, or a new one opens. */
+    private void recordGap(final long from, final long to, final long nowMs) {
+        final int open = openGap();
+        if (open < 0) {
+            final List<OffBoxGaps.Gap> more = new ArrayList<>(gaps);
+            more.add(new OffBoxGaps.Gap(Math.max(0, genesisId.getAsLong()), from, to, nowMs, nowMs, OffBoxGaps.OPEN));
+            gaps = List.copyOf(more);
+            gapsUnsaved = true;
+            gapSaidMs = NEVER;
+            return;
+        }
+        final OffBoxGaps.Gap g = gaps.get(open);
+        if (from < g.fromBytes() || to > g.toBytes()) {
+            replaceGap(open, new OffBoxGaps.Gap(g.genesisId(), Math.min(g.fromBytes(), from),
+                Math.max(g.toBytes(), to), g.openedAtMs(), nowMs, OffBoxGaps.OPEN));
+        }
+    }
+
+    private void sayGap(final int open, final Evaluation e, final long nowMs, final Consumer<String> err) {
+        if (open < 0 || !due(gapSaidMs, nowMs)) {
+            return;
+        }
+        gapSaidMs = nowMs;
+        final OffBoxGaps.Gap gap = gaps.get(open);
+        final boolean released = e.state == State.VALID && e.floor > e.record.logPositionBytes;
+        err.accept("[RETENTION] CRITICAL: GAP in the off-box copy: this member's log in [" + gap.fromBytes() + ", "
+            + gap.toBytes() + ") is gone and no off-box copy of it is known (watermark " + e.state + ", copied to "
+            + (e.state == State.VALID ? e.record.logPositionBytes : "an unknown position") + ", commit position "
+            + e.commitPosition + (e.limited() ? ", the hold is at " + MAX_HOLD_BYTES_ENV + " " + maxHoldBytes : "")
+            + (released ? ", released by an operator up to " + e.floor : "") + "). No moment inside the gap can be"
+            + " restored from the copy, and no journal record in it can be rebuilt from it. It closes when the copied"
+            + " position is past it. Recorded in " + OffBoxGaps.file(clusterDir));
+    }
+
+    /** What {@code /health} says about the gaps, or null: a gap that is open, or a record that is not on disk. */
+    String gapProblem() {
+        final int open = mode == Mode.REQUIRED ? shownGap() : -1;
+        final String gap = open < 0 ? null : "off-box gap [" + gaps.get(open).fromBytes() + ", "
+            + gaps.get(open).toBytes() + "): gone from this member's log without an off-box copy";
+        return !gapsUnsaved ? gap : (gap == null ? "" : gap + "; ") + "the off-box gap record could not be written";
+    }
+
+    /**
+     * The index of the gap that is open, or -1. Only a gap of this member's own recorded genesis counts: positions of
+     * another log, or of one nobody knows, say nothing about this one, so such a gap is kept as it is and never grows.
+     */
+    private int openGap() {
+        final long genesis = genesisId.getAsLong();
+        final List<OffBoxGaps.Gap> all = gaps;
+        for (int i = all.size() - 1; genesis > 0 && i >= 0; i--) {
+            if (all.get(i).open() && all.get(i).genesisId() == genesis) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** The gap to show as open: {@link #openGap()}, or the last one while this member has no genesis id to go by. */
+    private int shownGap() {
+        final int open = openGap();
+        final int last = gaps.size() - 1;
+        return open < 0 && last >= 0 && genesisId.getAsLong() <= 0 && gaps.get(last).open()
+            && gaps.get(last).genesisId() == 0 ? last : open;
+    }
+
+    private void replaceGap(final int index, final OffBoxGaps.Gap gap) {
+        final List<OffBoxGaps.Gap> all = new ArrayList<>(gaps);
+        all.set(index, gap);
+        gaps = List.copyOf(all);
+        gapsUnsaved = true;
+    }
+
+    private void saveGaps(final long nowMs, final Consumer<String> err) {
+        if (!gapsUnsaved) {
+            return;
+        }
+        try {
+            if (gapsInvalid != null) {
+                final Path aside = OffBoxGaps.setAside(clusterDir, nowMs);
+                err.accept("[RETENTION] CRITICAL: the off-box gap record was invalid (" + gapsInvalid + "): earlier"
+                    + " gaps are not known, " + (aside == null ? "the file has been removed since"
+                    : "the file is kept as " + aside) + " and a new record starts");
+                gapsInvalid = null;
+            }
+            OffBoxGaps.write(clusterDir, gaps);
+            gapsUnsaved = false;
+            gapsUnsavedSaidMs = NEVER;
+        } catch (final IOException e) {
+            if (due(gapsUnsavedSaidMs, nowMs)) {
+                gapsUnsavedSaidMs = nowMs;
+                err.accept("[RETENTION] CRITICAL: the off-box gap record " + OffBoxGaps.file(clusterDir) + " could not"
+                    + " be written, it is tried again on every wake: " + e + ". The gaps: " + gaps);
+            }
+        }
+    }
+
+    private static boolean due(final long saidMs, final long nowMs) {
+        return saidMs == NEVER || nowMs - saidMs >= REPEAT_MS || nowMs < saidMs;
     }
 
     static String describe(final long floor) {
@@ -714,6 +1112,21 @@ public final class OffBoxWatermark {
         return lastReleasedBytes;
     }
 
+    /** The limit of the hold in bytes, {@link #NO_MAX_HOLD} when none was given. */
+    public long maxHoldBytes() {
+        return maxHoldBytes;
+    }
+
+    /** Every gap this member has recorded, in the order they opened. */
+    public List<OffBoxGaps.Gap> gaps() {
+        return gaps;
+    }
+
+    private long lastGap(final java.util.function.ToLongFunction<OffBoxGaps.Gap> value) {
+        final List<OffBoxGaps.Gap> all = gaps;
+        return all.isEmpty() ? -1 : value.applyAsLong(all.get(all.size() - 1));
+    }
+
     /** The gauges every engine exports, with the name each one takes after the engine's prefix. */
     public enum Gauge {
         MODE("retention_offbox_mode", "Off-box retention mode (0 off, 1 report, 2 required)"),
@@ -722,7 +1135,20 @@ public final class OffBoxWatermark {
         POSITION_BYTES("retention_offbox_position_bytes", "Log position durably off-box (-1 when not VALID)"),
         HELD_BYTES("retention_offbox_held_bytes", "Log bytes the last purge pass kept only for the off-box copy"),
         AGE_MS("retention_offbox_age_ms", "Age of the off-box watermark file (-1 when none was read)"),
-        RELEASED_BYTES("retention_offbox_released_bytes", "Position an operator released the hold up to (-1: none)");
+        RELEASED_BYTES("retention_offbox_released_bytes", "Position an operator released the hold up to (-1: none)"),
+        MAX_HOLD_BYTES("retention_offbox_max_hold_bytes", "Limit of the off-box hold behind the commit position (-1:"
+            + " none)"),
+        BEHIND_BYTES("retention_offbox_behind_bytes", "Log bytes between the copied position and the commit position (-1"
+            + " when not VALID)"),
+        GAPS("retention_offbox_gaps", "Gaps in the off-box copy this member recorded: log it no longer has and that"
+            + " was not copied (kept over restarts)"),
+        GAP_OPEN("retention_offbox_gap_open", "1 while the off-box position has not passed the last gap"),
+        GAP_FROM_BYTES("retention_offbox_gap_from_bytes", "Log position the last gap starts at (-1: none)"),
+        GAP_TO_BYTES("retention_offbox_gap_to_bytes", "Log position the last gap ends at (-1: none)"),
+        LOG_BYTES("retention_log_bytes", "Log bytes on this member's disk: the commit position less where the archive"
+            + " says the log starts, read on every wake of the pruner, in every mode (-1: not known)"),
+        PRUNER_WAKE_AGE_MS("retention_pruner_wake_age_ms", "Time since the log pruner last woke, worked out when it"
+            + " is read: it grows without end once the thread is dead or stuck (-1: never started)");
 
         private final String metricName;
         private final String help;
@@ -746,7 +1172,7 @@ public final class OffBoxWatermark {
                 return switch (this) {
                     case MODE -> Mode.OFF.code();
                     case STATE -> State.OFF.code();
-                    case HELD_BYTES -> 0;
+                    case HELD_BYTES, GAPS, GAP_OPEN -> 0;
                     default -> -1;
                 };
             }
@@ -757,6 +1183,14 @@ public final class OffBoxWatermark {
                 case HELD_BYTES -> watermark.lastHeldBytes;
                 case AGE_MS -> watermark.lastAgeMs;
                 case RELEASED_BYTES -> watermark.lastReleasedBytes;
+                case MAX_HOLD_BYTES -> watermark.maxHoldBytes;
+                case BEHIND_BYTES -> watermark.lastBehindBytes;
+                case GAPS -> watermark.gaps.size();
+                case GAP_OPEN -> watermark.shownGap() >= 0 ? 1 : 0;
+                case GAP_FROM_BYTES -> watermark.lastGap(OffBoxGaps.Gap::fromBytes);
+                case GAP_TO_BYTES -> watermark.lastGap(OffBoxGaps.Gap::toBytes);
+                case LOG_BYTES -> watermark.lastLogBytes;
+                case PRUNER_WAKE_AGE_MS -> watermark.wakeAgeMs.getAsLong();
             };
         }
     }

@@ -162,6 +162,48 @@ public class ShadowPullerTest {
         }
     }
 
+    /** The archive ended both sessions of a leader while its thread stood still: it pulls once it no longer leads. */
+    @Test(timeout = 60_000)
+    public void aPullerWhoseSessionsEndedPullsAfterSteppingDown() {
+        final Map<String, String> fast = Map.of("aeron.archive.session.liveness.check.interval", "1ms",
+                "aeron.archive.connect.timeout", "200ms");
+        fast.forEach(System::setProperty);
+        try (Pair p = new Pair(10)) {
+            p.src.write(R3, 1, ShadowKind.ALIGNED, 1_000, SMALL, 1, "64k");
+            p.dst.localControl = "aeron:ipc?term-length=64k";
+            final AtomicBoolean leader = new AtomicBoolean(true);
+            final AtomicBoolean stalled = new AtomicBoolean();
+            final long reopened = com.openexchange.cluster.ArchiveSessions.reopenedTotal();
+            p.start(p.settings(20_000, 1, false), () -> {
+                if (p.get(Counter.SKIPPED_LEADER_TOTAL) == 3 && !stalled.getAndSet(true)) {
+                    sleep(2_000);
+                }
+                return leader.get();
+            }, Set.of());
+            await("passes after the stall", () -> p.get(Counter.SKIPPED_LEADER_TOTAL) > 6, 20_000);
+            assertEquals(1, com.openexchange.cluster.ArchiveSessions.reopenedTotal() - reopened);
+            leader.set(false);
+            await("pulled after stepping down", () -> p.get(Counter.PULL_TOTAL) == 1, 20_000);
+            assertTrue("errors " + p.get(Counter.ERRORS_TOTAL), p.get(Counter.ERRORS_TOTAL) <= 1);
+        } finally {
+            fast.keySet().forEach(System::clearProperty);
+        }
+    }
+
+    /** A leader discovers nothing, for as long as it leads: its sessions with its own archive are read all the same. */
+    @Test(timeout = 60_000)
+    public void aLeaderReadsBothOfItsSessions() throws Exception {
+        try (Pair p = new Pair(10)) {
+            final CountersReader counters = p.dst.aeron().countersReader();
+            final Set<Integer> before = Set.copyOf(UnreadSessions.bytes(counters).keySet());
+            p.start(p.settings(5_000, 1, false), () -> true, Set.of());
+            await("passes", () -> p.get(Counter.SKIPPED_LEADER_TOTAL) > 2, 10_000);
+            final Map<Integer, Long> unread = UnreadSessions.newAfter(counters, before, 6);
+            assertEquals("control and catalog: " + unread, 2, unread.size());
+            assertTrue("unread bytes: " + unread, unread.values().stream().allMatch(b -> b <= 128));
+        }
+    }
+
     static ShadowAlias aliasOf(final PullRig.Node n, final long recordingId) {
         final String[] ch = {null};
         n.archive().listRecording(recordingId, (a, b, c, d, e, f, g, h, i, j, k, l, m, nn, oc, p) -> ch[0] = oc);
@@ -713,20 +755,23 @@ public class ShadowPullerTest {
                 assertEquals(Set.of(GENESIS, 777L), r.geneses());
             }
 
-            // the deadline is the one bound: an in-flight copy is stopped and reported as TIMEOUT
-            final long big = p.src.write(R3, 4, ShadowKind.ALIGNED, 4_000, BIG, 3, "4m");
+            // a copy on its way gets the time its size needs, 8 s here, past the 4 s of the call: then it is stopped
+            final long big = p.src.write(R3, 4, ShadowKind.ALIGNED, 4_000, 128 << 20, 3, "4m");
             final ShadowAlias bigAlias = aliasOf(p.src, big);
             final AtomicReference<ShadowPuller.Report> result = new AtomicReference<>();
             final ShadowPuller once = p.puller(p.settings(120_000, 1, false), GENESIS, () -> false, Set.of());
             final Thread t = new Thread(() -> result.set(once.pullOnce(a -> a.logPosition() == 4_000 ? 0 : -1,
                     System.nanoTime() + TimeUnit.SECONDS.toNanos(4))));
+            final long startedNs = System.nanoTime();
             t.start();
             p.awaitDestinationProgress(16L * 1024 * 1024);
             // a silent loss (see aReplicationThatOutlivesItsBoundIsStoppedPurgedAndRetried): nothing of the source's
-            // stop reaches the destination before its liveness timeout (10 s), so the 4 s deadline is what ends it
+            // stop reaches the destination before its liveness timeout (10 s), so its own 8 s are what ends it
             p.dst.partition(true);
             p.src.stop();
             t.join(30_000);
+            final long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+            assertTrue("the copy's size gives it 8 s: " + tookMs + " ms", tookMs >= 7_500);
             once.close();
             p.dst.partition(false);
             assertNotNull(result.get());

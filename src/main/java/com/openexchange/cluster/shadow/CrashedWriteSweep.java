@@ -12,7 +12,8 @@ import java.util.function.Consumer;
  * NO_TRAILER recording that retention never purges (it is "a crashed write the writer owns") and that the writer
  * purges only when it aborted the write itself; nothing else would ever remove it. The sweep purges, through
  * {@link ShadowRetention#purge} (the archive's one shadow purge owner), this producer's TOO_SHORT and NO_TRAILER
- * copies whose producer seq is below {@code firstProducerSeq}: the seq this process's writer was seeded with, so no
+ * copies whose producer seq is below {@code nextProducerSeq}, the seq the writer uses next: crashed writes of an
+ * earlier process and writes of this one whose archive session ended under them. The write in flight has that seq, so no
  * write of this process can be in flight on them. Never another producer's copy (evidence for its operator), never a
  * usable copy, once per recording, on a scan that can answer. A refusal is logged once per recording and retried on
  * the next sweep.
@@ -53,13 +54,13 @@ public final class CrashedWriteSweep {
     }
 
     /**
-     * One sweep over {@code scan}. Does nothing when the scan cannot answer, {@code firstProducerSeq <= 0} (the writer
+     * One sweep over {@code scan}. Does nothing when the scan cannot answer, {@code nextProducerSeq <= 0} (the writer
      * is not armed yet) or there is no retention owner.
      *
      * @return the number of recordings purged by this call
      */
-    public int sweep(final ShadowCatalog.Scan scan, final long firstProducerSeq, final ShadowRetention retention) {
-        if (scan == null || !scan.known() || firstProducerSeq <= 0 || retention == null) {
+    public int sweep(final ShadowCatalog.Scan scan, final long nextProducerSeq, final ShadowRetention retention) {
+        if (scan == null || !scan.known() || nextProducerSeq <= 0 || retention == null) {
             return 0;
         }
         int purged = 0;
@@ -76,7 +77,7 @@ public final class CrashedWriteSweep {
                 continue;
             }
             final long seq = e.header() != null ? e.header().producerSeq() : a.producerSeq();
-            if (seq >= firstProducerSeq) {
+            if (seq >= nextProducerSeq) {
                 continue;
             }
             final ShadowCatalog.PurgeResult r = retention.purge(e.recordingId(), false);
@@ -89,7 +90,7 @@ public final class CrashedWriteSweep {
                 if (counters != null) {
                     counters.increment(ShadowCounters.Counter.CRASHED_WRITES_PURGED_TOTAL);
                 }
-                log.accept(logPrefix + " purged a crashed write of " + who + " from before this process: rec="
+                log.accept(logPrefix + " purged a crashed write of " + who + ": rec="
                         + e.recordingId() + " seq=" + seq + " state=" + e.state() + " P=" + a.logPosition());
             } else if (refusedLogged.add(e.recordingId())) {
                 log.accept(logPrefix + " crashed write rec=" + e.recordingId() + " of " + who + " not purged: "

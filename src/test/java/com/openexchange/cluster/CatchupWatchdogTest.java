@@ -15,9 +15,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
- * A member whose catch-up attempts keep failing reads both positions; below the leader's log start it exits 1 with
- * one CRITICAL line naming them, otherwise it says what it found and keeps trying. Driven by a fake election-state
- * supplier, a fake probe and an explicit clock.
+ * A member whose catch-up attempts keep failing, or that does not join the leader's log, reads both positions; below
+ * the leader's log start it exits 78 with one CRITICAL line naming them and the repair, otherwise it says what it
+ * found and keeps trying. Driven by a fake election-state supplier, a fake probe and an explicit clock.
  */
 public class CatchupWatchdogTest {
 
@@ -32,8 +32,9 @@ public class CatchupWatchdogTest {
     private final AtomicInteger diagnoses = new AtomicInteger();
     private final AtomicInteger refusalsSeen = new AtomicInteger();
     private final AtomicInteger closes = new AtomicInteger();
-    private volatile CatchupWatchdog.Diagnosis answer = new CatchupWatchdog.Diagnosis(3_105_056, 2, 3_145_728, null);
+    private volatile CatchupWatchdog.Diagnosis answer = new CatchupWatchdog.Diagnosis(3_105_056, 2, TERM, 3_145_728, null);
     private long now;
+    private static final long TERM = 4;
 
     private final CatchupWatchdog.Probe probe = new CatchupWatchdog.Probe() {
         @Override
@@ -62,7 +63,18 @@ public class CatchupWatchdogTest {
     }
 
     private CatchupWatchdog watchdog(final EngineLifecycle lf) {
-        return new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe);
+        return new CatchupWatchdog(lf, 1, state::get, elections::get, LIMIT, WAIT_MS, probe);
+    }
+
+    /** A failed attempt that is a sign, and the readings that follow it. */
+    private boolean confirmed(final CatchupWatchdog w) {
+        boolean tripped = failedAttempt(w);
+        for (int i = 1; i < LIMIT; i++) {
+            assertFalse("fewer readings than the limit end nothing", tripped);
+            now += TimeUnit.MILLISECONDS.toNanos(CatchupWatchdog.CONFIRM_INTERVAL_MS);
+            tripped = w.poll(now);
+        }
+        return tripped;
     }
 
     /** One failed attempt as Aeron runs it: catch-up init, await, then a new election back in canvass. */
@@ -88,9 +100,9 @@ public class CatchupWatchdogTest {
         assertEquals(2, w.refusals());
         assertEquals("no read before the limit", 0, diagnoses.get());
         assertFalse(lf.stopRequested());
-        assertTrue(failedAttempt(w));
+        assertTrue(confirmed(w));
         assertTrue(w.tripped());
-        assertEquals(1, diagnoses.get());
+        assertEquals(3, diagnoses.get());
         assertEquals(3, refusalsSeen.get());
         assertEquals(EngineLifecycle.Cause.FATAL, lf.cause());
         final List<String> critical = logs.stream().filter(l -> l.contains("CRITICAL")).toList();
@@ -100,13 +112,16 @@ public class CatchupWatchdogTest {
                 + " 3145728 of the leader (member 2)")
                 && critical.get(0).contains("ENGINE_CATCHUP_REFUSALS 3")
                 && critical.get(0).contains("ENGINE_CATCHUP_REFUSAL_WAIT_MS 10000 ms")
-                && critical.get(0).contains("exiting 1"));
-        assertTrue(logs.toString(), logs.stream().anyMatch(l -> l.contains("FATAL (exit 1): member cannot catch up:"
-                + " its log position 3105056 is below the leader's log start position 3145728 (leader member 2)")));
+                && critical.get(0).contains("member 1 needs repair")
+                && critical.get(0).contains("reason=NEEDS_REPAIR_BELOW_LEADER_LOG_START step=reseed this member")
+                && critical.get(0).contains("exiting 78"));
+        assertTrue(logs.toString(), logs.stream().anyMatch(l -> l.contains("test-node FATAL (exit 78):"
+                + " NEEDS_REPAIR_BELOW_LEADER_LOG_START: member 1 needs repair, it cannot catch up: its"
+                + " log position 3105056 is below the leader's log start position 3145728 (leader member 2)")));
         assertFalse("trips once", failedAttempt(w));
         lf.awaitStop();
         lf.finish();
-        assertEquals(List.of(1), halts);
+        assertEquals(List.of(78), halts);
     }
 
     /**
@@ -120,14 +135,15 @@ public class CatchupWatchdogTest {
             ArchiveLossAck.raise(dir, "recording=0 kind=log cut_position=3105056 previous_end=3200000"
                     + " bytes_removed=94944");
             final EngineLifecycle lf = lifecycle();
-            final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+            final CatchupWatchdog w = new CatchupWatchdog(lf, 1, state::get, elections::get, LIMIT, WAIT_MS, probe,
                     () -> ArchiveLossAck.status(dir));
             assertFalse(failedAttempt(w));
             assertFalse(failedAttempt(w));
-            assertTrue(failedAttempt(w));
+            assertTrue(confirmed(w));
             final List<String> critical = logs.stream().filter(l -> l.contains("CRITICAL")).toList();
             assertEquals(logs.toString(), 1, critical.size());
-            assertTrue(critical.get(0), critical.get(0).contains("this member's log position 3105056 is below the"
+            assertTrue(critical.get(0), critical.get(0).contains("member 1 needs repair: ")
+                    && critical.get(0).contains("this member's log position 3105056 is below the"
                     + " log start position 3145728 of the leader (member 2) after this member cut its log at a host"
                     + " restart")
                     && critical.get(0).contains("cut at 3105056")
@@ -153,11 +169,11 @@ public class CatchupWatchdogTest {
             try {
                 ArchiveLossAck.raise(dir, loss);
                 final EngineLifecycle lf = lifecycle();
-                final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+                final CatchupWatchdog w = new CatchupWatchdog(lf, 1, state::get, elections::get, LIMIT, WAIT_MS, probe,
                         () -> ArchiveLossAck.status(dir));
-                for (int i = 0; i < 3; i++) {
-                    failedAttempt(w);
-                }
+                failedAttempt(w);
+                failedAttempt(w);
+                assertTrue(confirmed(w));
                 final List<String> critical = logs.stream().filter(l -> l.contains("CRITICAL")).toList();
                 assertEquals(logs.toString(), 1, critical.size());
                 assertTrue(critical.get(0), critical.get(0).contains("with a possible loss flagged on this member (")
@@ -172,22 +188,24 @@ public class CatchupWatchdogTest {
         }
     }
 
-    /** Without a pending flag (acknowledged, or never raised) the exit stays 1. */
+    /** Without a pending flag (acknowledged, or never raised) the line names no loss. */
     @Test
-    public void anAcknowledgedFlagLeavesTheExitAtOne() throws Exception {
+    public void anAcknowledgedFlagNamesNoLoss() throws Exception {
         final java.io.File dir = java.nio.file.Files.createTempDirectory("catchup-acked-").toFile();
         try {
             ArchiveLossAck.raise(dir, "recording=0 kind=log cut_position=3105056");
             ArchiveLossAck.ack(dir, "op", "reviewed", 1L);
             final EngineLifecycle lf = lifecycle();
-            final CatchupWatchdog w = new CatchupWatchdog(lf, state::get, elections::get, LIMIT, WAIT_MS, probe,
+            final CatchupWatchdog w = new CatchupWatchdog(lf, 1, state::get, elections::get, LIMIT, WAIT_MS, probe,
                     () -> ArchiveLossAck.status(dir));
-            for (int i = 0; i < 3; i++) {
-                failedAttempt(w);
-            }
+            failedAttempt(w);
+            failedAttempt(w);
+            assertTrue(confirmed(w));
+            final String critical = logs.stream().filter(l -> l.contains("CRITICAL")).findFirst().orElseThrow();
+            assertTrue(critical, critical.contains("reason=" + CatchupWatchdog.NEEDS_REPAIR));
             lf.awaitStop();
             lf.finish();
-            assertEquals(List.of(1), halts);
+            assertEquals(List.of(78), halts);
         } finally {
             org.agrona.IoUtil.delete(dir, true);
         }
@@ -196,7 +214,7 @@ public class CatchupWatchdogTest {
     /** The log is there: the failures have another cause, so the member says so and keeps trying. */
     @Test
     public void notBelowTheLogStartItSaysSoAndKeepsTrying() {
-        answer = new CatchupWatchdog.Diagnosis(3_200_000, 2, 3_145_728, null);
+        answer = new CatchupWatchdog.Diagnosis(3_200_000, 2, TERM, 3_145_728, null);
         final EngineLifecycle lf = lifecycle();
         final CatchupWatchdog w = watchdog(lf);
         for (int i = 0; i < 3; i++) {
@@ -211,9 +229,9 @@ public class CatchupWatchdogTest {
         assertFalse(failedAttempt(w));
         assertFalse(failedAttempt(w));
         assertEquals(1, diagnoses.get());
-        answer = new CatchupWatchdog.Diagnosis(3_200_000, 1, 3_276_800, null);
-        assertTrue(failedAttempt(w));
-        assertEquals(2, diagnoses.get());
+        answer = new CatchupWatchdog.Diagnosis(3_200_000, 1, TERM, 3_276_800, null);
+        assertTrue(confirmed(w));
+        assertEquals(4, diagnoses.get());
     }
 
     /** The leader's archive did not answer: never silent, never an exit on a guess. */
@@ -260,9 +278,120 @@ public class CatchupWatchdogTest {
         final long first = now;
         assertFalse(w.poll(first + WAIT_NS - 1));
         assertEquals(0, diagnoses.get());
-        assertTrue(w.poll(first + WAIT_NS));
+        for (long s = 0; s < LIMIT; s++) {
+            assertFalse(w.poll(first + WAIT_NS + TimeUnit.SECONDS.toNanos(s)));
+        }
+        assertTrue(w.poll(first + WAIT_NS + TimeUnit.SECONDS.toNanos(LIMIT)));
         final String critical = logs.stream().filter(l -> l.contains("CRITICAL")).findFirst().orElseThrow();
-        assertTrue(critical, critical.contains("1 catch-up attempt(s) in a row failed over 10000 ms"));
+        assertTrue(critical, critical.contains("1 catch-up attempt(s) in a row failed over 13000 ms"));
+    }
+
+    /** Polls every 50 ms for {@code ms} in the states the member loops in; true when it tripped. */
+    private boolean loops(final CatchupWatchdog w, final long ms) {
+        boolean tripped = false;
+        for (long t = 0; t < ms; t += CatchupWatchdog.POLL_INTERVAL_MS) {
+            state.set((t / 1_000 % 3 == 2 ? ElectionState.INIT : ElectionState.CANVASS).code());
+            tripped |= w.poll(now += TimeUnit.MILLISECONDS.toNanos(CatchupWatchdog.POLL_INTERVAL_MS));
+        }
+        return tripped;
+    }
+
+    /** With several terms in the leader's log the member never enters a catch-up state: the positions decide. */
+    @Test
+    public void withoutAnyAttemptTheSameReadingSeveralTimesEndsIt() {
+        answer = new CatchupWatchdog.Diagnosis(0, 2, TERM, 458_752, null);
+        final EngineLifecycle lf = lifecycle();
+        final CatchupWatchdog w = watchdog(lf);
+        assertFalse(loops(w, WAIT_MS));
+        assertEquals("no read within the wait", 0, diagnoses.get());
+        assertFalse(loops(w, 2_900));
+        assertEquals("fewer readings than the limit end nothing", 2, diagnoses.get());
+        assertFalse(lf.stopRequested());
+        assertTrue(loops(w, 300));
+        assertEquals(3, diagnoses.get());
+        assertEquals(0, w.refusals());
+        final String critical = logs.stream().filter(l -> l.contains("CRITICAL")).findFirst().orElseThrow();
+        assertTrue(critical, critical.contains("member 1 needs repair: the leader's log was not joined for 13")
+                && critical.contains("this member's log position 0 is below the log start position 458752 of the leader"
+                + " (member 2)")
+                && critical.contains("reason=" + CatchupWatchdog.NEEDS_REPAIR));
+        lf.awaitStop();
+        lf.finish();
+        assertEquals(List.of(78), halts);
+    }
+
+    /** A member that is only slow is never ended, however long it takes, and says so once. */
+    @Test
+    public void aSlowMemberIsNeverEnded() {
+        answer = new CatchupWatchdog.Diagnosis(458_752, 2, TERM, 458_752, null);
+        final EngineLifecycle lf = lifecycle();
+        final CatchupWatchdog w = watchdog(lf);
+        for (int i = 0; i < 24 * 60; i++) {
+            state.set(ElectionState.FOLLOWER_LOG_REPLICATION.code());
+            assertFalse(w.poll(now += TimeUnit.SECONDS.toNanos(60)));
+        }
+        assertTrue(diagnoses.get() > 100);
+        assertFalse(lf.stopRequested());
+        assertEquals(logs.toString(), 1, logs.stream().filter(l -> l.contains("not exiting")).count());
+    }
+
+    /** A leader nobody can read, for hours: no verdict. */
+    @Test
+    public void withoutAnyAttemptAnUnreadableLeaderEndsNothing() {
+        answer = CatchupWatchdog.Diagnosis.unknown("no NewLeadershipTerm of a leader was heard");
+        final EngineLifecycle lf = lifecycle();
+        final CatchupWatchdog w = watchdog(lf);
+        assertFalse(loops(w, 60 * 60_000));
+        assertTrue(diagnoses.get() > 100);
+        assertFalse(lf.stopRequested());
+    }
+
+    /** The readings have to agree: a reach that moves, another leader or another term starts the count again. */
+    @Test
+    public void readingsThatDisagreeStartTheCountAgain() {
+        final EngineLifecycle lf = lifecycle();
+        final CatchupWatchdog w = watchdog(lf);
+        assertFalse(loops(w, WAIT_MS));
+        for (int i = 0; i < 50; i++) {
+            answer = new CatchupWatchdog.Diagnosis(1_000L + i, 2, TERM, 458_752, null);
+            assertFalse(loops(w, 1_000));
+        }
+        for (int i = 0; i < 50; i++) {
+            answer = new CatchupWatchdog.Diagnosis(1_000, i % 2, TERM, 458_752, null);
+            assertFalse(loops(w, 1_000));
+        }
+        for (int i = 0; i < 50; i++) {
+            answer = new CatchupWatchdog.Diagnosis(1_000, 2, TERM + i, 458_752, null);
+            assertFalse(loops(w, 1_000));
+        }
+        assertTrue(diagnoses.get() > 140);
+        assertFalse(lf.stopRequested());
+    }
+
+    /** Joining the leader's log ends the wait; the next election starts its own. */
+    @Test
+    public void joiningClearsTheWait() {
+        final EngineLifecycle lf = lifecycle();
+        final CatchupWatchdog w = watchdog(lf);
+        assertFalse(loops(w, WAIT_MS + 2_500));
+        assertEquals(2, diagnoses.get());
+        state.set(ElectionState.FOLLOWER_CATCHUP.code());
+        assertFalse(w.poll(now += 1_000_000));
+        assertFalse(loops(w, WAIT_MS));
+        assertEquals(2, diagnoses.get());
+        assertFalse(lf.stopRequested());
+    }
+
+    /** Before the first election the service loads its snapshot: that may take minutes and starts no wait. */
+    @Test
+    public void loadingTheSnapshotStartsNoWait() {
+        state.set(ElectionState.INIT.code());
+        final CatchupWatchdog w = watchdog(lifecycle());
+        for (int i = 0; i < 60; i++) {
+            assertFalse(w.poll(now += TimeUnit.SECONDS.toNanos(60)));
+        }
+        assertEquals(0, refusalsSeen.get());
+        assertEquals(0, diagnoses.get());
     }
 
     /** An attempt whose end was not observed in canvass still counts: the election counter moved. */
@@ -275,8 +404,11 @@ public class CatchupWatchdogTest {
             w.poll(now += 1_000_000);
             elections.incrementAndGet(); // the next poll already sees the next attempt
         }
+        assertEquals(2, w.refusals());
         state.set(ElectionState.FOLLOWER_CATCHUP_AWAIT.code());
-        assertTrue(w.poll(now += 1_000_000));
+        w.poll(now += 1_000_000);
+        assertEquals(3, w.refusals());
+        assertEquals(1, diagnoses.get());
     }
 
     @Test

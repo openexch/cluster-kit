@@ -21,6 +21,8 @@ import io.aeron.cluster.service.ClusteredService;
 import io.aeron.cluster.service.ClusteredServiceContainer;
 import io.aeron.driver.MediaDriver;
 import io.aeron.driver.ThreadingMode;
+import io.aeron.driver.ext.DebugReceiveChannelEndpoint;
+import io.aeron.driver.ext.DebugSendChannelEndpoint;
 import io.aeron.logbuffer.Header;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
@@ -63,6 +65,11 @@ final class ThreeMemberCluster implements AutoCloseable {
      * the way a member runs next to an external aeronmd.
      */
     boolean standAloneDriver;
+    /**
+     * Null (default), or the aeronmd binary each member's driver runs as, a process of its own next to the member
+     * (with {@link #standAloneDriver}). {@link Node#cut} has no effect on it.
+     */
+    String externalDriver;
     /** Whether a started member wires the retention floor ({@code reportWatermark}), as both engines do. */
     boolean wireRetention = true;
     /**
@@ -80,6 +87,8 @@ final class ThreeMemberCluster implements AutoCloseable {
         ClusteredMediaDriver driver;
         /** Stand-alone driver mode: the three launched one by one, the way a member runs next to an aeronmd. */
         MediaDriver mediaDriver;
+        /** With {@link ThreeMemberCluster#externalDriver}: the driver's process. */
+        Process driverProcess;
         Archive archive;
         ConsensusModule module;
         ClusteredServiceContainer container;
@@ -104,6 +113,14 @@ final class ThreeMemberCluster implements AutoCloseable {
          * (module state INIT) until the service acknowledges its start.
          */
         volatile java.util.concurrent.CountDownLatch startGate;
+        /**
+         * While set, the service idles in its background work once the module is in FOLLOWER_LOG_AWAIT or
+         * FOLLOWER_CATCHUP_AWAIT and does not take its "join this log", the way a service that is still applying
+         * earlier log does. The module waits for it there, without a limit.
+         */
+        volatile boolean holdJoin;
+        /** While set, this member's driver drops every UDP frame in both directions: the member is cut off. */
+        volatile boolean cut;
         /** The member version of the next start, wired as the engines do; null: Aeron's defaults, no refusal. */
         MemberCompat compat;
         /** Whose version check the next start takes from the kit; the other side accepts every version. */
@@ -119,6 +136,13 @@ final class ThreeMemberCluster implements AutoCloseable {
 
         ConsensusModule.Context consensus() {
             return module.context();
+        }
+
+        /** In one of the two states in which a follower joins its leader's log. */
+        boolean joining() {
+            final long state = electionState();
+            return state == ElectionState.FOLLOWER_LOG_AWAIT.code()
+                    || state == ElectionState.FOLLOWER_CATCHUP_AWAIT.code();
         }
 
         boolean isLeader() {
@@ -193,8 +217,28 @@ final class ThreeMemberCluster implements AutoCloseable {
         volatile Cluster cluster;
         private final java.util.concurrent.CountDownLatch startGate;
 
-        CountingService(final java.util.concurrent.CountDownLatch startGate) {
+        private final BooleanSupplier holdJoin;
+        private boolean holding;
+
+        CountingService(final java.util.concurrent.CountDownLatch startGate, final BooleanSupplier holdJoin) {
             this.startGate = startGate;
+            this.holdJoin = holdJoin;
+        }
+
+        @Override
+        public int doBackgroundWork(final long nowNs) {
+            if (holding) {
+                return 0; // called again from the idle below
+            }
+            holding = true;
+            try {
+                while (holdJoin.getAsBoolean()) {
+                    cluster.idleStrategy().idle(); // keeps the service's client alive
+                }
+            } finally {
+                holding = false;
+            }
+            return 0;
         }
 
         @Override
@@ -326,12 +370,18 @@ final class ThreeMemberCluster implements AutoCloseable {
         n.holdAfterVote = false;
         n.held = false;
         n.releaseForClose = false;
-        n.service = new CountingService(n.startGate);
+        n.service = new CountingService(n.startGate, () -> n.holdJoin && n.joining());
         final File clusterDir = clusterDir(id);
         final MediaDriver.Context driverContext = new MediaDriver.Context()
                 .aeronDirectoryName(aeronDir(id))
                 .threadingMode(ThreadingMode.SHARED)
                 .sharedIdleStrategy(new BackoffIdleStrategy())
+                .receiveChannelEndpointSupplier((udpChannel, dispatcher, statusIndicator, context) ->
+                        new DebugReceiveChannelEndpoint(udpChannel, dispatcher, statusIndicator, context,
+                                (address, buffer, length) -> n.cut, (address, buffer, length) -> n.cut))
+                .sendChannelEndpointSupplier((udpChannel, statusIndicator, context) ->
+                        new DebugSendChannelEndpoint(udpChannel, statusIndicator, context,
+                                (address, buffer, length) -> n.cut, (address, buffer, length) -> n.cut))
                 .dirDeleteOnStart(true)
                 .dirDeleteOnShutdown(true);
         final Archive.Context archiveContext = new Archive.Context()
@@ -398,7 +448,11 @@ final class ThreeMemberCluster implements AutoCloseable {
             serviceContext.terminationHook(lifecycle::onClusterTermination);
         }
         if (standAloneDriver) {
-            n.mediaDriver = MediaDriver.launch(driverContext);
+            if (externalDriver != null) {
+                n.driverProcess = launchDriver(id);
+            } else {
+                n.mediaDriver = MediaDriver.launch(driverContext);
+            }
             n.archive = Archive.launch(archiveContext);
             n.module = ConsensusModule.launch(consensusContext);
         } else {
@@ -416,7 +470,7 @@ final class ThreeMemberCluster implements AutoCloseable {
         if (staleArchiveDirectoryName) {
             prunerArchive.aeronDirectoryName(new File(baseDir, "no-such-driver-" + id).getAbsolutePath());
         }
-        n.pruner = new SnapshotLogPruner(clusterDir, prunerArchive, cc.aeron().countersReader(), cc.clusterId(),
+        n.pruner = new SnapshotLogPruner(clusterDir, prunerArchive, cc.clusterId(),
                 () -> true);
         if (wireRetention) {
             n.pruner.reportWatermark(ClusterMemberPositions.from(cc.aeron(), cc),
@@ -425,6 +479,32 @@ final class ThreeMemberCluster implements AutoCloseable {
         prunerSetup.accept(n.pruner);
         n.pruner.start();
         return n;
+    }
+
+    /** An aeronmd on the member's driver directory; returns once it has written its counters file. */
+    private Process launchDriver(final int id) {
+        final ProcessBuilder b = new ProcessBuilder(externalDriver).redirectErrorStream(true)
+                .redirectOutput(new File(baseDir, "aeronmd-" + id + ".log"));
+        b.environment().putAll(java.util.Map.of("AERON_DIR", aeronDir(id), "AERON_THREADING_MODE", "SHARED",
+                "AERON_SHARED_IDLE_STRATEGY", "backoff", "AERON_DIR_DELETE_ON_START", "true",
+                "AERON_DIR_DELETE_ON_SHUTDOWN", "true"));
+        try {
+            org.agrona.IoUtil.delete(new File(aeronDir(id)), true);
+            final Process p = b.start();
+            await("the external driver of member " + id, 20_000, () -> {
+                if (!p.isAlive()) {
+                    throw new AssertionError("aeronmd ended with " + p.exitValue());
+                }
+                try (CountersFile file = CountersFile.open(aeronDir(id))) {
+                    return file.driverAlive(System.currentTimeMillis(), 5_000);
+                } catch (final RuntimeException notYet) {
+                    return false;
+                }
+            });
+            return p;
+        } catch (final java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     /** Stop one member: its position on disk is what a killed member restarts from. */
@@ -448,6 +528,17 @@ final class ThreeMemberCluster implements AutoCloseable {
             CloseHelper.close(module);
         }
         CloseHelper.closeAll(n.container, n.module, n.archive, n.mediaDriver, n.driver);
+        if (n.driverProcess != null) {
+            n.driverProcess.destroy();
+            try {
+                if (!n.driverProcess.waitFor(10, TimeUnit.SECONDS)) {
+                    n.driverProcess.destroyForcibly().waitFor();
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            n.driverProcess = null;
+        }
         n.container = null;
         n.module = null;
         n.archive = null;

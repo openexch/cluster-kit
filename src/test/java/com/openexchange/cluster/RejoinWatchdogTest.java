@@ -43,6 +43,184 @@ public class RejoinWatchdogTest {
         return logs.stream().filter(l -> l.contains("CRITICAL")).count();
     }
 
+    // ------------------------------------------------------------------ the join of a leader that is gone
+
+    private static final long JOIN_WINDOW_MS = 10_000;
+    private static final long SECOND_NS = 1_000_000_000L;
+
+    /** The awaited image as a test sets it. */
+    private static final class FakeImage implements RejoinWatchdog.LogImage {
+        boolean gone;
+        RuntimeException unreadable;
+        int resets;
+        int closes;
+
+        @Override
+        public boolean gone() {
+            if (unreadable != null) {
+                throw unreadable;
+            }
+            return gone;
+        }
+
+        @Override
+        public void reset() {
+            resets++;
+        }
+
+        @Override
+        public int session() {
+            return 4711;
+        }
+
+        @Override
+        public void close() {
+            closes++;
+        }
+    }
+
+    private final FakeImage image = new FakeImage();
+    private boolean peers = true;
+
+    private RejoinWatchdog joining(final EngineLifecycle lf, final ElectionState joinState) {
+        state.set(joinState.code());
+        return new RejoinWatchdog(lf, state::get, elections::get, 60_000, TestSettings.LEADER_ELECT_WAIT_MS,
+                () -> peers, JOIN_WINDOW_MS, null, null, image);
+    }
+
+    /** Poll once a second from second {@code from} to {@code to}, both included; the second it tripped, or -1. */
+    private static long tripsAt(final RejoinWatchdog w, final long from, final long to) {
+        for (long s = from; s <= to; s++) {
+            if (w.poll(s * SECOND_NS)) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    @Test
+    public void aJoinWhoseImageIsGoneTripsAfterTheWindowAndOnePoll() {
+        for (final ElectionState joinState : List.of(ElectionState.FOLLOWER_LOG_AWAIT,
+                ElectionState.FOLLOWER_CATCHUP_AWAIT)) {
+            logs.clear();
+            image.gone = false;
+            final EngineLifecycle lf = lifecycle();
+            final RejoinWatchdog w = joining(lf, joinState);
+            assertEquals("the image is there: no clock runs", -1, tripsAt(w, 0, 1_000));
+            image.gone = true;
+            assertEquals(1_001 + 11, tripsAt(w, 1_001, 1_100));
+            assertEquals(EngineLifecycle.Cause.FATAL, lf.cause());
+            assertEquals(logs.toString(), 1, criticalLines());
+            final String critical = logs.stream().filter(l -> l.contains("CRITICAL")).findFirst().orElseThrow();
+            assertTrue(critical, critical.contains("election state " + joinState)
+                    && critical.contains("session 4711, which is gone for 11000 ms")
+                    && critical.contains("reachable for 11000 ms")
+                    && critical.contains("only a restart ends it") && critical.contains("exiting 1"));
+        }
+    }
+
+    @Test
+    public void anImageThatComesBackOrAPositionThatMovesRestartsTheJoinClock() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.FOLLOWER_LOG_AWAIT);
+        image.gone = true;
+        assertEquals(-1, tripsAt(w, 0, 10));
+        image.gone = false;
+        assertFalse(w.poll(11 * SECOND_NS));
+        image.gone = true;
+        assertEquals(12 + 11, tripsAt(w, 12, 40));
+    }
+
+    @Test
+    public void aNewElectionRestartsTheJoinClockAndForgetsTheSession() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.FOLLOWER_LOG_AWAIT);
+        image.gone = true;
+        assertEquals(-1, tripsAt(w, 0, 10));
+        final int resets = image.resets;
+        elections.incrementAndGet();
+        assertEquals(11 + 11, tripsAt(w, 11, 40));
+        assertEquals("once, by the new election", resets + 1, image.resets);
+    }
+
+    @Test
+    public void onlyTheTwoJoinStatesAskForTheImage() {
+        image.gone = true;
+        for (final ElectionState other : ElectionState.values()) {
+            if (RejoinWatchdog.isJoinWait(other.code()) || RejoinWatchdog.isRejoinWait(other.code())
+                    || RejoinWatchdog.isLeaderElectWait(other.code())) {
+                continue; // the latter two have waits of their own
+            }
+            final EngineLifecycle lf = lifecycle();
+            assertEquals(other.toString(), -1, tripsAt(joining(lf, other), 0, 600));
+            assertFalse(lf.stopRequested());
+        }
+        // INIT, the state while a service loads its snapshot in a process that never knew a leader
+        final EngineLifecycle lf = lifecycle();
+        assertEquals(-1, tripsAt(joining(lf, ElectionState.INIT), 0, 600));
+    }
+
+    @Test
+    public void countersThatCannotBeReadEndTheJoinStretch() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.FOLLOWER_CATCHUP_AWAIT);
+        image.gone = true;
+        assertEquals(-1, tripsAt(w, 0, 10));
+        image.unreadable = new IllegalStateException("unreadable");
+        assertThrows(IllegalStateException.class, () -> w.poll(11 * SECOND_NS));
+        image.unreadable = null;
+        assertEquals("a full wait from the first look that could be read", 12 + 11, tripsAt(w, 12, 40));
+    }
+
+    @Test
+    public void aStuckJoinWithoutAQuorumStaysUpAndEndsWhenAPeerIsBack() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.FOLLOWER_LOG_AWAIT);
+        image.gone = true;
+        peers = false;
+        assertEquals(-1, tripsAt(w, 0, 3_600));
+        assertEquals(logs.toString(), 1, logs.stream().filter(l -> l.contains("no quorum of members")).count());
+        assertEquals(0, criticalLines());
+        peers = true;
+        assertEquals(3_601 + 11, tripsAt(w, 3_601, 3_700));
+    }
+
+    /** The last peer dies after the image went: the time its last answer still counts is no evidence. */
+    @Test
+    public void aPeerThatDiesDoesNotCarryAStuckJoinOverTheLimit() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.FOLLOWER_LOG_AWAIT);
+        image.gone = true;
+        assertEquals(-1, tripsAt(w, 0, 10));
+        peers = false;
+        assertEquals(-1, tripsAt(w, 11, 600));
+    }
+
+    @Test
+    public void stopClosesTheViewOfTheImageOnce() {
+        final RejoinWatchdog w = joining(lifecycle(), ElectionState.FOLLOWER_LOG_AWAIT);
+        image.gone = true;
+        w.stop(0);
+        w.stop(0);
+        assertEquals(1, image.closes);
+        assertEquals(-1, tripsAt(w, 0, 100));
+    }
+
+    @Test
+    public void thePeerWindowMustExceedTheLeaderHeartbeatTimeout() {
+        assertEquals(null, EngineLifecycle.joinSettingsRefusal(1_001, 1_000));
+        for (final long window : new long[] {1_000, 999}) {
+            final String refusal = EngineLifecycle.joinSettingsRefusal(window, 1_000);
+            assertTrue(refusal, refusal.contains(EngineLifecycle.REJOIN_PEER_WINDOW_ENV) && refusal.contains("1000 ms"));
+        }
+        final EngineLifecycle lf = lifecycle();
+        final io.aeron.cluster.ConsensusModule.Context context = new io.aeron.cluster.ConsensusModule.Context()
+                .leaderHeartbeatTimeoutNs(TimeUnit.MILLISECONDS.toNanos(TestSettings.REJOIN_PEER_WINDOW_MS));
+        assertThrows(IllegalArgumentException.class,
+                () -> lf.watchQuorum(context, ArchiveCredentialsRig.PEER.archiveSupplier()));
+        assertEquals("nothing armed", null, lf.rejoinWatchdog());
+    }
+
     /** The diagnosed wedge: leader known, the leader lost, a new election canvasses and never hears the new one. */
     @Test
     public void tripsOncePastTheWaitAfterALeaderWasKnown() throws Exception {
@@ -305,6 +483,22 @@ public class RejoinWatchdogTest {
     }
 
     /** Peers that return after a long quorum loss get a full wait to finish the election. */
+    /**
+     * A running member whose catch-up failed opens an election and stays in INIT: Aeron waits there without a limit for
+     * the member's own log recording to stop.
+     */
+    @Test
+    public void aRunningMemberThatStaysInInitTripsAfterTheRejoinWait() {
+        final EngineLifecycle lf = lifecycle();
+        final RejoinWatchdog w = joining(lf, ElectionState.CLOSED);
+        assertEquals(-1, tripsAt(w, 0, 10));
+        elections.incrementAndGet();
+        state.set(ElectionState.INIT.code());
+        assertEquals(11 + 60, tripsAt(w, 11, 200));
+        assertEquals(EngineLifecycle.Cause.FATAL, lf.cause());
+        assertTrue(logs.toString(), logs.stream().anyMatch(l -> l.contains("CRITICAL") && l.contains("INIT")));
+    }
+
     @Test
     public void theWaitStartsWhenTheQuorumBecomesReachable() {
         final EngineLifecycle lf = lifecycle();

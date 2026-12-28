@@ -205,6 +205,7 @@ public final class ShadowReplay {
     private static SnapshotImageReader.Source scoped(final Image image, final BooleanSupplier stopEarly) {
         return new SnapshotImageReader.Source() {
             public int poll(final FragmentHandler handler, final int fragmentLimit) {
+                com.openexchange.cluster.LongWork.step();
                 return stopEarly.getAsBoolean() ? 0 : image.poll(handler, fragmentLimit);
             }
 

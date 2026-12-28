@@ -130,7 +130,7 @@ public final class StallMetrics {
     private final LongSupplier epochMs;
     private final Source[] sources;
     /** The mapping of the driver's counters file when this object made it ({@link #open}); else null. */
-    private java.nio.MappedByteBuffer ownMapping;
+    private CountersFile ownFile;
     private long lastSampleMs = -1;
     private long samples;
     private volatile boolean running;
@@ -151,21 +151,13 @@ public final class StallMetrics {
      */
     public static StallMetrics open(final String prefix, final String aeronDirectoryName, final int clusterId,
                                     final int serviceId) {
-        final java.io.File cnc = new java.io.File(aeronDirectoryName, io.aeron.CncFileDescriptor.CNC_FILE);
-        final java.nio.MappedByteBuffer mapping = org.agrona.IoUtil.mapExistingFile(cnc,
-            java.nio.channels.FileChannel.MapMode.READ_ONLY, "the media driver's counters file");
+        final CountersFile file = CountersFile.open(aeronDirectoryName);
         try {
-            final org.agrona.DirectBuffer meta = io.aeron.CncFileDescriptor.createMetaDataBuffer(mapping);
-            io.aeron.CncFileDescriptor.checkVersion(meta.getInt(io.aeron.CncFileDescriptor.cncVersionOffset(0)));
-            final CountersReader counters = new CountersReader(
-                io.aeron.CncFileDescriptor.createCountersMetaDataBuffer(mapping, meta),
-                io.aeron.CncFileDescriptor.createCountersValuesBuffer(mapping, meta),
-                java.nio.charset.StandardCharsets.US_ASCII);
-            final StallMetrics metrics = new StallMetrics(prefix, counters, clusterId, serviceId);
-            metrics.ownMapping = mapping;
+            final StallMetrics metrics = new StallMetrics(prefix, file.counters(), clusterId, serviceId);
+            metrics.ownFile = file;
             return metrics;
         } catch (final RuntimeException e) {
-            org.agrona.IoUtil.unmap(mapping);
+            file.close();
             throw e;
         }
     }
@@ -274,10 +266,10 @@ public final class StallMetrics {
         final boolean ended = stop();
         synchronized (this) {
             closed = true;
-            final java.nio.MappedByteBuffer mapping = ownMapping;
-            ownMapping = null;
-            if (mapping != null && ended) {
-                org.agrona.IoUtil.unmap(mapping);
+            final CountersFile file = ownFile;
+            ownFile = null;
+            if (file != null && ended) {
+                file.close();
             }
         }
     }

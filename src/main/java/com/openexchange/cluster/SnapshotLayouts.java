@@ -177,7 +177,8 @@ public final class SnapshotLayouts<C> {
             if (r.tag() == tag) {
                 throw new IllegalStateException(image + " layout v" + r.version() + " (tag " + tag
                         + ") refused: older than the previous layout; this build reads only " + readable()
-                        + ". Restore it with a build that reads v" + r.version() + ", or reseed this member from a current one");
+                        + ". Restore it with a build that reads v" + r.version() + ", or reseed this member from a current one "
+                        + EngineLifecycle.JOURNAL_ASIDE);
             }
         }
         throw new IllegalStateException(image + " layout tag " + tag + " refused: unknown to this build, which reads only "

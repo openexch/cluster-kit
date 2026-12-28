@@ -260,9 +260,13 @@ public class JournalRetentionAgentTest {
     public void aRequiredReaderWithoutAFileHoldsAndTheOffBoxBoundIsApplied() throws Exception {
         final JournalRig.Writer order = rig.writer(JournalRig.ORDER).append(1, 2_600);
         rig.set(JournalRig.ORDER, "audit", 2_600);
+        // the consensus module's commit position, read by the agent from the driver's counters file
+        io.aeron.cluster.service.ClusterCounters.allocate(rig.aeron, new org.agrona.ExpandableArrayBuffer(),
+            "Cluster commit-pos:", io.aeron.AeronCounters.CLUSTER_COMMIT_POSITION_TYPE_ID, 0)
+            .setRelease(JournalRig.logPositionOf(2_600));
         agent(Map.of("JOURNAL_RETENTION_ORDER", "readers", "JOURNAL_RETENTION_POLL_MS", "1000",
             "JOURNAL_RETENTION_REQUIRED_READERS_ORDER", "oe-projector,audit"))
-            .offBox(OffBoxWatermark.Mode.REQUIRED, () -> JournalRig.logPositionOf(2_600)).start();
+            .offBox(OffBoxWatermark.Mode.REQUIRED, com.openexchange.cluster.TestSettings.RETENTION_OFFBOX_MAX_HOLD_BYTES).start();
         await(() -> state("order") == State.MISSING, "the hold for the required reader");
         assertEquals(0, rig.start(order.recordingId));
         rig.set(JournalRig.ORDER, "oe-projector", 2_600);

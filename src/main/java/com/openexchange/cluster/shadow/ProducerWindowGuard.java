@@ -9,24 +9,36 @@ import java.util.concurrent.TimeUnit;
  * The follower producer's two service-thread bounds, pure and single-threaded (the service thread samples and
  * decides).
  *
- * <p>Window: while a follower serializes, its log subscribers stop, the log image's window stops advancing and the
- * leader's publication is paced by the minimum subscriber (Min flow control): the leader's offers see back pressure
- * once {@code R x T_ser > W}. The guard produces iff {@code R_recent x T_last <= W x budgetPct / 100}, where
+ * <p>Window: while a follower serializes, its log subscribers stop and the log image's window stops advancing. Up to
+ * {@code R x T_ser = W} nothing is lost and no commit waits. Above it the follower drops log that nobody sends again,
+ * and has to catch up from the leader's archive. The guard produces at once iff
+ * {@code R_recent x T_last <= W x budgetPct / 100}, where
  * {@code R_recent} is the log growth over the last {@code rateWindowMs} from the samples the host takes about once a
- * second ({@link #sample}, a ring of {@value #RING}), {@code T_last} is this node's last serialize duration (seeded
- * with the estimate before the first) and {@code W} is the log channel's receiver window. A horizon with fewer than
- * two samples has no rate and produces (no estimate is not a stall).</p>
+ * second ({@link #sample}, a ring of {@value #RING}), {@code T_last} is this node's last serialize duration, scaled
+ * to the state's size as the newest image this node holds tells it ({@link #stateBytes}), and {@code W} is the log channel's receiver window. A horizon with fewer than
+ * two samples has no rate and produces (no estimate is not a stall). Between that budget and {@value #FITS_PCT} % of
+ * {@code W} ({@link #fits}) an image still fits the window: the designated follower takes some of those
+ * ({@link OverdueImageRule}); where every follower writes they are all taken, and the budget defers nothing.</p>
  *
- * <p>Liveness: the service's Aeron client conductor is invoked from the service duty cycle, so a serialize longer
- * than the client's inter-service timeout ({@code Aeron.Context.interServiceTimeoutNs()}, the driver's client
- * liveness timeout) kills the node. The guard refuses when {@code T_last > liveness / 2}; the host passes the value
- * its client context reports, never an assumed one, and an unknown value ({@code <= 0}) refuses.</p>
+ * <p>Before the first serialize of a process {@code T_last} is that size at {@value #ASSUMED_BYTES_PER_SECOND} B/s, a
+ * low speed. No fixed time stands in for it: one of a second stops the images of a small exchange at a steady rate for
+ * good, because nothing is ever measured then. A size nobody knows is the largest one the host can write.</p>
  *
- * <p>A wrong estimate costs one back-pressure blip on the leader, never correctness; a deferred position is not
- * retried at another position.</p>
+ * <p>A measured time that defers an image of the designated follower is not kept for good: nothing would ever measure
+ * again. {@link #deferred()} drops one that is above the assumed time of its size, so after one slow image the next but
+ * one is judged by its size. Where every follower writes it is kept: dropping it would let both stand still again at
+ * every other snapshot. There the copy beside a full snapshot measures again, and full snapshots come by themselves
+ * after three without a pair ({@code FullImageFallback}).</p>
+ *
+ * <p>A wrong estimate never costs correctness: at worst the follower leaves the log and catches up from the leader's
+ * archive, and commits wait when too few others are left. A deferred position is not retried at another position.</p>
  */
 public final class ProducerWindowGuard {
 
+    /** What a serialize is assumed to do per second until one was measured in this process. */
+    public static final long ASSUMED_BYTES_PER_SECOND = 200_000_000L;
+    /** Up to this much of the window an image counts as fitting it; the rest is for what the estimate does not see. */
+    public static final int FITS_PCT = 90;
     /** The sample ring length. */
     public static final int RING = 64;
     /** Samples closer together than this are ignored (the host may call more often). */
@@ -34,7 +46,7 @@ public final class ProducerWindowGuard {
 
     /** What the guard answers for one ClusterAction. */
     public enum Decision {
-        PRODUCE, LIVENESS_BOUND, WINDOW_BUDGET
+        PRODUCE, WINDOW_BUDGET
     }
 
     private final long windowBytes;
@@ -47,14 +59,18 @@ public final class ProducerWindowGuard {
     private int next;
     private long lastSerializeNs;
     private boolean measured;
+    /** No {@code SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS}: the first estimate comes from the state's size. */
+    private final boolean bySize;
+    private long serializedBytes = -1;
+    private long stateBytes = -1;
 
     /**
      * @param windowBytes         the log channel's receiver window ({@code rcv-wnd}), bytes, > 0
      * @param budgetPct           1..100
      * @param rateWindowMs        the {@code R_recent} horizon, {@value ShadowProducerSettings#MIN_RATE_WINDOW_MS}..
      *                            {@value ShadowProducerSettings#MAX_RATE_WINDOW_MS}
-     * @param serializeEstimateMs {@code T_last} before the first measured serialize, 1..
-     *                            {@value ShadowProducerSettings#MAX_SERIALIZE_ESTIMATE_MS}
+     * @param serializeEstimateMs {@code T_last} before the first measured serialize, up to
+     *                            {@value ShadowProducerSettings#MAX_SERIALIZE_ESTIMATE_MS}; 0: from the state's size
      */
     public ProducerWindowGuard(final long windowBytes, final int budgetPct, final long rateWindowMs,
                                final long serializeEstimateMs) {
@@ -87,6 +103,7 @@ public final class ProducerWindowGuard {
         this.windowBytes = windowBytes;
         this.budgetPct = budgetPct;
         this.rateWindowNs = TimeUnit.MILLISECONDS.toNanos(rateWindowMs);
+        this.bySize = serializeEstimateMs == 0;
         this.lastSerializeNs = TimeUnit.MILLISECONDS.toNanos(serializeEstimateMs);
         this.off = off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off);
     }
@@ -96,11 +113,6 @@ public final class ProducerWindowGuard {
                                 final int budgetPct) {
         final double bytesDuring = rateBytesPerSecond * (serializeNs / 1e9);
         return bytesDuring > windowBytes * (budgetPct / 100.0);
-    }
-
-    /** True when {@code T > liveness / 2}, or the liveness timeout is unknown ({@code <= 0}). */
-    public static boolean livenessBound(final long serializeNs, final long livenessTimeoutNs) {
-        return livenessTimeoutNs <= 0 || serializeNs > livenessTimeoutNs / 2;
     }
 
     /** One {@code (now, log position)} sample; ignored when within {@link #SAMPLE_SPACING_NS} of the last. */
@@ -140,17 +152,42 @@ public final class ProducerWindowGuard {
         return dt <= 0 || bytes <= 0 ? 0 : bytes * 1e9 / dt;
     }
 
-    /** A completed serialize: the next decision's {@code T_last}. */
-    public void serialized(final long durationNs) {
+    /** A completed serialize of {@code bytes}: the next decision's {@code T_last}. */
+    public void serialized(final long durationNs, final long bytes) {
         if (durationNs >= 0) {
             lastSerializeNs = durationNs;
+            serializedBytes = bytes;
+            stateBytes = bytes;
             measured = true;
         }
     }
 
-    /** {@code T_last} in ns (the estimate until the first {@link #serialized}). */
-    public long lastSerializeNs() {
-        return lastSerializeNs;
+    /** The state's size as the newest image this node holds tells it; below 0: unknown, the last known one stays. */
+    public void stateBytes(final long bytes) {
+        if (bytes >= 0) {
+            stateBytes = bytes;
+        }
+    }
+
+    /** {@code T_last} in ns for the state as it is now; {@code largestBytes} stands for a size nobody knows. */
+    public long serializeNs(final long largestBytes) {
+        if (measured) {
+            return stateBytes <= serializedBytes || serializedBytes <= 0 ? lastSerializeNs
+                    : (long)((double)lastSerializeNs * stateBytes / serializedBytes);
+        }
+        return bySize ? assumedNs(stateBytes < 0 ? largestBytes : stateBytes) : lastSerializeNs;
+    }
+
+    /** The time an image of {@code bytes} takes at the assumed speed. */
+    public static long assumedNs(final long bytes) {
+        return (long)(bytes * 1e9 / ASSUMED_BYTES_PER_SECOND);
+    }
+
+    /** An image was put off for its time: a measured one above the assumed time of its size no longer counts. */
+    public void deferred() {
+        if (measured) {
+            lastSerializeNs = Math.min(lastSerializeNs, assumedNs(serializedBytes));
+        }
     }
 
     /** True once a serialize was measured in this process. */
@@ -166,21 +203,19 @@ public final class ProducerWindowGuard {
         return budgetPct;
     }
 
-    /** The liveness leg first, then the window leg. */
-    public Decision decide(final long nowNs, final long livenessTimeoutNs) {
-        if (!off.contains(NegativeControl.LIVENESS_BOUND_OFF) && livenessBound(lastSerializeNs, livenessTimeoutNs)) {
-            return Decision.LIVENESS_BOUND;
-        }
-        if (!off.contains(NegativeControl.WINDOW_GUARD_OFF)
-                && defer(rateBytesPerSecond(nowNs), lastSerializeNs, windowBytes, budgetPct)) {
-            return Decision.WINDOW_BUDGET;
-        }
-        return Decision.PRODUCE;
+    /** True when an image of {@code serializeNs} stays inside the window at the rate of now ({@link #FITS_PCT}). */
+    public boolean fits(final long nowNs, final long serializeNs) {
+        return !defer(rateBytesPerSecond(nowNs), serializeNs, windowBytes, FITS_PCT);
     }
 
-    /** {@code R=<B/s> T=<ms> W=<B> budget=<pct>%}: what a skip line names. */
-    public String describe(final long nowNs) {
-        return "R=" + Math.round(rateBytesPerSecond(nowNs)) + "B/s T=" + TimeUnit.NANOSECONDS.toMillis(lastSerializeNs)
-                + "ms W=" + windowBytes + "B budget=" + budgetPct + "%";
+    public Decision decide(final long nowNs, final long largestBytes) {
+        return !off.contains(NegativeControl.WINDOW_GUARD_OFF) && defer(rateBytesPerSecond(nowNs),
+                serializeNs(largestBytes), windowBytes, budgetPct) ? Decision.WINDOW_BUDGET : Decision.PRODUCE;
+    }
+
+    /** {@code R=<B/s> T=<ms> W=<B> limit=<pct>%}: what a skip line names. */
+    public String describe(final long nowNs, final long serializeNs, final int limitPct) {
+        return "R=" + Math.round(rateBytesPerSecond(nowNs)) + "B/s T=" + TimeUnit.NANOSECONDS.toMillis(serializeNs)
+                + "ms W=" + windowBytes + "B limit=" + limitPct + "%";
     }
 }

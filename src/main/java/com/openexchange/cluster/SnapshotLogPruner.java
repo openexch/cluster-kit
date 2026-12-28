@@ -3,10 +3,8 @@ package com.openexchange.cluster;
 
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.cluster.ConsensusModule;
-import io.aeron.cluster.service.ClusterCounters;
 import org.agrona.CloseHelper;
 import org.agrona.ErrorHandler;
-import org.agrona.concurrent.status.CountersReader;
 
 import java.io.File;
 import java.util.concurrent.TimeUnit;
@@ -60,7 +58,7 @@ import java.util.function.BooleanSupplier;
  * floor for {@link #MEMBER_WAIT_MS_ENV} (required, no default) since it last moved or was last heard from while
  * level with the leader, or that is {@link #MEMBER_WAIT_BYTES_ENV} (required, no default) behind the newest snapshot,
  * is written off: one STRANDED line on the leader, and the purge proceeds past it. If that member returns below the leader's log start it cannot catch up
- * from the log; its {@link CatchupWatchdog} exits it with a FATAL line naming both positions, and it has to be
+ * from the log; its {@link CatchupWatchdog} ends it with a CRITICAL line naming both positions, and it has to be
  * reseeded. The same bound applies to a floor this node cannot work out (no answer from its consensus module, a
  * follower that cannot read the leader's archive): it holds its log for the wait, then says so and purges to its own
  * snapshot again; while the floor is unknown {@link #lastError()} says so. The time half runs on the local clock and restarts when leadership moves, which only makes it more
@@ -78,10 +76,13 @@ import java.util.function.BooleanSupplier;
  *
  * <p>A deployment that keeps a copy of the log off the cluster's hosts sets {@code RETENTION_OFFBOX=required} and
  * tells each member, through a file on that member ({@link OffBoxWatermark}), how far the copy reaches. The purge
- * then goes to the lowest of this node's own floor, the retention floor and that position. Unlike the retention
- * floor this bound has no wait and no give-up: a watermark that is lost, unreadable, from another cluster or above
- * this member's commit position holds the whole log, and only a correct watermark or an operator's explicit release
- * moves it. A pass this bound stopped is looked at again on the same backoff as the retention floor.
+ * then goes to the lowest of this node's own floor, the retention floor and that position. A watermark that is lost,
+ * unreadable, from another cluster or above this member's commit position holds the log from its start, and only a
+ * correct watermark or an operator's explicit release moves it. This bound has no wait in time, but it has a limit in
+ * bytes: at most {@code RETENTION_OFFBOX_MAX_HOLD_BYTES} behind the commit position are held for the copy, so a store
+ * that is away never fills the disk. Past the limit the purge goes on under the other bounds, and the log it takes is
+ * recorded as a gap before it is purged ({@link OffBoxGaps}). A pass this bound stopped is looked at again on the same
+ * backoff as the retention floor; while only the limit moves, a new pass waits for a whole segment of log.
  * {@code RETENTION_OFFBOX} has no default; {@code off} changes nothing.</p>
  *
  * <p>Two guards, both cheap. A node purges nothing unless it reports itself
@@ -128,14 +129,29 @@ public final class SnapshotLogPruner {
     /** What the pruner does with the retention floor. */
     public enum FloorMode { APPLY, REPORT }
 
+    /**
+     * A thread that has not woken for this long (or for ten poll intervals, if that is longer) is a problem for
+     * {@link #healthProblem()}. One wake may take long: it holds the shadow housekeeping's deep reads and the
+     * timeouts of two archives.
+     */
+    static final long STALE_WAKE_MS = 300_000;
+
     /** How long to wait for the consensus module to answer a members query. */
     private static final long QUERY_TIMEOUT_MS = 1_000;
 
+    private static final OffBoxWatermark.Held NOT_CAUGHT_UP = new OffBoxWatermark.Held("not caught up",
+        "this member, which is not caught up and purges nothing until it is");
+
     private final File clusterDir;
     private final AeronArchive.Context archiveContext;
-    private final CountersReader countersReader;
     private final int clusterId;
     private final BooleanSupplier caughtUp;
+    /**
+     * Each pruner thread's own mapping of the driver's counters file, open while that thread runs: the engine's Aeron
+     * client can close by itself, without a call of {@link #stop}, while the thread reads. By thread: {@link #stop}
+     * does not wait, so an old thread may still end while a new one runs.
+     */
+    private final ThreadLocal<CountersFile> countersFile = new ThreadLocal<>();
 
     /**
      * The lowest position any consumer still needs. Long.MAX_VALUE means "no
@@ -152,7 +168,8 @@ public final class SnapshotLogPruner {
     /** The last pass was limited by the retention floor: the floor is read again on a backoff (pruner thread). */
     private boolean recheckPending;
     private long recheckDelayMs;
-    private long nextRecheckMs;
+    /** On the monotonic clock: a wall clock that steps back must not put a re-check off. */
+    private long nextRecheckNs = System.nanoTime();
     private volatile long wakesByRecheck;
     /** Test seam (the re-check's negative control): a limited pass leaves nothing pending. */
     boolean recheckOff;
@@ -184,8 +201,8 @@ public final class SnapshotLogPruner {
     /** The lowest of the retention floor and the off-box floor the last pass applied (pruner thread). */
     private long lastAppliedBound = Long.MAX_VALUE;
     private OffBoxWatermark.State lastOffBoxState;
-    /** The lastError text this class set for an off-box hold, so that only its own text is cleared again. */
-    private String offBoxError;
+    /** The log's segment length as the last pass read it: a bound that rose by less frees nothing (pruner thread). */
+    private long logSegmentBytes;
     /** Test seam (the off-box bound's negative control): the pass takes the lowest of the other floors only. */
     boolean offBoxOff;
 
@@ -196,10 +213,28 @@ public final class SnapshotLogPruner {
     private volatile long wakesByShadow;
 
     private volatile boolean running;
-    private Thread thread;
+    volatile Thread thread;
     private volatile long prunesRun;
     private long bytesReclaimed;
     private volatile String lastError;
+    /** Every open problem by the check that found it (pruner thread); {@link #lastError} is their text. */
+    private final java.util.Map<String, String> problems = new java.util.LinkedHashMap<>();
+    private long seenSnapshots;
+    private AeronArchive session;
+    /** The log recording and where it starts, as this wake read them from the archive; -1 when not known. */
+    private long logRecordingId = -1;
+    private long logStart = -1;
+    /** Reads of the log's start that failed in a row, and until when the next one waits (pruner thread). */
+    private int unreadStarts;
+    /** What keeps the log as long as it is, from the last pass or from what kept it from running (pruner thread). */
+    private OffBoxWatermark.Held held = new OffBoxWatermark.Held("no pass", "no purge pass has run since this process"
+        + " started: a new snapshot starts one");
+    private volatile long wokeNs;
+    private volatile boolean started;
+    private long unreadUntilNs;
+    /** Passes that failed in a row, and until when the next one waits (pruner thread). */
+    private int failures;
+    private long failedUntilNs;
     /** The media driver's loss has been handed to the client's error handler (once per pruner). */
     private final java.util.concurrent.atomic.AtomicBoolean driverLossReported =
         new java.util.concurrent.atomic.AtomicBoolean();
@@ -208,16 +243,13 @@ public final class SnapshotLogPruner {
      * @param clusterDir     the node's cluster directory, the one holding recording.log
      * @param archiveContext a context already cloned by the caller; this class connects
      *                       it on its own thread and owns the session
-     * @param countersReader this node's Aeron counters
      * @param clusterId      which cluster's counters to read
      * @param caughtUp       whether this node is caught up; false means purge nothing
      */
     public SnapshotLogPruner(final File clusterDir, final AeronArchive.Context archiveContext,
-                             final CountersReader countersReader, final int clusterId,
-                             final BooleanSupplier caughtUp) {
+                             final int clusterId, final BooleanSupplier caughtUp) {
         this.clusterDir = clusterDir;
         this.archiveContext = archiveContext;
-        this.countersReader = countersReader;
         this.clusterId = clusterId;
         this.caughtUp = caughtUp;
     }
@@ -243,11 +275,12 @@ public final class SnapshotLogPruner {
      * Bound the purge by the off-box watermark as well: the pass purges to the lowest of this node's own floor, the
      * retention floor and the off-box floor. It is a separate input, not the {@link #watermark} supplier, and the
      * member wait of the retention floor never applies to it: under {@code RETENTION_OFFBOX=required} a missing,
-     * invalid, foreign or too-high watermark holds the log until a correct one is set or an operator releases it.
-     * The file is read on every wake; nothing about it is remembered.
+     * invalid, foreign or too-high watermark holds the log until a correct one is set, an operator releases it or the
+     * hold reaches its limit in bytes. The file is read on every wake; nothing about it is remembered.
      */
     public SnapshotLogPruner offBoxWatermark(final OffBoxWatermark offBox) {
         this.offBox = java.util.Objects.requireNonNull(offBox, "offBox");
+        offBox.pruner(this::wakeAgeMs);
         if (recheckMaxMs == 0) {
             // a pass the watermark limited is re-checked on the same backoff: its bound is required, never 0
             this.recheckMaxMs = EngineLifecycle.rangedSetting(RECHECK_MAX_MS_ENV, RECHECK_MAX_MS_PROP,
@@ -281,7 +314,7 @@ public final class SnapshotLogPruner {
     /**
      * {@code hook} runs on this thread after every sleep, before the purge decision (the shadow
      * housekeeping: catalog scan, paced deep reads, retention). A hook that throws is reported and that wake's
-     * shadow request is ignored; the CM-snapshot path is not affected.
+     * shadow request is ignored; the CM-snapshot path is not affected. A {@link WakeHook} is asked for its problem.
      */
     public SnapshotLogPruner onWake(final Runnable hook) {
         this.wakeHook = java.util.Objects.requireNonNull(hook, "hook");
@@ -424,12 +457,23 @@ public final class SnapshotLogPruner {
         }
     }
 
+    /** A wake hook with a state of its own to show. */
+    public interface WakeHook extends Runnable {
+        /** A problem that stands although the last {@link #run} returned, for {@link #healthProblem()}; or null. */
+        String problem();
+    }
+
     /** Start watching. Idempotent. */
     public void start() {
         if (running) {
             return;
         }
         running = true;
+        wokeNs = System.nanoTime();
+        started = true;
+        if (offBox != null) {
+            offBox.noteMode(System.err::println);
+        }
         thread = new Thread(this::run, "snapshot-log-pruner");
         thread.setDaemon(true);
         thread.start();
@@ -445,138 +489,414 @@ public final class SnapshotLogPruner {
         thread = null;
     }
 
+    /**
+     * The thread. A pruner that ends lets the log grow without a bound, so only four things end it: {@link #stop};
+     * the loss of the media driver; the close of the engine's Aeron client (nothing on this thread can work after
+     * either, and the engine halts on both); and a Java {@link Error} outside the wake hook, after which nothing here
+     * can be trusted: a purge may be recorded and not done. The member ends with the thread then ({@link #stopped}):
+     * its restart works everything out again, and a member that runs on without it fills its disk. Every other failure, a refusal or a timeout of the archive among them, ends the pass only: each pass works out every
+     * floor again from what is on disk, so trying again can purge nothing the failed pass was not allowed to.
+     */
     private void run() {
-        AeronArchive archive = null;
         try {
             // Seed at the CURRENT count: only snapshots taken from here on trigger a
             // purge. Purging on the way up would run against a node that is still
             // recovering, which is the one moment it must not.
-            long seenSnapshots = snapshotCount();
+            seenSnapshots = snapshotCount();
             System.out.println("[PRUNE] watching for snapshots (count=" + seenSnapshots
                 + ", clusterDir=" + clusterDir + ")");
 
             while (running) {
                 Thread.sleep(pollIntervalMs);
-
-                noteMemberPositions();
-                noteOffBox();
-
-                boolean shadowRequested;
+                wokeNs = System.nanoTime();
                 try {
-                    wakeHook.run();
-                    shadowRequested = purgeRequested.getAsBoolean();
-                } catch (final RuntimeException hookFailed) {
-                    reportDriverLoss(hookFailed);
-                    shadowRequested = false;
-                    lastError = "wake hook: " + hookFailed;
-                    System.err.println("[PRUNE] CRITICAL: the wake hook failed, no shadow-requested purge this "
-                        + "wake: " + hookFailed);
-                }
-
-                final long count = snapshotCount();
-                final boolean newSnapshot = count > seenSnapshots;
-                // a pass the retention floor limited is looked at again without a snapshot: the floor (the leader's
-                // log start for a follower, the slowest member for a leader) moves on its own schedule
-                final boolean recheck = !newSnapshot && !shadowRequested && recheckPending
-                    && System.currentTimeMillis() - nextRecheckMs >= 0;
-                if (!newSnapshot && !shadowRequested && !recheck) {
-                    continue;
-                }
-                if (recheck && !caughtUp.getAsBoolean()) {
-                    nextRecheckMs = System.currentTimeMillis() + Math.max(pollIntervalMs, recheckDelayMs);
-                    continue;
-                }
-                if (!caughtUp.getAsBoolean()) {
-                    // Not an error and not a skip to remember: the next snapshot
-                    // will bring us back here, and by then this node is either
-                    // caught up or genuinely broken and saying so on /ready.
-                    System.out.println("[PRUNE] " + (newSnapshot ? "snapshot " + count : "shadow purge request")
-                        + " seen but this node is not caught up - not purging");
-                    continue;
-                }
-
-                if (archive == null) {
-                    archive = AeronArchive.connect(archiveContext);
-                }
-
-                // the off-box watermark is read from its file for this pass, and for a re-check before it
-                final long passMs = System.currentTimeMillis();
-                final OffBoxWatermark offBoxNow = offBox;
-                final OffBoxWatermark.Evaluation offBoxEvaluation =
-                    offBoxNow == null ? null : offBoxNow.evaluate(commitPosition.getAsLong(), passMs);
-                final long offBoxFloor = offBoxEvaluation == null || offBoxOff
-                    ? Long.MAX_VALUE : offBoxEvaluation.appliedFloor();
-
-                long recheckedFloor = Long.MIN_VALUE;
-                if (recheck) {
-                    recheckedFloor = retentionFloor(archive);
-                    final long bound = Math.min(recheckedFloor, offBoxFloor);
-                    if (bound <= lastAppliedBound) {
-                        // still where the last pass left it: nothing to purge, look again later
-                        recheckDelayMs = Math.min(recheckMaxMs, Math.max(pollIntervalMs, recheckDelayMs * 2));
-                        nextRecheckMs = System.currentTimeMillis() + recheckDelayMs;
-                        continue;
+                    wakeUp();
+                } catch (final RuntimeException e) {
+                    if (!running) {
+                        return; // stop() interrupted an archive or consensus module call in flight: not a failure
                     }
-                    System.out.println(offBoxEvaluation == null
-                        ? "[RETENTION] the retention floor rose from " + describe(lastAppliedFloor) + " to "
-                            + describe(recheckedFloor) + " since the last purge pass: purging again"
-                        : "[RETENTION] the purge bound rose from " + describe(lastAppliedBound) + " to "
-                            + describe(bound) + " since the last purge pass (retention floor "
-                            + describe(recheckedFloor) + ", off-box floor " + describe(offBoxFloor)
-                            + "): purging again");
+                    reportDriverLoss(e);
+                    if (driverLossReported.get() || engineClientClosed()) {
+                        throw e;
+                    }
+                    passFailed(e);
                 }
-
-                // the node's own floor is read exactly once per pass: the shadow floor consumes its request there
-                final long ownFloor = watermark.getAsLong();
-                final long retentionFloor = recheck ? recheckedFloor : retentionFloor(archive);
-                lastAppliedFloor = retentionFloor;
-                // the lowest of the three: the off-box floor has no wait and no give-up of its own
-                final long bound = Math.min(retentionFloor, offBoxFloor);
-                lastAppliedBound = bound;
-
-                final ArchiveHousekeeping.Result result =
-                    ArchiveHousekeeping.purgeBelow(clusterDir, archive, Math.min(ownFloor, bound));
-                if (offBoxEvaluation != null) {
-                    offBoxNow.reportPass(offBoxEvaluation, otherFloor(ownFloor, retentionFloor), passMs,
-                        System.out::println, System.err::println);
-                }
-                seenSnapshots = Math.max(seenSnapshots, count);
-                if (recheck) {
-                    wakesByRecheck++;
-                } else if (!newSnapshot) {
-                    wakesByShadow++;
-                }
-                recheckPending = !recheckOff && limitedByRetention(bound, ownFloor);
-                recheckDelayMs = pollIntervalMs;
-                nextRecheckMs = System.currentTimeMillis() + recheckDelayMs;
-                prunesRun++;
-                bytesReclaimed += Math.max(0, result.logBytesReclaimed);
-                offBoxError = offBoxEvaluation != null && offBoxEvaluation.holdsAsError()
-                    ? offBoxProblem(offBoxEvaluation) : null;
-                lastError = result.errors > 0
-                    ? result.errors + " snapshot recording(s) missing from the archive"
-                    : offBoxError != null ? offBoxError
-                    : floorMode == FloorMode.APPLY ? floorProblem : null;
-                System.out.println("[PRUNE] after " + (newSnapshot ? "snapshot " + count
-                    : recheck ? "the retention floor rose" : "shadow wake")
-                    + ": " + result);
             }
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-        } catch (final Exception e) {
-            if (!running) {
-                // stop() interrupted an archive or consensus module call in flight: a stop, not a failure
+            if (running) {
+                stopped(e);
+            }
+        } catch (final Throwable e) {
+            if (running) {
+                stopped(e);
+            }
+        } finally {
+            closeSession();
+            CloseHelper.quietClose(countersFile.get());
+            countersFile.remove();
+        }
+    }
+
+    /** A pruner that dies must not do it silently: the log grows without a bound and all else still looks healthy. */
+    private void stopped(final Throwable e) {
+        problem("stopped", "the log pruner stopped: " + e);
+        System.err.println("[PRUNE] CRITICAL: the log pruner stopped - this node will not "
+            + "reclaim archive disk until it is restarted: " + e);
+        e.printStackTrace();
+        if (driverLossReported.get() || engineClientClosed()) {
+            return; // the engine stops, or halts on that
+        }
+        final ErrorHandler handler = engineErrorHandler();
+        if (handler == null) {
+            return;
+        }
+        try {
+            handler.onError(e instanceof Error ? e : new Error("the log pruner ended", e));
+        } catch (final Throwable noHeap) {
+            Runtime.getRuntime().halt(AgentExit.EXIT_ERROR); // it could not even be reported
+        }
+    }
+
+    private boolean engineClientClosed() {
+        final io.aeron.Aeron client = archiveContext.aeron();
+        return client != null && client.isClosed();
+    }
+
+    /** A pass that failed: said, and tried again on a backoff with a new archive session. */
+    private void passFailed(final RuntimeException e) {
+        if (++failures == 1) {
+            e.printStackTrace();
+        }
+        closeSession();
+        recheckPending = !recheckOff;
+        lastAppliedBound = Long.MIN_VALUE; // the same bound is worth another pass
+        backOff();
+        failedUntilNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(recheckDelayMs);
+        problem("pass", "the purge pass failed: " + e);
+        held = new OffBoxWatermark.Held("pass", "a purge pass that fails: " + e);
+        System.err.println("[PRUNE] CRITICAL: the purge pass failed (" + failures + " in a row), nothing is purged"
+            + " until one succeeds; it is tried again in " + recheckDelayMs + " ms: " + e);
+    }
+
+    /** The next try after a refusal or a failure: twice the last wait, up to the re-check's bound. */
+    private void backOff() {
+        recheckDelayMs = Math.max(pollIntervalMs, Math.min(recheckMaxMs, Math.max(pollIntervalMs, recheckDelayMs * 2)));
+        nextRecheckNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(recheckDelayMs);
+    }
+
+    /** This thread's session on the member's own archive. The context is copied: one can be connected only once. */
+    private AeronArchive session() {
+        if (session == null) {
+            session = AeronArchive.connect(archiveContext.clone());
+        }
+        return session;
+    }
+
+    private void closeSession() {
+        CloseHelper.quietClose(session);
+        session = null;
+    }
+
+    /**
+     * Set or clear (null) one open problem. {@link #lastError()} is all of them, so that a new one never hides an
+     * older one that is still there; each is cleared only by the check that found it.
+     */
+    private void problem(final String key, final String text) {
+        if (text == null) {
+            problems.remove(key);
+        } else {
+            problems.put(key, text);
+        }
+        lastError = problems.isEmpty() ? null : String.join("; ", problems.values());
+    }
+
+    /** One wake: the notes, then a purge pass when there is a reason for one. */
+    private void wakeUp() {
+        if (session != null && !ArchiveSessions.read(session)) {
+            closeSession(); // a purge opens a new one
+            ArchiveSessions.reopened();
+        }
+        noteMemberPositions();
+        noteLogStart();
+        noteOffBox();
+
+        boolean shadowRequested;
+        try {
+            wakeHook.run();
+            shadowRequested = purgeRequested.getAsBoolean();
+            problem("hook", wakeHook instanceof WakeHook hook ? hook.problem() : null);
+        } catch (final RuntimeException | Error hookFailed) {
+            // an Error too: what the hook holds is read from the archive again at the next wake, and without this
+            // thread the log grows until the disk is full
+            reportDriverLoss(hookFailed);
+            shadowRequested = false;
+            problem("hook", "wake hook: " + hookFailed);
+            System.err.println("[PRUNE] CRITICAL: the wake hook failed, no shadow-requested purge this "
+                + "wake: " + hookFailed);
+        }
+
+        final long count = snapshotCount();
+        final boolean newSnapshot = count > seenSnapshots;
+        // a pass the retention floor limited is looked at again without a snapshot: the floor (the leader's
+        // log start for a follower, the slowest member for a leader) moves on its own schedule
+        final boolean recheck = !newSnapshot && !shadowRequested && recheckPending
+            && System.nanoTime() - nextRecheckNs >= 0;
+        if (!newSnapshot && !shadowRequested && !recheck) {
+            return;
+        }
+        if (failures > 0 && System.nanoTime() - failedUntilNs < 0) {
+            return; // the reason for the pass is still there when the wait is over: nothing consumed it
+        }
+        if (recheck && !caughtUp.getAsBoolean()) {
+            nextRecheckNs = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(Math.max(pollIntervalMs, recheckDelayMs));
+            held = NOT_CAUGHT_UP;
+            return;
+        }
+        if (!caughtUp.getAsBoolean()) {
+            // Not an error and not a skip to remember: the next snapshot
+            // will bring us back here, and by then this node is either
+            // caught up or genuinely broken and saying so on /ready.
+            System.out.println("[PRUNE] " + (newSnapshot ? "snapshot " + count : "shadow purge request")
+                + " seen but this node is not caught up - not purging");
+            held = NOT_CAUGHT_UP;
+            return;
+        }
+
+        final AeronArchive archive = session();
+
+        // the off-box watermark is read from its file for this pass, and for a re-check before it
+        final long passMs = System.currentTimeMillis();
+        final OffBoxWatermark offBoxNow = offBox;
+        final OffBoxWatermark.Evaluation offBoxEvaluation =
+            offBoxNow == null ? null : offBoxNow.evaluate(commitPosition.getAsLong(), passMs);
+        if (offBoxEvaluation != null) {
+            // a gap the off-box position has passed is closed before this pass can add to it
+            offBoxNow.watch(offBoxEvaluation, logStart, passMs, System.out::println, System.err::println);
+        }
+        final long offBoxFloor = offBoxEvaluation == null || offBoxOff
+            ? Long.MAX_VALUE : offBoxEvaluation.appliedFloor();
+
+        long recheckedFloor = Long.MIN_VALUE;
+        if (recheck) {
+            recheckedFloor = retentionFloor(archive);
+            final long bound = Math.min(recheckedFloor, offBoxFloor);
+            final boolean limitCrept = offBoxEvaluation != null && offBoxEvaluation.limited()
+                && bound == offBoxFloor && bound - Math.max(0, lastAppliedBound) < logSegmentBytes;
+            if (bound <= lastAppliedBound || limitCrept) {
+                // still where the last pass left it, or the hold's limit moved with the log by less than a
+                // segment: nothing to purge, look again later
+                passWorked();
+                backOff();
                 return;
             }
+            System.out.println(offBoxEvaluation == null
+                ? "[RETENTION] the retention floor rose from " + describe(lastAppliedFloor) + " to "
+                    + describe(recheckedFloor) + " since the last purge pass: purging again"
+                : "[RETENTION] the purge bound rose from " + describe(lastAppliedBound) + " to "
+                    + describe(bound) + " since the last purge pass (retention floor "
+                    + describe(recheckedFloor) + ", off-box floor " + describe(offBoxFloor)
+                    + "): purging again");
+        }
+
+        // the node's own floor is read exactly once per pass: the shadow floor consumes its request there
+        final long ownFloor = watermark.getAsLong();
+        final long retentionFloor = recheck ? recheckedFloor : retentionFloor(archive);
+        lastAppliedFloor = retentionFloor;
+        // the lowest of the three: the limit of the off-box hold raises the off-box floor alone, so past it
+        // the retention floor, this node's own floor and its newest snapshot still bound the purge
+        final long bound = Math.min(retentionFloor, offBoxFloor);
+        lastAppliedBound = bound;
+
+        ArchiveHousekeeping.Result result = null;
+        String refused = null;
+        final long[] asked = {-1, -1}; // the log recording and its start before the purge, once one is asked for
+        try {
+            result = ArchiveHousekeeping.purgeBelow(clusterDir, archive, Math.min(ownFloor, bound),
+                (logRecordingId, previousStart, newStart) -> {
+                    asked[0] = logRecordingId;
+                    asked[1] = previousStart;
+                    if (offBoxEvaluation != null) {
+                        offBoxNow.beforePurge(offBoxEvaluation, previousStart, newStart, passMs,
+                            System.err::println);
+                    }
+                    if (!running || Thread.currentThread().isInterrupted()) {
+                        // an interrupt fails the write of the record: what is purged now nobody would have recorded.
+                        // The purge is not asked for, so the record goes back, with the interrupt held off for it.
+                        final boolean interrupted = Thread.interrupted();
+                        if (offBoxEvaluation != null) {
+                            offBoxNow.purgeRefused(passMs, System.err::println);
+                        }
+                        if (interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw new IllegalStateException("the pruner is stopping: the purge is not asked for");
+                    }
+                });
+        } catch (final RuntimeException e) {
+            // whether the log moved is read from the archive, never guessed from the kind of failure
+            final boolean unchanged = asked[1] >= 0 && startPosition(archive, asked[0]) == asked[1];
+            if (offBoxEvaluation != null && unchanged) {
+                offBoxNow.purgeRefused(passMs, System.err::println);
+            }
+            if (!unchanged || !(e instanceof io.aeron.archive.client.ArchiveException refusal)
+                || refusal.correlationId() == io.aeron.Aeron.NULL_VALUE) {
+                throw e; // not an answer of the archive to this purge
+            }
+            // Past the hold's limit the purge can meet a reader of that very log (the copy catching up), and any purge
+            // can meet the archive still deleting the files of the last one. Both pass by themselves.
+            final String said = String.valueOf(e.getMessage());
+            final boolean replay = said.contains("replay in progress");
+            final boolean delete = said.contains("another delete operation in progress");
+            held = new OffBoxWatermark.Held(replay ? "replay" : delete ? "delete" : "refusal", (replay
+                ? "a standing replay of it, which has to be closed: " : delete
+                ? "the archive, which still deletes the files of an earlier purge: "
+                : "the archive, which refuses the purge: ") + said);
+            refused = "the archive refused the purge, " + (replay ? "a replay still reads that log"
+                : delete ? "it still deletes the files of an earlier purge" : "for a reason that may not pass by itself")
+                + ": " + said;
+            System.err.println("[PRUNE] " + (replay || delete ? "WARNING: " : "CRITICAL: ") + refused
+                + ". Nothing changed, it is tried again.");
+        }
+        if (offBoxEvaluation != null) {
+            if (refused == null) {
+                offBoxNow.purged(offBoxEvaluation, passMs, System.err::println);
+            }
+            if (refused == null) {
+                held = lowestBound(ownFloor, retentionFloor, offBoxFloor);
+            }
+            offBoxNow.reportPass(offBoxEvaluation, otherFloor(ownFloor, retentionFloor), passMs,
+                System.out::println, System.err::println);
+        }
+        seenSnapshots = Math.max(seenSnapshots, count);
+        if (recheck) {
+            wakesByRecheck++;
+        } else if (!newSnapshot) {
+            wakesByShadow++;
+        }
+        recheckPending = !recheckOff && (refused != null || limitedByRetention(bound, ownFloor));
+        if (refused == null) {
+            recheckDelayMs = pollIntervalMs;
+            nextRecheckNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(recheckDelayMs);
+        } else {
+            backOff();
+            lastAppliedBound = Long.MIN_VALUE; // the same bound is worth another pass
+        }
+        prunesRun++;
+        if (result != null) {
+            bytesReclaimed += Math.max(0, result.logBytesReclaimed);
+            logRecordingId = result.logRecordingId;
+            logStart = result.newStartPosition;
+            logSegmentBytes = result.segmentFileLength;
+            problem("snapshots", result.errors > 0
+                ? result.errors + " snapshot recording(s) missing from the archive" : null);
+        }
+        passWorked();
+        problem("purge", refused);
+        problem("offbox", offBoxEvaluation == null ? null : offBoxProblem(offBoxNow, offBoxEvaluation));
+        System.out.println("[PRUNE] after " + (newSnapshot ? "snapshot " + count
+            : recheck ? "the retention floor rose" : "shadow wake")
+            + ": " + (result == null ? "refused" : result));
+    }
+
+    /**
+     * Where this member's log starts now, read from its archive on every wake: what is on disk decides, not what this
+     * thread remembers to have purged. Not known (-1) for a member with no log yet and while the archive does not
+     * answer; that is said and tried again on a backoff of its own.
+     */
+    private void noteLogStart() {
+        if (offBox == null || (unreadStarts > 0 && System.nanoTime() - unreadUntilNs < 0)) {
+            return;
+        }
+        logStart = -1;
+        try {
+            readLogStart();
+            unreadStarts = 0;
+            problem("archive", null);
+        } catch (final RuntimeException e) {
+            if (!running) {
+                throw e;
+            }
             reportDriverLoss(e);
-            // A pruner that dies must not do it silently: from here the log grows
-            // without bound and everything else still looks healthy.
-            lastError = String.valueOf(e);
-            System.err.println("[PRUNE] CRITICAL: the log pruner stopped - this node will not "
-                + "reclaim archive disk until it is restarted: " + e);
-            e.printStackTrace();
-        } finally {
-            CloseHelper.quietClose(archive);
+            if (driverLossReported.get() || engineClientClosed()) {
+                throw e;
+            }
+            closeSession();
+            logRecordingId = -1;
+            final long waitMs = Math.max(pollIntervalMs, Math.min(recheckMaxMs, pollIntervalMs << Math.min(20,
+                unreadStarts++)));
+            unreadUntilNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+            problem("archive", "where this member's log starts could not be read: " + e);
+            System.err.println("[PRUNE] CRITICAL: where this member's log starts could not be read, it is tried again"
+                + " in " + waitMs + " ms: " + e);
+        }
+    }
+
+    private void readLogStart() {
+        if (logRecordingId < 0) {
+            if (!new File(clusterDir, io.aeron.cluster.RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
+                return;
+            }
+            try (io.aeron.cluster.RecordingLog recordingLog =
+                     new io.aeron.cluster.RecordingLog(clusterDir, false)) {
+                logRecordingId = recordingLog.findLastTermRecordingId();
+            }
+            if (logRecordingId < 0) {
+                return;
+            }
+        }
+        final int found = session().listRecording(logRecordingId,
+            (controlSessionId, correlationId, recordingId, startTimestamp, stopTimestamp, startPosition, stopPosition,
+             initialTermId, segmentFileLength, termBufferLength, mtuLength, sessionId, streamId, strippedChannel,
+             originalChannel, sourceIdentity) -> {
+                logStart = startPosition;
+                logSegmentBytes = segmentFileLength;
+            });
+        if (found == 0) {
+            logRecordingId = -1; // looked up again on the next wake
+        }
+    }
+
+    /** The bound that ended the pass, by name: what keeps the log that is left. */
+    private OffBoxWatermark.Held lowestBound(final long ownFloor, final long retentionFloor,
+                                             final long offBoxFloor) {
+        long snapshot;
+        try {
+            snapshot = latestSnapshotPosition();
+        } catch (final RuntimeException unreadable) {
+            snapshot = -1;
+        }
+        if (snapshot < 0) {
+            return new OffBoxWatermark.Held("snapshot", "this member itself, which has no snapshot that can be read");
+        }
+        final long lowest = Math.min(Math.min(snapshot, ownFloor), Math.min(retentionFloor, offBoxFloor));
+        if (lowest == retentionFloor) {
+            return new OffBoxWatermark.Held("retention floor", "the retention floor at " + lowest + " ("
+                + lastWatermarkReport + ")");
+        }
+        if (lowest == ownFloor) {
+            return new OffBoxWatermark.Held("own floor", "this member's own floor at " + lowest
+                + " (a snapshot it can restore from)");
+        }
+        return lowest == snapshot
+            ? new OffBoxWatermark.Held("snapshot", "this member's newest snapshot at " + lowest
+                + ": the log above it is needed until the next one")
+            : new OffBoxWatermark.Held("off-box", "the off-box hold, which the last purge pass applied at " + lowest
+                + ": the next pass purges further");
+    }
+
+    private void passWorked() {
+        failures = 0;
+        problem("pass", null);
+    }
+
+    /** Where {@code recordingId} starts now, or -1 when the archive does not say. */
+    private static long startPosition(final AeronArchive archive, final long recordingId) {
+        try {
+            return archive.getStartPosition(recordingId);
+        } catch (final RuntimeException unknown) {
+            return -1;
         }
     }
 
@@ -590,7 +910,9 @@ public final class SnapshotLogPruner {
             return;
         }
         try {
-            final OffBoxWatermark.Evaluation e = w.evaluate(commitPosition.getAsLong(), System.currentTimeMillis());
+            final long nowMs = System.currentTimeMillis();
+            final OffBoxWatermark.Evaluation e = w.evaluate(commitPosition.getAsLong(), nowMs);
+            w.watch(e, logStart, nowMs, System.out::println, System.err::println);
             if (e.state != lastOffBoxState) {
                 final String line = "[RETENTION] off-box: state " + (lastOffBoxState == null ? "(start)"
                     : lastOffBoxState.name()) + " -> " + e.state + " (" + e + ")";
@@ -601,26 +923,23 @@ public final class SnapshotLogPruner {
                 }
                 lastOffBoxState = e.state;
             }
-            final String previous = offBoxError;
-            if (e.holdsAsError()) {
-                offBoxError = offBoxProblem(e);
-                lastError = offBoxError;
-            } else if (previous != null) {
-                offBoxError = null;
-                if (previous.equals(lastError)) {
-                    lastError = null;
-                }
-            }
+            problem("offbox", offBoxProblem(w, e));
+            problem("limit", w.logOnDisk(e, logStart, logSegmentBytes, held, nowMs, System.err::println));
         } catch (final RuntimeException e) {
             reportDriverLoss(e);
             // the purge pass evaluates again; a read that failed here decides nothing
-            lastError = "off-box watermark: " + e;
+            problem("offbox", "off-box watermark: " + e);
         }
     }
 
-    private static String offBoxProblem(final OffBoxWatermark.Evaluation e) {
-        return "off-box watermark " + e.state + ": " + e.detail + " (" + OffBoxWatermark.MODE_ENV
-            + "=required holds the log)";
+    /** A watermark that is not VALID under {@code required}, and a gap that is open; null when there is neither. */
+    private static String offBoxProblem(final OffBoxWatermark w, final OffBoxWatermark.Evaluation e) {
+        final String gap = w.gapProblem();
+        if (!e.holdsAsError()) {
+            return gap;
+        }
+        return "off-box watermark " + e.state + ": " + e.detail + " (" + OffBoxWatermark.MODE_ENV + "=required "
+            + (e.limited() ? "held the log up to its limit" : "holds the log") + ")" + (gap == null ? "" : "; " + gap);
     }
 
     /** What the pass would purge to without the off-box floor, for the held-bytes gauge. */
@@ -635,11 +954,18 @@ public final class SnapshotLogPruner {
         return other;
     }
 
+    private CountersFile counters() {
+        CountersFile file = countersFile.get();
+        if (file == null) {
+            file = CountersFile.open(driverDirectoryName());
+            countersFile.set(file);
+        }
+        return file;
+    }
+
     /** The consensus module's commit position, or -1 when its counter is not published. */
     private long commitPositionCounter() {
-        final int counterId = ClusterCounters.find(
-            countersReader, io.aeron.AeronCounters.CLUSTER_COMMIT_POSITION_TYPE_ID, clusterId);
-        return counterId == CountersReader.NULL_COUNTER_ID ? -1 : countersReader.getCounterValue(counterId);
+        return counters().clusterCounter(io.aeron.AeronCounters.CLUSTER_COMMIT_POSITION_TYPE_ID, clusterId);
     }
 
     /**
@@ -671,10 +997,11 @@ public final class SnapshotLogPruner {
                 retention.observe(positions.apply(QUERY_TIMEOUT_MS), leadershipTermId(),
                     System.currentTimeMillis());
             }
+            problem("members", null);
         } catch (final RuntimeException e) {
             reportDriverLoss(e);
             // noting is an optimisation: the purge pass asks again and holds when it gets no answer
-            lastError = "member positions: " + e;
+            problem("members", "member positions: " + e);
         }
     }
 
@@ -694,6 +1021,7 @@ public final class SnapshotLogPruner {
         try {
             snapshotPosition = latestSnapshotPosition();
             if (snapshotPosition < 0) {
+                problem("floor", null);
                 return Long.MAX_VALUE; // no snapshot: nothing is purged anyway
             }
             ownStart = LogExtent.local(archive, clusterDir).startPosition;
@@ -715,6 +1043,7 @@ public final class SnapshotLogPruner {
             floor = floorUnknown("the floor could not be computed: " + e, snapshotPosition, Math.max(0, ownStart),
                 nowMs);
         }
+        problem("floor", floorMode == FloorMode.APPLY ? floorProblem : null);
         if (floorMode == FloorMode.REPORT) {
             System.out.println("[RETENTION] " + FLOOR_MODE_ENV + "=report: the floor " + describe(floor)
                 + " is not applied, purging to this node's own snapshot at " + snapshotPosition);
@@ -748,7 +1077,7 @@ public final class SnapshotLogPruner {
                 + " floor past the bound (" + MEMBER_WAIT_MS_ENV + " " + memberWaitMs + " ms, "
                 + MEMBER_WAIT_BYTES_ENV + " " + memberWaitBytes + " bytes) and been written off; the purge"
                 + " proceeds without it. If it returns below this log's start it cannot catch up from the log and"
-                + " must be reseeded.");
+                + " must be reseeded, " + EngineLifecycle.JOURNAL_ASIDE + ".");
         }
         return result.position;
     }
@@ -797,6 +1126,12 @@ public final class SnapshotLogPruner {
         return extent.startPosition;
     }
 
+    /** Where Aeron reports the errors of the engine's client: the engine ends its process on an {@link Error}. */
+    private ErrorHandler engineErrorHandler() {
+        final io.aeron.Aeron client = archiveContext.aeron();
+        return client != null ? client.context().errorHandler() : archiveContext.errorHandler();
+    }
+
     /**
      * A client call on this thread can be the first to see the media driver gone. Aeron then throws the timeout to
      * the caller, not to the client's error handler, and marks the client terminating; that client's conductor never
@@ -815,8 +1150,7 @@ public final class SnapshotLogPruner {
         if (loss == null || !EngineLifecycle.isDriverLoss(loss) || !driverLossReported.compareAndSet(false, true)) {
             return;
         }
-        final io.aeron.Aeron client = archiveContext.aeron();
-        final ErrorHandler handler = client != null ? client.context().errorHandler() : archiveContext.errorHandler();
+        final ErrorHandler handler = engineErrorHandler();
         System.err.println("[PRUNE] CRITICAL: the media driver is gone (seen first by a pruner call), reporting it to"
             + " the client's error handler: " + loss);
         if (handler == null) {
@@ -830,15 +1164,9 @@ public final class SnapshotLogPruner {
         }
     }
 
-    /**
-     * The media driver's directory for a client of this class's own. The archive context the engines hand over is a
-     * clone of the service container's: it carries the container's live Aeron client, and a directory name that is
-     * whatever it was when the context was built, which next to an external driver need not be the driver's. The
-     * live client's directory is the truth; the name is the fallback for a context without a client.
-     */
+    /** The media driver's directory for a client or a mapping of this class's own. */
     private String driverDirectoryName() {
-        final io.aeron.Aeron client = archiveContext.aeron();
-        return client != null ? client.context().aeronDirectoryName() : archiveContext.aeronDirectoryName();
+        return CountersFile.driverDirectoryName(archiveContext);
     }
 
     private void floorKnown() {
@@ -913,9 +1241,7 @@ public final class SnapshotLogPruner {
 
     /** The consensus module's leadership term id, or -1 when its counter is not published. */
     private long leadershipTermId() {
-        final int counterId = ClusterCounters.find(
-            countersReader, io.aeron.AeronCounters.CLUSTER_LEADERSHIP_TERM_ID_TYPE_ID, clusterId);
-        return counterId == CountersReader.NULL_COUNTER_ID ? -1 : countersReader.getCounterValue(counterId);
+        return counters().clusterCounter(io.aeron.AeronCounters.CLUSTER_LEADERSHIP_TERM_ID_TYPE_ID, clusterId);
     }
 
     /** This node's newest valid snapshot position, or -1. */
@@ -948,9 +1274,7 @@ public final class SnapshotLogPruner {
      * (the module is not up yet). -1 never looks like progress.
      */
     private long snapshotCount() {
-        final int counterId = ClusterCounters.find(
-            countersReader, ConsensusModule.Configuration.SNAPSHOT_COUNTER_TYPE_ID, clusterId);
-        return counterId == CountersReader.NULL_COUNTER_ID ? -1 : countersReader.getCounterValue(counterId);
+        return counters().clusterCounter(ConsensusModule.Configuration.SNAPSHOT_COUNTER_TYPE_ID, clusterId);
     }
 
     /** How many purges have run on this node. */
@@ -973,10 +1297,40 @@ public final class SnapshotLogPruner {
         return bytesReclaimed;
     }
 
-    /** The last thing that went wrong, or null. */
+    /** Every problem that is open now, the oldest first and separated by "; ", or null. */
     public String lastError() {
         return lastError;
     }
+
+    /** Milliseconds since this thread last woke, worked out now: a dead or stuck thread cannot keep it low. -1: never. */
+    public long wakeAgeMs() {
+        return started ? TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wokeNs) : -1;
+    }
+
+    /**
+     * What an engine's {@code /health} says about this pruner, or null when all is well (also after {@link #stop}):
+     * a thread that was never started, that ended or that no longer wakes, and every open problem of
+     * {@link #lastError()}. It is not a reason to fail {@code /ready}: a member that keeps its log serves.
+     */
+    public String healthProblem() {
+        return healthProblem(wakeAgeMs());
+    }
+
+    String healthProblem(final long ageMs) {
+        if (!started) {
+            return "the log pruner was not started";
+        }
+        if (!running) {
+            return null;
+        }
+        final String error = lastError;
+        return ageMs <= Math.max(STALE_WAKE_MS, 10 * pollIntervalMs) ? error
+            : "the log pruner has not woken for " + ageMs + " ms" + (error == null ? "" : "; " + error);
+    }
+
+    /** What an engine's {@code /health} says on a member that runs no pruner because a setting switched it off. */
+    public static final String DISABLED = "the log pruner is off (SNAPSHOT_PRUNE_ENABLED=false): this member's cluster"
+        + " log grows without an end";
 
     /** Seconds between counter reads by default, for tests and documentation. */
     public static long pollIntervalSeconds() {

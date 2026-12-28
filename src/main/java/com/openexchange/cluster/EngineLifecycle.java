@@ -57,11 +57,12 @@ import java.util.function.IntConsumer;
  *   <li>No rejoin after a leader was known: one election stays open for the rejoin wait and is in a no-leader
  *       state (or INIT) while a quorum of members is reachable; {@link RejoinWatchdog} logs one CRITICAL line and
  *       records a fatal fault, exit 1. The same for a leader elect that stays in LEADER_LOG_REPLICATION or
- *       LEADER_READY for the leader elect wait while a quorum of members is reachable. During a genuine quorum loss
+ *       LEADER_READY for the leader elect wait while a quorum of members is reachable, and for a follower that
+ *       waits for the log image of a leader that is gone. During a genuine quorum loss
  *       it does not trip.</li>
- *   <li>No catch-up possible: catch-up attempts keep failing and this member's log position is below the leader's
- *       log start; {@link CatchupWatchdog} logs one CRITICAL line naming both positions and records a fatal fault,
- *       exit 1.</li>
+ *   <li>No catch-up possible: this member does not join the leader's log and its own ends below the leader's log
+ *       start; {@link CatchupWatchdog} logs one CRITICAL line naming both positions and records a fatal fault,
+ *       {@link #EXIT_CONFIG}: it needs repair, a restart does not help.</li>
  * </ul>
  *
  * <p>This replaces Agrona's {@code ShutdownSignalBarrier} in the engines. That barrier's static JVM hook waits,
@@ -76,6 +77,10 @@ import java.util.function.IntConsumer;
  * reads the member's watchdog bounds, the rejoin probe and the retention floor's settings.
  */
 public final class EngineLifecycle {
+    /** Belongs to every text that says to reseed or restore a member. An engine may refuse a journal of another state. */
+    public static final String JOURNAL_ASIDE = "and set aside (rename, never delete) any journal folder that the engine"
+        + " keeps outside the member's cluster and archive directories";
+
     /** Bound on the clean close after SIGTERM: below the console's 5 s cluster-node StopTimeout. */
     public static final String SHUTDOWN_TIMEOUT_ENV = "ENGINE_SHUTDOWN_TIMEOUT_MS";
     public static final String SHUTDOWN_TIMEOUT_PROP = "engine.shutdown.timeout.ms";
@@ -103,7 +108,9 @@ public final class EngineLifecycle {
      * How long one observation of a reachable quorum keeps counting as evidence for the {@link RejoinWatchdog}
      * (1000..600000). The watchdog trips only while such evidence holds; a genuine quorum loss never trips it.
      * Set it no shorter than the media driver's publication connection timeout (a peer that died reads reachable
-     * for that long); {@link #REJOIN_WAIT_ENV} must exceed it ({@link #rejoinSettingsRefusal}).
+     * for that long); {@link #REJOIN_WAIT_ENV} must exceed it ({@link #rejoinSettingsRefusal}), and it must exceed the
+     * consensus module's leader heartbeat timeout: a follower that waits for the log image of a leader that is gone
+     * exits 1 after this window plus one poll.
      */
     public static final String REJOIN_PEER_WINDOW_ENV = "ENGINE_REJOIN_PEER_WINDOW_MS";
     public static final String REJOIN_PEER_WINDOW_PROP = "engine.rejoin.peer.window.ms";
@@ -123,15 +130,16 @@ public final class EngineLifecycle {
     public static final long MAX_LEADER_ELECT_WAIT_MS = 3_600_000;
     /**
      * How many catch-up attempts in a row may fail before the {@link CatchupWatchdog} reads the leader's log start
-     * (1..1000): a member whose own log position is below it can never catch up and exits 1.
+     * (1..1000), and how many readings in a row have to agree (at least 2): a member whose own log ends
+     * below it can never catch up and exits {@link #EXIT_CONFIG}.
      */
     public static final String CATCHUP_REFUSALS_ENV = "ENGINE_CATCHUP_REFUSALS";
     public static final String CATCHUP_REFUSALS_PROP = "engine.catchup.refusals";
     public static final long MIN_CATCHUP_REFUSALS = 1;
     public static final long MAX_CATCHUP_REFUSALS = 1_000;
     /**
-     * The time bound next to the count (1000..3600000): a member that has been failing its catch-up for this long
-     * reads the leader's log start even when fewer attempts were counted.
+     * The time bound next to the count (1000..3600000): a member that has not joined the leader's log for this long
+     * reads the leader's log start, however few attempts were counted. The time alone never ends it.
      */
     public static final String CATCHUP_REFUSAL_WAIT_ENV = "ENGINE_CATCHUP_REFUSAL_WAIT_MS";
     public static final String CATCHUP_REFUSAL_WAIT_PROP = "engine.catchup.refusal.wait.ms";
@@ -150,9 +158,9 @@ public final class EngineLifecycle {
     /**
      * Status of a node-local refusal a restart cannot fix: this build cannot run what the cluster recorded (a member
      * version outside the window in this member's own log, snapshot or {@code seen} file, a behaviour the jar lacks, a
-     * jar below the recorded wire ceiling), a removed setting is present, or this member lost log and can no longer
-     * catch up ({@link CatchupWatchdog}). A version another member sends while this one runs exits {@link #EXIT_FATAL}
-     * ({@link MemberCompat.Origin}). The units never restart it ({@code RestartPreventExitStatus=78}); the recovery is
+     * jar below the recorded wire ceiling), a removed setting is present, or this member needs repair because it can
+     * no longer catch up ({@link CatchupWatchdog}). A version another member sends while this one runs exits
+     * {@link #EXIT_FATAL} ({@link MemberCompat.Origin}). The units never restart it ({@code RestartPreventExitStatus=78}); the recovery is
      * a compatible build, the setting removed, or a reseed.
      */
     public static final int EXIT_CONFIG = 78;
@@ -211,6 +219,8 @@ public final class EngineLifecycle {
     static final long WATCHDOG_JOIN_MS = 2_000;
     /** Set when a component close threw during the stop, so a signal stop is not reported clean. */
     private volatile String closeFailure;
+    /** What the host still has to print before the last line ({@link #beforeLastLine}). */
+    private volatile Runnable beforeLastLine = () -> { };
 
     EngineLifecycle(final String name, final Consumer<String> log, final IntConsumer halter,
                     final long shutdownTimeoutMs, final long fatalExitGraceMs, final long quorumWaitMs,
@@ -411,6 +421,20 @@ public final class EngineLifecycle {
         return null;
     }
 
+    /**
+     * Why this peer window refuses to arm next to the consensus module's leader heartbeat timeout, or null when it is
+     * fine. Aeron itself leaves a join whose image does not come after that timeout; the {@link RejoinWatchdog} ends
+     * a member whose image is gone after the window, and must never be the faster one.
+     */
+    static String joinSettingsRefusal(final long rejoinPeerWindowMs, final long leaderHeartbeatTimeoutMs) {
+        if (rejoinPeerWindowMs <= leaderHeartbeatTimeoutMs) {
+            return REJOIN_PEER_WINDOW_ENV + " (" + rejoinPeerWindowMs + " ms) must exceed the consensus module's leader"
+                    + " heartbeat timeout (" + leaderHeartbeatTimeoutMs + " ms): the consensus module leaves a join"
+                    + " without an image by itself after that time";
+        }
+        return null;
+    }
+
     public static long catchupRefusals() {
         return rangedSetting(CATCHUP_REFUSALS_ENV, CATCHUP_REFUSALS_PROP,
                 MIN_CATCHUP_REFUSALS, MAX_CATCHUP_REFUSALS);
@@ -437,7 +461,8 @@ public final class EngineLifecycle {
      *                               leader's log start (the member's peer credential, the one its archive presents
      *                               for replication); required: a member archive admits no remote session without one
      * @throws IllegalArgumentException before anything is armed, when the probe's participation stream
-     *                                  ({@code ENGINE_REJOIN_PROBE_STREAM_ID}) equals the context's consensus stream
+     *                                  ({@code ENGINE_REJOIN_PROBE_STREAM_ID}) equals the context's consensus stream,
+     *                                  or the peer window does not exceed the context's leader heartbeat timeout
      * @throws NullPointerException     before anything is armed, when {@code peerArchiveCredentials} is null
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
@@ -448,7 +473,7 @@ public final class EngineLifecycle {
     /**
      * As {@link #watchQuorum(io.aeron.cluster.ConsensusModule.Context, io.aeron.security.CredentialsSupplier)}, with
      * the member's archive directory: when its host-restart loss flag is pending, the catch-up watchdog exits
-     * {@link #EXIT_CONFIG} naming the cut instead of {@link #EXIT_FATAL}.
+     * {@link #EXIT_CONFIG} naming the cut.
      */
     public QuorumWatchdog watchQuorum(final io.aeron.cluster.ConsensusModule.Context context,
                                       final java.io.File archiveDir,
@@ -461,6 +486,11 @@ public final class EngineLifecycle {
         final String probeRefusal = PeerReachability.probeStreamRefusal(probeStreamId, context.consensusStreamId());
         if (probeRefusal != null) {
             throw new IllegalArgumentException(probeRefusal);
+        }
+        final String windowRefusal = joinSettingsRefusal(rejoinPeerWindowMs,
+                java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(context.leaderHeartbeatTimeoutNs()));
+        if (windowRefusal != null) {
+            throw new IllegalArgumentException(windowRefusal);
         }
         info.accept(name + " quorum watchdog armed: exit 1 if no leader is known within " + quorumWaitMs + " ms ("
                 + QUORUM_WAIT_ENV + ")");
@@ -518,7 +548,8 @@ public final class EngineLifecycle {
                 + "without a leader for " + rejoinWaitMs + " ms (" + REJOIN_WAIT_ENV + ") while a quorum of members"
                 + " is reachable (evidence window " + rejoinPeerWindowMs + " ms, " + REJOIN_PEER_WINDOW_ENV + "), or a"
                 + " leader elect stays in LEADER_LOG_REPLICATION or LEADER_READY for " + leaderElectWaitMs + " ms ("
-                + LEADER_ELECT_WAIT_ENV + ") under the same condition; reachability evidence: " + evidence);
+                + LEADER_ELECT_WAIT_ENV + "), or a follower waits longer than the evidence window for the log image of a"
+                + " leader that is gone, under the same condition; reachability evidence: " + evidence);
         watchdogs.add(w::stop);
         rejoin = w;
         w.startDaemon(name);
@@ -532,9 +563,9 @@ public final class EngineLifecycle {
     }
 
     private void watchCatchup(final CatchupWatchdog w) {
-        info.accept(name + " catch-up watchdog armed: exit 1 when " + catchupRefusals + " catch-up attempts in a row"
-                + " fail (" + CATCHUP_REFUSALS_ENV + ") or the catch-up has failed for " + catchupRefusalWaitMs
-                + " ms (" + CATCHUP_REFUSAL_WAIT_ENV + ") and this member's log position is below the leader's log"
+        info.accept(name + " catch-up watchdog armed: exit " + EXIT_CONFIG + " when " + catchupRefusals
+                + " catch-up attempts in a row fail (" + CATCHUP_REFUSALS_ENV + ") or the leader's log was not joined for "
+                + catchupRefusalWaitMs + " ms (" + CATCHUP_REFUSAL_WAIT_ENV + ") and this member's log position is below the leader's log"
                 + " start");
         watchdogs.add(w::stop);
         catchup = w;
@@ -607,6 +638,23 @@ public final class EngineLifecycle {
         return stop.get().cause();
     }
 
+    /**
+     * What to run before the line with which this process ends, so that nothing the host held back comes after it
+     * ({@link RepeatedErrorLog#printOpenCounts}). It must return soon: a driver loss halts right after it.
+     */
+    public void beforeLastLine(final Runnable print) {
+        beforeLastLine = java.util.Objects.requireNonNull(print, "print");
+    }
+
+    private void lastLine(final Consumer<String> to, final String line) {
+        try {
+            beforeLastLine.run();
+        } catch (final RuntimeException e) {
+            log.accept(name + " could not print what it held back: " + e);
+        }
+        to.accept(line);
+    }
+
     public boolean stopRequested() {
         return stopLatch.getCount() == 0;
     }
@@ -655,7 +703,7 @@ public final class EngineLifecycle {
                 + fatalExitGraceMs + " ms");
         final Thread backstop = new Thread(() -> {
             if (!awaitQuietly(closedLatch, fatalExitGraceMs)) {
-                log.accept(name + " fatal close exceeded " + fatalExitGraceMs + " ms - halting with " + status);
+                lastLine(log, name + " fatal close exceeded " + fatalExitGraceMs + " ms - halting with " + status);
             }
             halt(status);
         }, name + "-fatal-exit");
@@ -680,7 +728,7 @@ public final class EngineLifecycle {
                 + " backstop in " + fatalExitGraceMs + " ms");
         final Thread backstop = new Thread(() -> {
             if (!awaitQuietly(closedLatch, fatalExitGraceMs)) {
-                log.accept(name + " restart close exceeded " + fatalExitGraceMs + " ms - halting with " + status);
+                lastLine(log, name + " restart close exceeded " + fatalExitGraceMs + " ms - halting with " + status);
             }
             halt(status);
         }, name + "-restart-exit");
@@ -751,7 +799,7 @@ public final class EngineLifecycle {
         final boolean recorded = record(new Stop(Cause.FATAL, EXIT_FATAL, reason));
         driverLossSeen = true;
         final int status = driverLossStatus();
-        log.accept(name + " FATAL (exit " + status + "): " + reason + " - halting now, no component close: the "
+        lastLine(log, name + " FATAL (exit " + status + "): " + reason + " - halting now, no component close: the "
                 + "client unmaps the CnC under running agents (SIGSEGV), and nothing is durable without a driver");
         halt(status);
         return recorded;
@@ -771,7 +819,7 @@ public final class EngineLifecycle {
         // This thread can win the halt while the reporting thread still waits to print its own line (both log
         // through the same stream), so say why here too: the operator log must name the driver loss either way.
         final int status = driverLossStatus();
-        log.accept(name + " FATAL (exit " + status + "): media driver lost in EXTERNAL driver mode (an Aeron client"
+        lastLine(log, name + " FATAL (exit " + status + "): media driver lost in EXTERNAL driver mode (an Aeron client"
                 + " stopped after the loss: " + t + ") - halting now, no component close");
         halt(status);
     }
@@ -800,27 +848,27 @@ public final class EngineLifecycle {
             case SIGNAL -> {
                 final String failure = closeFailure;
                 if (failure == null) {
-                    info.accept(name + " stopped cleanly on " + s.reason());
+                    lastLine(info, name + " stopped cleanly on " + s.reason());
                 } else {
-                    log.accept(name + " stopped on SIGTERM, close failed: " + failure);
+                    lastLine(log, name + " stopped on SIGTERM, close failed: " + failure);
                 }
                 yield -1;
             }
             case FATAL -> {
-                log.accept(name + " closed after FATAL: " + s.reason() + " - exit " + s.status());
+                lastLine(log, name + " closed after FATAL: " + s.reason() + " - exit " + s.status());
                 yield s.status();
             }
             case CLUSTER_TERMINATED -> {
-                log.accept(name + " closed after " + s.reason() + " - exit " + s.status());
+                lastLine(log, name + " closed after " + s.reason() + " - exit " + s.status());
                 yield s.status();
             }
             case RESTART -> {
-                log.accept(name + " closed for a restart: " + s.reason() + " - exit " + s.status());
+                lastLine(log, name + " closed for a restart: " + s.reason() + " - exit " + s.status());
                 yield s.status();
             }
             case NONE -> {
                 // The main thread got here without a stop cause: the node is not running, so it must not look clean.
-                log.accept(name + " main thread finished without a stop cause - exit " + EXIT_FATAL);
+                lastLine(log, name + " main thread finished without a stop cause - exit " + EXIT_FATAL);
                 yield EXIT_FATAL;
             }
         };
@@ -836,7 +884,7 @@ public final class EngineLifecycle {
     void onJvmShutdown() {
         record(new Stop(Cause.SIGNAL, -1, "JVM shutdown (SIGTERM)"));
         if (!awaitQuietly(closedLatch, shutdownTimeoutMs)) {
-            log.accept(name + " clean close exceeded " + shutdownTimeoutMs + " ms (" + SHUTDOWN_TIMEOUT_ENV
+            lastLine(log, name + " clean close exceeded " + shutdownTimeoutMs + " ms (" + SHUTDOWN_TIMEOUT_ENV
                     + ") - exiting without it");
         }
         // A fault recorded before the signal keeps its status: returning would let the JVM exit 143 before the

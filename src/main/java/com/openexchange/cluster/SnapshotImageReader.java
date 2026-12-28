@@ -69,6 +69,7 @@ public final class SnapshotImageReader {
         idleStrategy.reset();
         int polls = 0;
         while (true) {
+            LongWork.serve(); // a large image is polled for long without an idle call
             final int fragments = source.poll(counting, FRAGMENT_LIMIT);
             polls++;
             if (source.isEndOfStream()) {

@@ -80,7 +80,7 @@ public class SnapshotLogPrunerDriverLossTest {
             client = engineClient;
             pruner = new SnapshotLogPruner(clusterDir,
                     new AeronArchive.Context().aeron(engineClient).ownsAeronClient(false),
-                    engineClient.countersReader(), 0, () -> true)
+                    0, () -> true)
                     .reportWatermark(new ClusterMemberPositions(engineClient, "aeron:ipc?term-length=64k", 104, 105),
                             () -> true, ArchiveCredentialsRig.PEER.archiveSupplier())
                     .pollIntervalMs(300);

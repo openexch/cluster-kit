@@ -143,7 +143,9 @@ lasts, every attempt lists each source once per `SHADOW_PULL_PERIOD_MS` for
 `SHADOW_PULL_STARTUP_WAIT_MS`, and the next attempt follows as soon as the next
 `SHADOW_REBOOTSTRAP_REPLAY_FAILURES` refusals arrived. A single replica stays
 here until a second producer writes an ALIGNED above its `L.stop`; until then,
-copy a VERIFIED shadow into `BASE_DIR/archive` or wipe `BASE_DIR`.
+copy a VERIFIED shadow into `BASE_DIR/archive` or wipe `BASE_DIR`. (That is for
+the replica. When a member is reseeded, set aside, never delete, any journal
+folder that the engine keeps outside its cluster and archive directories.)
 
 A stop (SIGTERM or close) during a bootstrap or re-bootstrap pull ends the pull
 before its next pass instead of waiting for `SHADOW_PULL_STARTUP_WAIT_MS`: an
@@ -221,6 +223,12 @@ position and the reason. A fence has one of three families:
 | Mismatch | the member copy at P opened, holds this replica's genesis, and its bytes differ | hold (see "Live oracle"); exit only on stop (143), driver loss (1) or `REPLICA_MISMATCH_HOLD_MS` (1) |
 | History | a member copy of another genesis (at the compare or at the genesis check), or a member snapshot at a position this replica applied past without a SNAPSHOT action there | own shadows above the last EQUAL position or the restore point, whichever is higher, are purged and the ones at or below it kept (`poisoned shadows purged: [...] (above <P>, the last EQUAL position or the restore point; kept at or below <P>; <n> refused)`), awaited for at most `REPLICA_FENCE_PURGE_WAIT_MS`, then exit 1; runbook: wipe `BASE_DIR` |
 | Fault | everything else | exit 1 |
+
+An `Error` (out of memory, for example) in the replica's archive, embedded media
+driver or backup is no fence: the process halts at once with exit 4
+(`AgentExit`), closing nothing. Aeron would end only that part's thread and leave
+the rest running. A thread of these parts that ends for no reported reason is a
+fault, exit 1.
 
 ## Live oracle
 
@@ -438,6 +446,12 @@ Activity and the last write of each kind: `replica_activity_seq`,
 `shadow_replica_write_failed_total{kind}`; the last member compare:
 `shadow_oracle_last_check_position`, `shadow_oracle_last_check_at_ms`,
 `shadow_oracle_last_check_equal` (1, 0, or -1 before the first).
+
+The engine adds its own series with `ReplicaEngine.metrics()`. They come last,
+from a thread of their own that a scrape waits at most 500 ms for. An
+exception, a line that is no exposition line or a late answer leaves them out
+of that scrape; the replica's series and its work go on, and
+`shadow_replica_engine_metrics_missed_total` counts it.
 
 Every label value is quoted, including the series of the shared counter maps
 (`shadow_write_total{kind="ALIGNED"}`), which those maps name without quotes.

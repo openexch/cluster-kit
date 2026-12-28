@@ -23,7 +23,7 @@ public final class ShadowCounters {
         NEWEST_USABLE_POSITION, REPLAY_TIMEOUTS_TOTAL, IDENTITY_CROSSCHECK_FAILURES_TOTAL,
         /** A Throwable from a write or the listener on the writer thread. */
         WRITER_THREAD_ERRORS_TOTAL,
-        /** A crashed write of this host's producer from before this process, purged by {@link CrashedWriteSweep}. */
+        /** A crashed write of this host's producer, purged by {@link CrashedWriteSweep}. */
         CRASHED_WRITES_PURGED_TOTAL,
         /** Copies refused because their image is not the one their header names ({@link ShadowImageBlock}). */
         IMAGE_LABEL_MISMATCH_TOTAL,

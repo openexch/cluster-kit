@@ -354,7 +354,8 @@ final class ClusterIdentityCheck {
      * The retrieved member service snapshots as the alignment trust reads them: the backup RecordingLog's valid
      * service-0 SNAPSHOT entries and their payloads in the local archive (follower thread, its own archive client).
      */
-    static AlignmentTrust.MemberSnapshots retrieved(final Aeron aeron, final AeronArchive archive,
+    static AlignmentTrust.MemberSnapshots retrieved(final Aeron aeron,
+                                                    final java.util.function.Supplier<AeronArchive> archive,
                                                     final NanoClock clock, final RecordingLogView view,
                                                     final long loadTimeoutNs,
                                                     final java.util.function.LongSupplier newestReported,
@@ -425,10 +426,10 @@ final class ClusterIdentityCheck {
 
             @Override
             public org.agrona.DirectBuffer copy(final long recordingId) {
-                if (archive.getStopPosition(recordingId) < 0) {
+                if (archive.get().getStopPosition(recordingId) < 0) {
                     return null;
                 }
-                return servicePayload(aeron, archive, clock, recordingId, clock.nanoTime() + loadTimeoutNs);
+                return servicePayload(aeron, archive.get(), clock, recordingId, clock.nanoTime() + loadTimeoutNs);
             }
         };
     }

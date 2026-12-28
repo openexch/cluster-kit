@@ -33,6 +33,17 @@ import java.util.function.LongSupplier;
  * at the next poll. A leader elect has its own rule, below. A counter value outside
  * every known state (not readable) never trips and keeps the clock.
  *
+ * <p>Join of a leader that is gone: a follower in FOLLOWER_LOG_AWAIT or FOLLOWER_CATCHUP_AWAIT normally progresses, or
+ * Aeron times the state out. Not when the leader goes away before the service has joined the log: the consensus module
+ * then waits for the service and the service for the image of that leader, both without a limit, and the member never
+ * votes again. The driver's counters tell this case apart ({@link LogImageWatch}): the image of the awaited session is
+ * gone and nothing reads earlier log. Such a stretch is a third kind, with its own clock and evidence, within one
+ * election. It trips once it has lasted longer than the reachability window (window plus one poll) with a quorum
+ * reachable. Time is not the criterion, the image is; the window is there so that a peer that died a moment ago, and
+ * still reads reachable, cannot carry a member that is alone over the limit. The image coming back, a position that
+ * moves, or counters that cannot be read end the stretch. A slow service behind a living leader keeps its image and
+ * is never ended.
+ *
  * <p>Leader elect: in Aeron 1.53 a leader elect leaves LEADER_LOG_REPLICATION and LEADER_READY only once a quorum of
  * followers reports its append position ({@code Election.leaderLogReplication}, {@code Election.leaderReady}); there
  * is no timeout. A member whose voter vanished after the ballot, or whose followers cannot hear it, stays there for
@@ -75,6 +86,24 @@ import java.util.function.LongSupplier;
  * components close, like the quorum watchdog's ({@link EngineLifecycle#awaitStop}).
  */
 public final class RejoinWatchdog {
+    /** The image of the leader's log a joining member waits for ({@link LogImageWatch}). Under the poll lock. */
+    interface LogImage extends AutoCloseable {
+        /** One look: whether the awaited image is gone and nothing has moved since the look before. */
+        boolean gone();
+
+        /** Forget the session: the member is not joining, or joins in another election. */
+        void reset();
+
+        /** The awaited log session, once {@link #gone} answered true. */
+        int session();
+
+        @Override
+        void close();
+    }
+
+    /** What an open stretch waits for: each kind has its own clock and evidence. */
+    private enum Stretch { NO_LEADER, LEADER_ELECT, JOIN }
+
     private final EngineLifecycle lifecycle;
     private final LongSupplier electionState;
     private final LongSupplier elections;
@@ -84,6 +113,9 @@ public final class RejoinWatchdog {
     private final long leaderElectWaitNs;
     private final BooleanSupplier quorumReachable;
     private final long windowNs;
+    private final long joinLimitNs;
+    /** Null: no view of the driver's counters, the join is not watched. */
+    private final LogImage logImage;
     private final AutoCloseable onStop;
     /** Run first in every poll under the poll lock, whatever the election state (the probe's tick), or null. */
     private final Runnable tick;
@@ -92,8 +124,8 @@ public final class RejoinWatchdog {
     private volatile boolean stopped;
     private volatile Thread poller;
     private boolean open;
-    /** Whether the open stretch is a leader elect's wait (else an election without a leader). */
-    private boolean openLeaderElect;
+    private Stretch openStretch;
+    private long joinElection;
     /** The leader elect state the open stretch is in: a move between the two passed LEADER_INIT, a new stretch. */
     private long openCode;
     private long openedNs;
@@ -127,6 +159,14 @@ public final class RejoinWatchdog {
     RejoinWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
                    final long waitMs, final long leaderElectWaitMs, final BooleanSupplier quorumReachable,
                    final long windowMs, final AutoCloseable onStop, final Runnable tick) {
+        this(lifecycle, electionState, elections, waitMs, leaderElectWaitMs, quorumReachable, windowMs, onStop, tick,
+                null);
+    }
+
+    /** As above, with the join of the leader's log watched through {@code logImage}, which {@link #stop} closes. */
+    RejoinWatchdog(final EngineLifecycle lifecycle, final LongSupplier electionState, final LongSupplier elections,
+                   final long waitMs, final long leaderElectWaitMs, final BooleanSupplier quorumReachable,
+                   final long windowMs, final AutoCloseable onStop, final Runnable tick, final LogImage logImage) {
         if (waitMs <= 0) {
             throw new IllegalArgumentException("rejoin wait must be positive");
         }
@@ -145,6 +185,8 @@ public final class RejoinWatchdog {
         this.leaderElectWaitNs = TimeUnit.MILLISECONDS.toNanos(leaderElectWaitMs);
         this.quorumReachable = java.util.Objects.requireNonNull(quorumReachable, "quorumReachable");
         this.windowNs = TimeUnit.MILLISECONDS.toNanos(windowMs);
+        this.joinLimitNs = TimeUnit.MILLISECONDS.toNanos(windowMs + QuorumWatchdog.POLL_INTERVAL_MS);
+        this.logImage = logImage;
         this.onStop = onStop;
         this.tick = tick;
     }
@@ -157,7 +199,7 @@ public final class RejoinWatchdog {
         return new RejoinWatchdog(lifecycle,
                 QuorumWatchdog.counterValue(context.electionStateCounter(), ElectionState.CLOSED.code()),
                 QuorumWatchdog.counterValue(context.electionCounter(), QuorumWatchdog.STATE_UNAVAILABLE), waitMs,
-                leaderElectWaitMs, peers, windowMs, peers, peers::tick);
+                leaderElectWaitMs, peers, windowMs, peers, peers::tick, LogImageWatch.of(context));
     }
 
     /** The states in which an election open for the wait trips the watchdog (once a leader was known). */
@@ -171,6 +213,24 @@ public final class RejoinWatchdog {
      */
     static boolean isLeaderElectWait(final long code) {
         return code == ElectionState.LEADER_LOG_REPLICATION.code() || code == ElectionState.LEADER_READY.code();
+    }
+
+    /** The states in which a follower waits for the leader's log image and for its service to join it. */
+    static boolean isJoinWait(final long code) {
+        return code == ElectionState.FOLLOWER_LOG_AWAIT.code() || code == ElectionState.FOLLOWER_CATCHUP_AWAIT.code();
+    }
+
+    /** The kind of stretch this observation belongs to, or null when the member is not stuck in any. */
+    private Stretch stretch(final long code, final long election) {
+        final boolean joining = isJoinWait(code);
+        if (logImage != null && (!joining || election != joinElection)) {
+            logImage.reset();
+            joinElection = election;
+        }
+        if (joining) {
+            return logImage != null && logImage.gone() ? Stretch.JOIN : null;
+        }
+        return isLeaderElectWait(code) ? Stretch.LEADER_ELECT : isRejoinWait(code) ? Stretch.NO_LEADER : null;
     }
 
     /** The reachability evidence this watchdog asks (the production {@link PeerReachability} probe, tests). */
@@ -198,6 +258,9 @@ public final class RejoinWatchdog {
     /** Stop polling for good, under the poll lock, and join the poller for at most {@code joinMs}. */
     public void stop(final long joinMs) {
         synchronized (this) {
+            if (logImage != null && !stopped) {
+                logImage.close(); // no poll looks at it once stopped is set, and this lock keeps the running one out
+            }
             stopped = true;
             if (onStop != null) {
                 try {
@@ -237,27 +300,38 @@ public final class RejoinWatchdog {
             }
             leaderKnown = true;
         }
-        final boolean leaderElect = isLeaderElectWait(code);
-        if (!leaderElect && !isRejoinWait(code)) {
+        final long election = elections.getAsLong();
+        final Stretch stretch;
+        try {
+            stretch = stretch(code, election);
+        } catch (final RuntimeException e) {
+            clear(); // counters that cannot be read say nothing about the image
+            throw e;
+        }
+        if (stretch == null) {
             // closed, or a state with a leader that is progressing (catch-up, replay, LEADER_INIT): the clock restarts
             clear();
             return false;
         }
-        if (open && leaderElect != openLeaderElect) {
-            clear(); // the other kind of stretch: its own clock and its own evidence
+        if (open && stretch != openStretch) {
+            clear(); // another kind of stretch: its own clock and its own evidence
         }
-        final long election = elections.getAsLong();
+        final boolean leaderElect = stretch == Stretch.LEADER_ELECT;
         if (!open || election != openElection || (leaderElect && code != openCode)) {
             // the continuous stretch starts here: a catch-up that falls back to canvass inside the same election gets
             // the full wait for a normal re-election, and a leader elect that reached LEADER_READY through
             // LEADER_INIT gets the full wait again
             open = true;
-            openLeaderElect = leaderElect;
+            openStretch = stretch;
             openCode = code;
             openedNs = nowNs;
             openElection = election;
         }
-        final long limitNs = leaderElect ? leaderElectWaitNs : waitNs;
+        final long limitNs = switch (stretch) {
+            case NO_LEADER -> waitNs;
+            case LEADER_ELECT -> leaderElectWaitNs;
+            case JOIN -> joinLimitNs;
+        };
         final boolean evidence;
         try {
             evidence = quorumReachable.getAsBoolean();
@@ -284,6 +358,10 @@ public final class RejoinWatchdog {
                             + " quorum of members is reachable; not exiting, a restart cannot repair a quorum loss."
                             + " The wait (" + EngineLifecycle.LEADER_ELECT_WAIT_ENV + ") starts when a quorum is"
                             + " reachable again");
+                } else if (stretch == Stretch.JOIN) {
+                    lifecycle.log("rejoin watchdog: " + joinText(election, code, openNs) + ", and no quorum of members"
+                            + " is reachable; not exiting, a restart cannot repair a quorum loss. The member ends"
+                            + " when a quorum is reachable again");
                 } else {
                     lifecycle.log("rejoin watchdog: election " + election + " open for "
                             + TimeUnit.NANOSECONDS.toMillis(openNs) + " ms without a leader, and no quorum of members"
@@ -314,6 +392,17 @@ public final class RejoinWatchdog {
                     + stuckMs + " ms");
             return true;
         }
+        if (stretch == Stretch.JOIN) {
+            lifecycle.log("CRITICAL rejoin watchdog: " + joinText(election, code, openNs) + ", with a quorum of members"
+                    + " reachable for " + stuckMs + " ms (limit " + TimeUnit.NANOSECONDS.toMillis(joinLimitNs)
+                    + " ms, " + EngineLifecycle.REJOIN_PEER_WINDOW_ENV + " plus one poll). The leader went away while"
+                    + " this member joined its log; Aeron waits for that image without a limit and only a restart"
+                    + " ends it; exiting " + EngineLifecycle.EXIT_FATAL + " for a supervised restart");
+            lifecycle.fatal(EngineLifecycle.EXIT_FATAL, "member stuck in the join of a leader that is gone: election"
+                    + " state " + state + ", log session " + logImage.session() + ", its image gone for " + openMs
+                    + " ms, a quorum of members reachable for " + stuckMs + " ms");
+            return true;
+        }
         lifecycle.log("CRITICAL rejoin watchdog: election " + election + " open for " + openMs
                 + " ms after a leader was known, still in election state " + state + " with a quorum of members"
                 + " reachable for " + stuckMs + " ms (wait " + waitMs + " ms, "
@@ -322,6 +411,11 @@ public final class RejoinWatchdog {
         lifecycle.fatal(EngineLifecycle.EXIT_FATAL, "member did not rejoin: election state " + state + " for "
                 + openMs + " ms after a leader was known, a quorum of members reachable for " + stuckMs + " ms");
         return true;
+    }
+
+    private String joinText(final long election, final long code, final long openNs) {
+        return "election " + election + " in election state " + stateName(code) + " waits for the log image of session "
+                + logImage.session() + ", which is gone for " + TimeUnit.NANOSECONDS.toMillis(openNs) + " ms";
     }
 
     private void clear() {
@@ -341,9 +435,10 @@ public final class RejoinWatchdog {
 
     /** Poll every second (at most a quarter of the wait) on a daemon thread until tripped or stopping. */
     RejoinWatchdog startDaemon(final String name) {
+        final WatchdogPoll polls = new WatchdogPoll("rejoin", lifecycle::log);
         final Thread t = new Thread(() -> {
             while (!tripped && !stopped && !lifecycle.stopRequested()) {
-                if (poll(System.nanoTime())) {
+                if (polls.trips(() -> poll(System.nanoTime()))) {
                     return;
                 }
                 try {

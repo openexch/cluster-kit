@@ -42,6 +42,8 @@ public final class ShadowWriterThread implements AutoCloseable {
         void onResult(Request request, ShadowWriter.WriteResult result);
     }
 
+    static final long TEND_NS = java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
+
     private final ShadowWriter writer;
     private final ShadowWriteListener listener;
     private final org.agrona.ErrorHandler errorHandler;
@@ -157,15 +159,29 @@ public final class ShadowWriterThread implements AutoCloseable {
             while (running) {
                 final Request r = slot.getAndSet(null);
                 if (r == null) {
-                    LockSupport.park(this);
+                    LockSupport.parkNanos(this, TEND_NS);
+                    if (running && slot.get() == null) {
+                        try {
+                            writer.idle();
+                        } catch (final RuntimeException e) {
+                            report(e);
+                        } catch (final Error e) {
+                            report(e);
+                            return;
+                        }
+                    }
                     continue;
                 }
                 ShadowWriter.WriteResult result;
                 Error fatal = null;
                 try {
                     // A fence latched after the host's own check and before this write starts stops it here
-                    result = fenceLatch.getAsBoolean() ? fencedBeforeWrite()
-                            : writer.write(r.image(), r.engineId(), r.kind(), r.at(), r.identity());
+                    if (fenceLatch.getAsBoolean()) {
+                        result = fencedBeforeWrite();
+                    } else {
+                        writer.tend();
+                        result = writer.write(r.image(), r.engineId(), r.kind(), r.at(), r.identity());
+                    }
                 } catch (final RuntimeException e) {
                     report(e);
                     result = unexpected(e);

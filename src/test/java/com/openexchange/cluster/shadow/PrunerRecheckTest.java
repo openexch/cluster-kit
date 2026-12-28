@@ -35,7 +35,7 @@ public class PrunerRecheckTest {
                             .aeronDirectoryName(follower.rig.fixture.aeronDirectoryName())
                             .controlRequestChannel("aeron:ipc")
                             .controlResponseChannel("aeron:ipc"),
-                    follower.rig.fixture.aeron().countersReader(), 0, () -> true)
+                    0, () -> true)
                     .wake(() -> firstPass.getAndSet(false)),
                     1, "localhost:1", 0, "localhost:" + leaderPort,
                     com.openexchange.cluster.ArchiveCredentialsRig.PEER.archiveSupplier(), POLL_MS, RECHECK_MAX_MS,
@@ -69,7 +69,7 @@ public class PrunerRecheckTest {
                 assertEquals(1, pruner.wakesByShadow());
                 assertTrue(String.valueOf(pruner.lastError()), pruner.lastError() == null);
             } finally {
-                pruner.stop();
+                PrunerSeams.stopped(pruner);
             }
         }
     }

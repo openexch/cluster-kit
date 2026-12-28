@@ -151,6 +151,8 @@ public final class ShadowFloor implements LongSupplier {
             NO_SNAPSHOT,
             /** The newest group is a full service image: the floor is P_cm (today's pruning, the precondition). */
             FULL_IMAGE,
+            /** The newest group is a full image, but two images of one position disagree and the log is the evidence. */
+            CONFLICT_HOLD,
             /** The newest group's payload kind could not be read: purge nothing. */
             IMAGE_UNKNOWN,
             /** No restorable VERIFIED shadow at or above P_cm (R03 D2 literal): purge nothing. */
@@ -210,6 +212,7 @@ public final class ShadowFloor implements LongSupplier {
     private volatile BooleanSupplier leaderNow = () -> false;
     private volatile String lastRemoteLine;
     private volatile ShadowOrigins origins;
+    private volatile boolean holdOnConflict;
 
     /**
      * @param latestSnapshotPosition P_cm: this node's newest valid CM snapshot position, or -1 (the host reads its
@@ -257,6 +260,36 @@ public final class ShadowFloor implements LongSupplier {
 
     public Margin margin() {
         return margin;
+    }
+
+    /**
+     * For a member whose full images may stand beside shadows ({@code FullImageFallback}): while two images of one
+     * position disagree, a full newest image does not free the log. Off (the default), a full newest image always
+     * answers P_cm.
+     */
+    public ShadowFloor holdOnConflict() {
+        this.holdOnConflict = true;
+        return this;
+    }
+
+    /**
+     * The newest position at or below {@code pCm} this member knows a witnessed image of: in its own archive, or while
+     * it leads in as many other members' as the remote floor asks for. -1: none.
+     */
+    public long witnessedPosition(final Scan s, final long pCm) {
+        final int needed = rule == AnchorRule.TWO_PRODUCERS ? 2 : 1;
+        long newest = -1;
+        for (final LogicalShadow v : s.verified()) {
+            if (v.logPosition() <= pCm && v.logPosition() > newest && witnesses(v) >= needed) {
+                newest = v.logPosition();
+            }
+        }
+        final RemoteFloor r = remote;
+        if (r != null && leads()) {
+            final RemoteFloor.Result held = r.evaluate(pCm, Margin.NONE, rule);
+            newest = held.floor() > 0 ? Math.max(newest, held.floor()) : newest;
+        }
+        return newest;
     }
 
     /**
@@ -401,6 +434,14 @@ public final class ShadowFloor implements LongSupplier {
         }
         switch (Objects.requireNonNull(kind, "kind")) {
             case FULL:
+                if (holdOnConflict && !off.contains(NegativeControl.FLOOR_CONFLICT_HOLD_OFF)) {
+                    if (s == null || !s.known()) {
+                        return new Evaluation(Evaluation.Kind.UNKNOWN, pCm, 0, null, null, List.of());
+                    }
+                    if (!s.conflicts().isEmpty()) {
+                        return new Evaluation(Evaluation.Kind.CONFLICT_HOLD, pCm, 0, null, null, List.of());
+                    }
+                }
                 return new Evaluation(Evaluation.Kind.FULL_IMAGE, pCm, pCm, null, null, List.of());
             case UNKNOWN:
                 return new Evaluation(Evaluation.Kind.IMAGE_UNKNOWN, pCm, 0, null, null, List.of());

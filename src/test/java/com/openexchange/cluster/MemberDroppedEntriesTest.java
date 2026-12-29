@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -53,6 +54,32 @@ public class MemberDroppedEntriesTest {
         return new MemberDroppedEntries(dir, 0, ended::add, readiness, OTHERS, answers::get, log::add);
     }
 
+    /** The last line that begins so. The member's own thread looks too and may be the one that writes it. */
+    private String line(final String begin) {
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() - until < 0) {
+            for (int i = log.size() - 1; i >= 0; i--) {
+                if (log.get(i).startsWith(begin)) {
+                    return log.get(i);
+                }
+            }
+            Thread.onSpinWait();
+        }
+        throw new AssertionError("no line begins with '" + begin + "': " + log);
+    }
+
+    /** The member's own thread may be in a look that began before the answers changed, and end it after this one. */
+    private void lookUntil(final String gauge) {
+        final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            member.look();
+            if (member.metrics("x").contains(gauge)) {
+                return;
+            }
+        } while (System.nanoTime() - until < 0);
+        throw new AssertionError("never " + gauge + member.metrics("x"));
+    }
+
     private void find() {
         member.guard().newTerm(3, 0, 96);
         member.guard().entry(1000);
@@ -79,14 +106,11 @@ public class MemberDroppedEntriesTest {
     public void aSecondMemberWithAFindingIsNamedWithBothPositions() {
         find();
         answers.put(OTHERS.get(2), "role=null recovery=starting dropped-entries=term:3,applied:900,later-term:4,base:800");
-        member.look();
-        assertTrue(member.metrics("x").contains("_no_majority 1\n"));
-        final String line = log.get(log.size() - 1);
-        assertTrue(line, line.startsWith("CRITICAL: two members hold dropped entries, no majority"));
+        lookUntil("_no_majority 1\n");
+        final String line = line("CRITICAL: two members hold dropped entries, no majority");
         assertTrue(line, line.contains("applied:1000") && line.contains("applied:900") && !line.contains("member 1"));
         answers.put(OTHERS.get(2), "recovery=ready");
-        member.look();
-        assertTrue(member.metrics("x").contains("_no_majority 0\n"));
+        lookUntil("_no_majority 0\n");
     }
 
     @Test
@@ -94,8 +118,8 @@ public class MemberDroppedEntriesTest {
         find();
         answers.remove(OTHERS.get(1));
         member.look();
-        final String line = log.get(log.size() - 1);
-        assertTrue(line, line.startsWith("CRITICAL: no majority: member 0") && line.contains("member 1 does not answer"));
+        final String line = line("CRITICAL: no majority: member 0");
+        assertTrue(line, line.contains("member 1 does not answer"));
     }
 
     @Test

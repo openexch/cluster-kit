@@ -298,7 +298,12 @@ public final class DroppedEntries implements AutoCloseable {
         if (message == null || !message.contains(LOG_CUT_REPORT)) {
             return false;
         }
-        reported = true;
+        reported = true; // first: from here on nothing is applied without a look
+        synchronized (this) {
+            if (ownLog != null) {
+                ownLog.cut(); // before anything is recorded again: the library waits for this call
+            }
+        }
         final Thread t0 = looker;
         if (t0 != null) {
             LockSupport.unpark(t0);
@@ -388,9 +393,6 @@ public final class DroppedEntries implements AutoCloseable {
         final long end = term < 0 ? -1 : known.endOf(term);
         final boolean ended = end >= 0 && end != endAtFirst; // written in this process
         if (ownLog != null && notBegun != null) {
-            if (ended && (cut || cutInTerm)) { // cut there
-                known.filed().stream().filter(t -> t.id() == term).forEach(t -> ownLog.endedAt(t.recordingId(), end));
-            }
             search(known);
         }
         if (known != earlierCompared) {

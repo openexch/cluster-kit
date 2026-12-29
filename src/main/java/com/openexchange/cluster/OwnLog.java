@@ -30,6 +30,9 @@ import java.util.Map;
  * <p>The archive writes the new end of a recording before it erases what is behind it. When bytes stand at the end a
  * recording has at the start, a cut was not finished, and that end is taken as unknown.</p>
  *
+ * <p>It deletes whole segments behind a cut later than it reports the cut, and does not let the recording go on before
+ * that. So bytes at or above the end that the catalog has are left of what was cut, and nothing is told of them.</p>
+ *
  * <p>No answer is given in doubt. The files are read without a channel, so an interrupt of the thread changes nothing.
  * Not thread safe.</p>
  */
@@ -45,8 +48,6 @@ final class OwnLog {
     private final File archiveDir;
     /** Where each recording ended when the process started; {@code Long.MAX_VALUE}: unknown. Null until it was read. */
     private Map<Long, Long> ends;
-    /** A recording's lengths and its first term never change. Null: the catalog does not have it. */
-    private final Map<Long, ArchiveCatalogFile.Descriptor> descriptors = new HashMap<>();
 
     OwnLog(final File archiveDir) {
         this.archiveDir = archiveDir;
@@ -65,7 +66,6 @@ final class OwnLog {
             for (final ArchiveCatalogFile.Descriptor d : ArchiveCatalogFile.read(archiveDir).descriptors()) {
                 now.put(d.recordingId(), d.stopPosition() == AeronArchive.NULL_POSITION || !endsAt(d, d.stopPosition())
                         ? Long.MAX_VALUE : d.stopPosition());
-                descriptors.put(d.recordingId(), d.valid() ? d : null);
             }
             ends = now;
         } catch (final IOException | RuntimeException unknown) {
@@ -73,10 +73,25 @@ final class OwnLog {
         }
     }
 
-    /** The log ended at {@code position} at some time in this process: what is there now was recorded since. */
-    void endedAt(final long recordingId, final long position) {
-        if (ends != null) {
-            ends.computeIfPresent(recordingId, (id, end) -> Math.min(end, position));
+    /**
+     * The library reports, on the thread that asked for it, that the archive cut a log: until it goes on, the catalog
+     * says where the log ends now, whatever term the cut was in. What is recorded behind that end is recorded since. An
+     * end that was unknown stays so while something stands behind the new one.
+     */
+    void cut() {
+        if (ends == null) {
+            return;
+        }
+        try {
+            for (final ArchiveCatalogFile.Descriptor d : ArchiveCatalogFile.read(archiveDir).descriptors()) {
+                final Long end = ends.get(d.recordingId());
+                if (end != null && d.valid() && d.stopPosition() != AeronArchive.NULL_POSITION && d.stopPosition() < end
+                        && (end != Long.MAX_VALUE || endsAt(d, d.stopPosition()))) {
+                    ends.put(d.recordingId(), d.stopPosition());
+                }
+            }
+        } catch (final IOException | RuntimeException unknown) {
+            // the ends stay as high as they were, and less is told
         }
     }
 
@@ -89,12 +104,10 @@ final class OwnLog {
             return UNKNOWN;
         }
         try {
-            if (!descriptors.containsKey(recordingId)) {
-                final ArchiveCatalogFile.Descriptor d = ArchiveCatalogFile.read(archiveDir).byId(recordingId);
-                descriptors.put(recordingId, d != null && d.valid() ? d : null);
-            }
-            final ArchiveCatalogFile.Descriptor d = descriptors.get(recordingId);
-            return d == null ? UNKNOWN : read(d, position);
+            // before the entry is read: a recording that goes on has nothing left of a cut before
+            final ArchiveCatalogFile.Descriptor d = ArchiveCatalogFile.read(archiveDir).byId(recordingId);
+            return d == null || !d.valid() || d.stopPosition() != AeronArchive.NULL_POSITION && d.stopPosition() <= position
+                    ? UNKNOWN : read(d, position);
         } catch (final IOException | RuntimeException unknown) {
             return UNKNOWN;
         }

@@ -2,6 +2,7 @@
 package com.openexchange.cluster.member;
 
 import com.openexchange.cluster.ConsensusReadiness;
+import com.openexchange.cluster.DroppedEntries;
 import com.openexchange.cluster.NodeReadiness;
 import com.openexchange.cluster.log.LogCursor;
 import com.openexchange.cluster.log.ShadowEngine;
@@ -67,6 +68,7 @@ public final class MemberShadowProducer {
         NOT_READY("not_ready"),
         LEADER("leader"),
         LEADER_UNKNOWN("leader_unknown"),
+        DROPPED_ENTRIES("dropped_entries"),
         LEADER_MISMATCH("leader_mismatch"),
         NOT_DESIGNATED("not_designated"),
         UNARMED("unarmed"),
@@ -137,8 +139,38 @@ public final class MemberShadowProducer {
     private volatile long lastWrittenNs = -1;
     private long lastQuietLineNs = -1;
 
+    /** The state check on request; null: the engine wired none. */
+    private StateCheck stateCheck;
+    /** Null, or what says that this member's state has entries that are not in the cluster's log. */
+    private DroppedEntries dropped;
+
     public MemberShadowProducer(final Host host) {
         this.host = Objects.requireNonNull(host, "host");
+    }
+
+    /** Answers {@link StateCheck} requests at this member's snapshots; call it before the first one. */
+    public MemberShadowProducer stateCheck(final StateCheck check) {
+        this.stateCheck = Objects.requireNonNull(check, "check");
+        check.start();
+        return this;
+    }
+
+    /** No image is encoded or handed to the writer once {@code guard} has a finding; call it before the first snapshot. */
+    public MemberShadowProducer droppedEntries(final DroppedEntries guard) {
+        this.dropped = Objects.requireNonNull(guard, "guard");
+        return this;
+    }
+
+    private boolean holdsDropped() {
+        if (dropped == null) {
+            return false;
+        }
+        try {
+            dropped.check();
+            return false;
+        } catch (final DroppedEntries.Stop found) {
+            return true; // the member is ending; its snapshot callback asks the guard too
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ inputs
@@ -177,6 +209,12 @@ public final class MemberShadowProducer {
      * second) and the designation gauge (at most every 10 ms), plus the producer-side diagnostic line.
      */
     public void onBackgroundWork(final long nowNs, final long logPosition, final int selfMemberId) {
+        if (stateCheck != null) {
+            final StateCheck.Ticket t = stateCheck.ticket();
+            if (t != null) {
+                tendStateCheck(t, selfMemberId);
+            }
+        }
         if (host.mode() != SnapshotMode.SHADOW || !host.settings().enabled()) {
             return;
         }
@@ -278,6 +316,29 @@ public final class MemberShadowProducer {
     public String onClusterAction(final long pCm, final boolean imageBeside, final boolean inWindow, final int selfMemberId,
                            final long clusterTime, final int depth,
                            final long encodedInNs, final ShadowEngine applier, final ShadowIdentitySource identity) {
+        if (holdsDropped()) {
+            return skip(Skip.DROPPED_ENTRIES, pCm, "");
+        }
+        StateCheck.Ticket check = stateCheck == null ? null : stateCheck.take();
+        if (check != null) {
+            final StateCheckAnswer.Reason refusal = refusal(check, imageBeside, inWindow, identity);
+            if (refusal != null) {
+                check.notKnown(refusal);
+                check = null;
+            }
+        }
+        final String result = produce(pCm, imageBeside, inWindow, selfMemberId, clusterTime, depth, encodedInNs, applier,
+                identity, check);
+        if (check != null && !check.used()) {
+            // this member writes no image here: the one encoding of this snapshot is the check's
+            measure(check, pCm, selfMemberId, clusterTime, encodedInNs, applier, identity);
+        }
+        return result;
+    }
+
+    private String produce(final long pCm, final boolean imageBeside, final boolean inWindow, final int selfMemberId,
+                           final long clusterTime, final int depth, final long encodedInNs, final ShadowEngine applier,
+                           final ShadowIdentitySource identity, final StateCheck.Ticket check) {
         final MemberShadowFaults f = host.faults().get();
         if (host.mode() != SnapshotMode.SHADOW) {
             skipped.incrementAndGet(Skip.NOT_SHADOW_MODE.ordinal());
@@ -386,20 +447,16 @@ public final class MemberShadowProducer {
         final long t0 = System.nanoTime();
         final int n;
         try {
-            n = applier.serialize(image.payloadView());
-            if (n > image.payloadCapacity()) {
-                throw new IndexOutOfBoundsException("image " + n + " B above the buffer " + image.payloadCapacity()
-                        + " B");
-            }
-            if (f.producerSerializeDelayMs() > 0) {
-                slowly(f.producerSerializeDelayMs()); // test seam only: an engine that takes long and serves the client
-            }
+            n = encode(applier, image, f);
         } catch (final IndexOutOfBoundsException overflow) {
+            checkFailed(check, StateCheckAnswer.Reason.BUFFER_TOO_SMALL);
             if (f.capacityGuardOff()) {
                 throw overflow; // negative control: the catch removed, the callback fails
             }
             return capacity(pCm, image, overflow);
         } catch (final RuntimeException failed) {
+            checkFailed(check, overflowIn(failed) ? StateCheckAnswer.Reason.BUFFER_TOO_SMALL
+                    : StateCheckAnswer.Reason.ENCODE_FAILED);
             if (overflowIn(failed)) {
                 if (f.capacityGuardOff()) {
                     throw failed;
@@ -414,7 +471,7 @@ public final class MemberShadowProducer {
         final long tNs = System.nanoTime() - t0;
         image.setPayloadLength(n);
         final long encodeNs = encodedInNs > 0 ? encodedInNs : tNs;
-        guard.serialized(encodeNs, n);
+        encodingTook(selfMemberId, encodeNs, n);
         if (encodeNs > SLOW_NS && encodeNs > 2 * ProducerWindowGuard.assumedNs(n)) {
             System.err.println("[SHADOW-PRODUCER] WARNING: encoding the image at P_cm=" + pCm + " took "
                     + TimeUnit.NANOSECONDS.toMillis(encodeNs) + " ms for " + n + " B, more than twice the "
@@ -427,13 +484,186 @@ public final class MemberShadowProducer {
         if (depth == 0) {
             serializedOutsideCallback.incrementAndGet();
         }
+        if (holdsDropped()) {
+            checkFailed(check, StateCheckAnswer.Reason.DROPPED_ENTRIES);
+            return skip(Skip.DROPPED_ENTRIES, pCm, "found while it was encoded");
+        }
         final ShadowWriterThread.Request request = ShadowWriterThread.Request.of(image, applier.engineId(),
                 ShadowKind.ALIGNED, new LogCursor(pCm, clusterTime, term, Math.max(-1L, termBase)), identity);
-        if (!armed.thread().offer(request)) {
+        if (check != null) {
+            check.encoded(TimeUnit.NANOSECONDS.toMillis(encodeNs));
+        }
+        if (!(check == null ? armed.thread().offer(request) : armed.thread().offer(request, true, check))) {
+            checkFailed(check, StateCheckAnswer.Reason.BUSY);
             return skip(Skip.BUSY, pCm, "the writer refused the hand-off");
+        }
+        if (check != null) {
+            check.handedOver();
         }
         lastSkip = "none";
         return "aligned";
+    }
+
+    private static int encode(final ShadowEngine applier, final ShadowImageBuffer image, final MemberShadowFaults f) {
+        final int n = applier.serialize(image.payloadView());
+        if (n > image.payloadCapacity()) {
+            throw new IndexOutOfBoundsException("image " + n + " B above the buffer " + image.payloadCapacity() + " B");
+        }
+        if (f.producerSerializeDelayMs() > 0) {
+            slowly(f.producerSerializeDelayMs()); // test seam only: an engine that takes long and serves the client
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------------------------------------------ the state check
+
+    private static void checkFailed(final StateCheck.Ticket check, final StateCheckAnswer.Reason reason) {
+        if (check != null) {
+            check.notKnown(reason);
+        }
+    }
+
+    /** Between two log entries: arms a new request or refuses it, and ends an armed one when the leadership changed. */
+    private void tendStateCheck(final StateCheck.Ticket t, final int selfMemberId) {
+        if (t.taken()) {
+            return;
+        }
+        final long term = host.leadershipTermId().getAsLong();
+        final boolean leads = host.isLeader().getAsBoolean();
+        if (t.armed()) {
+            if (!t.sameLeadership(term, leads)) {
+                t.notKnown(StateCheckAnswer.Reason.LEADER_CHANGED);
+            }
+            return;
+        }
+        final MemberShadowHousekeeping hk = host.housekeeping().get();
+        final Armed armed = hk == null ? null : hk.armedProducer();
+        final StateCheckAnswer.Reason refusal = host.mode() != SnapshotMode.SHADOW
+                ? StateCheckAnswer.Reason.NOT_SHADOW_MODE
+                : !host.ready().getAsBoolean() ? StateCheckAnswer.Reason.NOT_READY
+                : term < 0 ? StateCheckAnswer.Reason.TERM_UNKNOWN
+                : leads && t.request().write() ? StateCheckAnswer.Reason.WRITE_ON_LEADER
+                : armed == null ? StateCheckAnswer.Reason.NO_WRITER
+                : pauseRefusal(t, selfMemberId, hk, armed, !leads && (t.request().write() || designatedGauge != 0));
+        if (refusal != null) {
+            t.notKnown(refusal);
+        } else {
+            t.arm(term, leads);
+        }
+    }
+
+    /** Why the state at this snapshot is no answer to {@code t}, or null. */
+    private StateCheckAnswer.Reason refusal(final StateCheck.Ticket t, final boolean imageBeside, final boolean inWindow,
+                                            final ShadowIdentitySource identity) {
+        return t.late() ? StateCheckAnswer.Reason.EXPIRED
+                : !t.sameLeadership(host.leadershipTermId().getAsLong(), host.isLeader().getAsBoolean())
+                ? StateCheckAnswer.Reason.LEADER_CHANGED
+                : !host.ready().getAsBoolean() ? StateCheckAnswer.Reason.NOT_READY
+                : inWindow || host.skipWindowActive().getAsBoolean() ? StateCheckAnswer.Reason.SKIP_WINDOW
+                : !imageBeside ? StateCheckAnswer.Reason.FULL_IMAGE
+                : identity.genesisId() != t.request().genesis() ? StateCheckAnswer.Reason.OTHER_GENESIS
+                : host.termBaseLogPosition().getAsLong() < 0 ? StateCheckAnswer.Reason.TERM_UNKNOWN : null;
+    }
+
+    /**
+     * Whether the encoding would outlast the request's limit, by this member's own last one or else by a guess. Without a
+     * measurement and without a size the guess is about the buffer, not the state: a member that writes no image here
+     * ({@code writes} false) tries instead, because its encoding ends at the limit.
+     */
+    private StateCheckAnswer.Reason pauseRefusal(final StateCheck.Ticket t, final int selfMemberId,
+                                                 final MemberShadowHousekeeping hk, final Armed armed,
+                                                 final boolean writes) {
+        final long limitNs = TimeUnit.MILLISECONDS.toNanos(t.request().maxPauseMs());
+        final long bytes = hk.stateBytes();
+        final long expectedNs = stateCheck.expectedNs(selfMemberId, bytes);
+        if (expectedNs >= 0) {
+            return expectedNs > limitNs ? StateCheckAnswer.Reason.PAUSE_TOO_LONG : null;
+        }
+        if (bytes < 0 && !writes) {
+            return null;
+        }
+        final long largest = armed.image().payloadCapacity();
+        final long guessNs;
+        if (guard == null) {
+            guessNs = ProducerWindowGuard.assumedNs(bytes < 0 ? largest : bytes);
+        } else {
+            guard.stateBytes(bytes);
+            guessNs = guard.serializeNs(largest);
+        }
+        return guessNs > limitNs ? StateCheckAnswer.Reason.PAUSE_UNKNOWN : null;
+    }
+
+    /** An encoding of the whole state that was measured: for the next image, and for the next check. */
+    private void encodingTook(final int selfMemberId, final long ns, final int bytes) {
+        if (guard != null) {
+            guard.serialized(ns, bytes);
+        }
+        if (stateCheck != null) {
+            stateCheck.encoded(selfMemberId, ns, bytes);
+        }
+    }
+
+    /**
+     * The encoding of a member that writes no image at this snapshot: the leader, or a follower that is not designated
+     * or was skipped. Into the writer's own buffer, which every member that can write one holds since its start; the
+     * digest, and the image a follower was asked for, are the writer thread's work. Nothing is thrown: whatever goes
+     * wrong is the answer, and the snapshot is complete already.
+     */
+    private void measure(final StateCheck.Ticket check, final long pCm, final int selfMemberId, final long clusterTime,
+                         final long encodedInNs, final ShadowEngine applier, final ShadowIdentitySource identity) {
+        try {
+            final MemberShadowHousekeeping hk = host.housekeeping().get();
+            final Armed armed = hk == null ? null : hk.armedProducer();
+            if (armed == null) {
+                check.notKnown(StateCheckAnswer.Reason.NO_WRITER);
+                return;
+            }
+            if (!armed.thread().isIdle()) {
+                check.notKnown(StateCheckAnswer.Reason.BUSY);
+                return;
+            }
+            final boolean writes = check.request().write() && !host.isLeader().getAsBoolean();
+            final StateCheckAnswer.Reason tooLong = encodedInNs > 0 ? null
+                    : pauseRefusal(check, selfMemberId, hk, armed, writes);
+            if (tooLong != null) {
+                check.notKnown(tooLong);
+                return;
+            }
+            final ShadowImageBuffer image = armed.image();
+            final long t0 = System.nanoTime();
+            final int n;
+            if (encodedInNs > 0 || writes) {
+                n = encode(applier, image, host.faults().get());
+            } else {
+                // for the digest alone: the member goes on when the time is up, whatever was expected
+                final int[] length = new int[1];
+                com.openexchange.cluster.LongWork.within(System::nanoTime,
+                        TimeUnit.MILLISECONDS.toNanos(check.request().maxPauseMs()),
+                        () -> length[0] = encode(applier, image, host.faults().get()));
+                n = length[0];
+            }
+            final long encodeNs = encodedInNs > 0 ? encodedInNs : System.nanoTime() - t0;
+            image.setPayloadLength(n);
+            encodingTook(selfMemberId, encodeNs, n);
+            serializeMsLast = TimeUnit.NANOSECONDS.toMillis(encodeNs);
+            serializeBytesLast = n;
+            check.encoded(TimeUnit.NANOSECONDS.toMillis(encodeNs));
+            final ShadowWriterThread.Request request = ShadowWriterThread.Request.of(image, applier.engineId(),
+                    ShadowKind.ALIGNED, new LogCursor(pCm, clusterTime, host.leadershipTermId().getAsLong(),
+                    host.termBaseLogPosition().getAsLong()), identity);
+            if (armed.thread().offer(request, writes, check)) {
+                check.handedOver();
+            } else {
+                check.notKnown(StateCheckAnswer.Reason.BUSY);
+            }
+        } catch (final Throwable failed) {
+            System.err.println("[STATE-CHECK] the state at P_cm=" + pCm + " could not be encoded: " + failed + " (the"
+                    + " snapshot is unaffected)");
+            check.notKnown(com.openexchange.cluster.LongWork.OutOfTime.in(failed)
+                    ? StateCheckAnswer.Reason.PAUSE_TOO_LONG
+                    : overflowIn(failed) ? StateCheckAnswer.Reason.BUFFER_TOO_SMALL
+                    : StateCheckAnswer.Reason.ENCODE_FAILED);
+        }
     }
 
     private String capacity(final long pCm, final ShadowImageBuffer image, final Throwable overflow) {
@@ -491,7 +721,7 @@ public final class MemberShadowProducer {
         if (armed != null && !armed.thread().isIdle()) {
             abortRequestedForLeader = true;
             abortRequestedNs = System.nanoTime();
-            armed.writer().requestAbort();
+            armed.thread().abort();
             System.out.println("[SHADOW-PRODUCER] this node became LEADER with an ALIGNED write in flight: abort"
                     + " requested (the partial recording is purged)");
         }

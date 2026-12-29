@@ -9,10 +9,12 @@ import io.aeron.cluster.codecs.MessageHeaderDecoder;
 import io.aeron.cluster.service.ClusteredServiceContainer;
 import io.aeron.cluster.service.ConsensusModuleProxy;
 import org.agrona.CloseHelper;
+import org.agrona.concurrent.NanoClock;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * How far every member of the cluster has got, asked from inside the node.
@@ -52,6 +54,15 @@ import java.util.List;
  * thread that matches orders must never wait for anything. It is built for a
  * background thread and it says so by blocking. The pruner asks from its own
  * thread: every wake on the leader, every purge pass on a follower.</p>
+ *
+ * <h2>A reader that stands still</h2>
+ *
+ * <p>The answers arrive on the stream the consensus module also controls its service on, and a reader that is open
+ * there and does not advance limits the writer: once the window is full the consensus module cannot write to its own
+ * service. So a reader is never left open without an answer: after {@value #UNANSWERED_LIMIT} unanswered questions in
+ * a row it is closed, and a later question opens a new one. The pause until then begins at
+ * {@value #FIRST_PAUSE_MS} ms and doubles up to {@value #MAX_PAUSE_MS} ms; an answer resets it. A question in the
+ * pause is not asked, and unknown like any other without an answer.</p>
  */
 public final class ClusterMemberPositions implements AutoCloseable {
 
@@ -114,6 +125,10 @@ public final class ClusterMemberPositions implements AutoCloseable {
     }
 
     private static final int FRAGMENT_LIMIT = 10;
+    /** So many questions in a row without an answer close the reader. */
+    static final int UNANSWERED_LIMIT = 3;
+    static final long FIRST_PAUSE_MS = 10_000;
+    static final long MAX_PAUSE_MS = 300_000;
 
     private final Aeron aeron;
     private final String controlChannel;
@@ -130,9 +145,24 @@ public final class ClusterMemberPositions implements AutoCloseable {
 
     private long awaitedCorrelationId = Aeron.NULL_VALUE;
     private Snapshot received;
+    private final NanoClock clock;
+    private int unanswered;
+    private long pauseMs;
+    private long pausedUntilNs;
+    private long readersClosed;
+    /** Test seam: the reader stands still, its image is never polled. */
+    volatile boolean standsStill;
+    /** Test seam (the negative control): a reader without answers stays open. */
+    boolean closeOff;
 
     public ClusterMemberPositions(final Aeron aeron, final String controlChannel,
                                   final int serviceStreamId, final int consensusModuleStreamId) {
+        this(aeron, controlChannel, serviceStreamId, consensusModuleStreamId, System::nanoTime);
+    }
+
+    ClusterMemberPositions(final Aeron aeron, final String controlChannel, final int serviceStreamId,
+                           final int consensusModuleStreamId, final NanoClock clock) {
+        this.clock = clock;
         this.aeron = aeron;
         this.controlChannel = controlChannel;
         this.serviceStreamId = serviceStreamId;
@@ -155,6 +185,28 @@ public final class ClusterMemberPositions implements AutoCloseable {
      *         hold, never as a reason to purge.
      */
     public Snapshot query(final long timeoutMs) {
+        if (pauseMs > 0 && subscription == null && clock.nanoTime() - pausedUntilNs < 0) {
+            return null;
+        }
+        Snapshot answer = null;
+        try {
+            answer = ask(timeoutMs);
+        } finally { // a question that could not be sent has no answer either
+            awaitedCorrelationId = Aeron.NULL_VALUE;
+            if (answer != null) {
+                if (pauseMs > 0) {
+                    System.out.println("[RETENTION] the consensus module answers the members query again");
+                }
+                unanswered = 0;
+                pauseMs = 0;
+            } else if (++unanswered >= UNANSWERED_LIMIT && !closeOff) {
+                closeReader();
+            }
+        }
+        return answer;
+    }
+
+    private Snapshot ask(final long timeoutMs) {
         ensureConnected();
 
         final long correlationId = aeron.nextCorrelationId();
@@ -165,16 +217,38 @@ public final class ClusterMemberPositions implements AutoCloseable {
             return null; // back-pressured; the caller retries on its own rhythm
         }
 
-        final long deadlineMs = System.currentTimeMillis() + timeoutMs;
+        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         while (received == null) {
-            if (subscription.poll(this::onFragment, FRAGMENT_LIMIT) == 0) {
-                if (System.currentTimeMillis() > deadlineMs) {
-                    return null;
-                }
+            // the deadline also while other messages of the stream arrive
+            if (System.nanoTime() - deadlineNs > 0) {
+                return null;
+            }
+            if (standsStill || subscription.poll(this::onFragment, FRAGMENT_LIMIT) == 0) {
                 Thread.onSpinWait();
             }
         }
         return received;
+    }
+
+    /** Closed, the reader holds the consensus module's writes back no longer. */
+    private void closeReader() {
+        CloseHelper.quietClose(subscription);
+        subscription = null;
+        readersClosed++;
+        unanswered = 0;
+        pauseMs = pauseMs == 0 ? FIRST_PAUSE_MS : Math.min(MAX_PAUSE_MS, 2 * pauseMs);
+        pausedUntilNs = clock.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pauseMs);
+        System.err.println("[RETENTION] the consensus module left " + UNANSWERED_LIMIT + " members queries in a row"
+            + " unanswered: their reader is closed and opened again after " + pauseMs + " ms");
+    }
+
+    /** How often a reader without answers was closed. */
+    long readersClosed() {
+        return readersClosed;
+    }
+
+    boolean readerOpen() {
+        return subscription != null;
     }
 
     private void ensureConnected() {

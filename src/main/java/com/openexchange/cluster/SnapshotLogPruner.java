@@ -183,6 +183,9 @@ public final class SnapshotLogPruner {
     private long memberWaitBytes;
     private long probeTimeoutMs;
     private long pollIntervalMs = POLL_INTERVAL_MS;
+    /** False from the first members query of a leader without an answer to the next answer (pruner thread). */
+    private boolean membersAnswered = true;
+    private long membersUnknownSinceNs;
     /** Since when this node could not work out its floor, or -1. */
     private long floorUnknownSinceMs = -1;
     private boolean floorUnknownGivenUp;
@@ -993,11 +996,23 @@ public final class SnapshotLogPruner {
             return;
         }
         try {
+            String unknown = null;
             if (isLeader.getAsBoolean()) {
-                retention.observe(positions.apply(QUERY_TIMEOUT_MS), leadershipTermId(),
-                    System.currentTimeMillis());
+                final ClusterMemberPositions.Snapshot answer = positions.apply(QUERY_TIMEOUT_MS);
+                retention.observe(answer, leadershipTermId(), System.currentTimeMillis());
+                if (answer == null) {
+                    final long nowNs = System.nanoTime();
+                    if (membersAnswered) {
+                        membersAnswered = false;
+                        membersUnknownSinceNs = nowNs;
+                    }
+                    unknown = "member positions unknown for " + TimeUnit.NANOSECONDS.toMillis(nowNs
+                        - membersUnknownSinceNs) + " ms: this node's consensus module did not answer the members"
+                        + " query";
+                }
             }
-            problem("members", null);
+            membersAnswered |= unknown == null;
+            problem("members", unknown);
         } catch (final RuntimeException e) {
             reportDriverLoss(e);
             // noting is an optimisation: the purge pass asks again and holds when it gets no answer

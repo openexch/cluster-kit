@@ -110,6 +110,20 @@ public final class PrunerSeams {
                 TestSettings.RETENTION_MEMBER_WAIT_BYTES);
     }
 
+    /** Makes {@code pruner} the LEADER of a member that has everything; it hears so while {@code answers}. */
+    public static SnapshotLogPruner leaderThatHears(final SnapshotLogPruner pruner, final long position,
+                                                    final java.util.function.BooleanSupplier answers) {
+        final long nowNs = 1_000_000_000L;
+        return pruner.membersQuery(timeoutMs -> !answers.getAsBoolean() ? null
+                : new ClusterMemberPositions.Snapshot(nowNs, 0, 0,
+                List.of(new ClusterMemberPositions.Member(0, position, nowNs, null),
+                    new ClusterMemberPositions.Member(1, position, nowNs, null))), () -> true,
+                ArchiveCredentialsRig.PEER.archiveSupplier())
+            .retentionFloor(SnapshotLogPruner.FloorMode.APPLY, TestSettings.RETENTION_MEMBER_WAIT_MS,
+                TestSettings.RETENTION_MEMBER_WAIT_BYTES)
+            .pollIntervalMs(50).recheckMaxMs(200);
+    }
+
     /** Stops {@code pruner} and waits for its thread, whose archive client must not outlive the test's media driver. */
     public static void stopped(final SnapshotLogPruner pruner) {
         final Thread thread = pruner.thread;

@@ -18,6 +18,14 @@ public final class ShadowIdentity {
     @FunctionalInterface
     public interface TermBaseLookup {
         long termBaseOf(long leadershipTermId);
+
+        /**
+         * Where the log of this term ends for the cluster: the lowest base of the later terms this host knows;
+         * {@link Long#MAX_VALUE} while it knows none.
+         */
+        default long endOf(final long leadershipTermId) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /** This host: engine, cluster, recorded genesis ({@code 0} = unknown here: replica bootstrap only), its terms. */
@@ -37,7 +45,10 @@ public final class ShadowIdentity {
      */
     public enum Policy { STRICT, ALLOW_UNVERIFIED_HISTORY, BOOTSTRAP_ADOPT }
 
-    /** Rows I1-I8, first match wins. */
+    /**
+     * Rows I1-I8, first match wins. Row I7 (HISTORY_MISMATCH) has two legs: another base for the shadow's term, or a
+     * position beyond the base of a later term.
+     */
     public static Outcome check(final ShadowHeader h, final LocalIdentity local) {
         if (h.engineId() != local.engineId()) {
             return Outcome.ENGINE_MISMATCH;
@@ -61,6 +72,9 @@ public final class ShadowIdentity {
         }
         if (termBase != h.termBaseLogPosition()) {
             return Outcome.HISTORY_MISMATCH;
+        }
+        if (local.terms().endOf(h.leadershipTermId()) < h.logPosition()) {
+            return Outcome.HISTORY_MISMATCH; // it holds entries that are not in the cluster's log
         }
         return Outcome.OK;
     }

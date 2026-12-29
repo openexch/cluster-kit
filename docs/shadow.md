@@ -177,6 +177,16 @@ refresh; `ShadowRetention.apply`; then a purge request when a new VERIFIED
 position appeared or the floor rose. The startup pass gates purging only, not
 `/ready`.
 
+An image with dropped entries (made above the base of a later term, see "How a
+member starts") frees no log, whoever made it and however many copies there
+are: the catalog hides it from the floor, the pins, the marker and the witness
+alarm (`ShadowCatalog.good`). The host says which terms it knows
+(`DroppedState`, asked once per scan). A leader checks the terms in the other
+members' markers against its own, because the member that made such an image
+may not know the later term yet. While a member's own newest snapshot holds
+dropped entries its floor is 0. Before a member learns of the later term it
+cannot tell, and purges by its own images as always.
+
 `ShadowRetention` keeps the `SHADOW_RETAIN_N` (1..1000) newest usable
 positions plus the pins: the floor's anchor and margin shadows, every
 restorable VERIFIED shadow between them, the newest VERIFIED shadow, and the
@@ -184,6 +194,12 @@ restore base, which is the newest VERIFIED position at or below `P_cm` and the
 one below it, witnessed or not. The base stays pinned while the floor has no
 anchor (after a restart, or with one producer). These pins are at most three
 positions.
+
+A member also keeps the newest VERIFIED position two producers computed alike,
+as long as its log reaches back to it: a restore can use it with the log behind
+it. While one server is away that is one position more than the ones above, on
+each member at most two images of up to `SHADOW_PRODUCER_BUFFER_MB` each. It
+does not hold the log: when the log is cut above it, it goes.
 
 A member also pins for a former leader that returns
 (`ShadowRetention.returningMember`). A leader holds no shadow and purges its log
@@ -312,9 +328,10 @@ local-shadow rule is relaxed (`ShadowFloor.leaderRemote`):
 - Every member publishes what its archive holds VERIFIED, after each catalog
   scan that can answer: one marker recording on stream 4305 whose alias is the
   whole content (`FloorAttestation`:
-  `oxf.v1.<engine>.c<cluster>.g<genesis>.m<member>.a<anchor>.w<witnesses>.v<margin + 1>.s<seq>`).
+  `oxf.v1.<engine>.c<cluster>.g<genesis>.m<member>.a<anchor>.w<witnesses>.v<margin + 1>.t<anchorTerm>.u<marginTerm + 1>.s<seq>`).
   `a` is the newest position with VERIFIED ALIGNED copies of `w` distinct
-  producers (none in CONFLICT), `v` the newest VERIFIED position below it.
+  producers (none in CONFLICT), `v` the newest VERIFIED position below it,
+  `t` and `u` the leadership terms of the two images.
   `FloorAttestor` keeps one marker per archive and retracts it when the facts
   stop holding. A listing of shadow recordings can not stand in for it: a
   listing carries no digest and no verdict, and two producers at one position
@@ -332,7 +349,8 @@ local-shadow rule is relaxed (`ShadowFloor.leaderRemote`):
   with two witnesses under `two-producers` (one under `any-verified`); the
   floor of a marker is the anchor under margin `none`, else
   `min(anchor, margin)` (no margin shadow: 0); the remote floor is the
-  holders-th largest, capped at P_cm.
+  holders-th largest, capped at P_cm. A marker that rests on an image with
+  dropped entries counts for nothing (below).
 - The purge pass applies `max(local floor, remote floor)` while this node
   leads, the newest group is a STUB and the local scan can answer. A view
   older than its age bound, or taken in an earlier leadership, feeds nothing.
@@ -373,6 +391,39 @@ spelling refuses the boot (`... names member <m>'s archive endpoint <e> with a
 different spelling: spell it ...`); a host that does not resolve logs CRITICAL
 and is kept; the boot line classifies each source as `member <id>` or
 `non-member`.
+
+## How a member starts
+
+A member whose snapshot is a stub takes the first of these it finds in its own
+archive: an image at the snapshot, an image above it that its journals reach, an
+older image and the log behind it. Without one it looks once at
+`SHADOW_PULL_SOURCES`, and at last it replays the whole log, when that still
+starts at 0. Images in conflict are never taken.
+
+- **An image of one producer.** It is taken as any other, and one CRITICAL line
+  says so. The gauge `restore_unproven` is 1 until this member's archive holds an
+  equal image of another producer at the position it started from, or a later
+  pair of which one is this member's own. A later pair of two others proves
+  nothing about this member, and while the images at the start position are in
+  conflict it stays 1. A member that leads writes and pulls no images, so it can
+  stay 1 for long; the state check answers it at once. Two producers that started
+  from the same wrong image agree with each other: neither the gauge nor the
+  check sees that.
+- **An image with [dropped entries](readiness.md#dropped-entries).** When a term
+  after the image's term begins below its position the image is passed over
+  (`HISTORY_MISMATCH`), an older one is taken instead, and it proves no start.
+- **Journals that end below the image.** A replay that was cut off leaves
+  journals that end where it stopped. An engine that knows that
+  (`RestorableEngine.journalsEndBelow`) has the image left, and the log is
+  replayed from an older image or from 0, which writes the records again. When
+  nothing reaches further back the image is taken, and the engine refuses or
+  accepts the hole. The match engine does not ask its journals here.
+- **The limit of a replay.** `SNAPSHOT_TAIL_REPLAY_TIMEOUT_MS` (60 000) is the
+  time without progress, behind an image and over the whole log: a replay that
+  goes on may take as long as it needs, one that stands still ends the process.
+- **An image that cannot be decoded** although its digest is right is taken
+  again at every start: the member stays down until the image is purged or the
+  build reads it.
 
 ## The follower producer
 
@@ -562,6 +613,84 @@ producers [<list>]; missing kind <R (replica)|F (designated follower)>` (with
 evaluation with two producers clears it (`two-producer anchor restored: ...`).
 A leader's catalog is frozen (it neither pulls nor produces), so a leader does
 not evaluate; leading resets the alarm. Readiness never reads it.
+
+## The state check on request
+
+`StateCheck` answers one question: do these running members hold the same state?
+Each member asked computes the digest of its own state at its next snapshot.
+Equal digests at one position are equal state. Members that all once started
+from one wrong image agree with each other; the check does not see that.
+
+The request is a file on the member's own host,
+`<cluster dir>/state-check/request`, written as `request.tmp` beside it and
+renamed. It has exactly these lines, in this order, each ended by one LF:
+
+```
+format=state-check/1
+id=repair-42
+genesis=1234567890
+not_after_epoch_ms=1798467300000
+max_pause_ms=3000
+write=false
+```
+
+| Key | Range |
+|---|---|
+| `id` | 1 to 64 of `[A-Za-z0-9-]`, a new one for each request |
+| `genesis` | the genesis of the running cluster |
+| `not_after_epoch_ms` | at most 15 minutes ahead |
+| `max_pause_ms` | 1 to 5000 |
+| `write` | `true`: a follower also writes its image at that position, designated or not. Refused on the leader |
+
+Anything else in the file refuses it. The user the engine runs as must be able
+to read it; the engine never changes or deletes it. There is no setting.
+
+The answer is `GET /state-check` on the node endpoint, always with every key:
+
+```
+{"id":"repair-42","state":"measured","position":193216736,"term":7,
+ "role":"follower","digest":"1234567890123456789","layout":7,
+ "build":"1.2.3/1a2b3c4","bytes":1048576,"encodeMs":12,
+ "imageWritten":true,"reason":null}
+```
+
+`state` is `idle` (no request since the start), `armed` (the next snapshot is
+measured, or its digest is being computed), `measured` or `not_known`. A
+`measured` or `not_known` answer does not change any more. `digest` is text, an
+unsigned decimal, and there only in `measured`: it is the number
+`<engine>_snapshot_image_digest` shows for an image of that position. `bytes` is
+the engine image. Compare digests only when `position`, `build` and `layout` are
+equal, and a `build` with `unknown` in it is not equal to anything. `reason` is
+one word (`StateCheckAnswer.Reason`); with `measured` it is null or
+`write_failed`.
+
+A request is used up by the first snapshot after it was armed. A restart, a new
+leader or term, the end of its time, or removing the file ends it before that.
+Wait for `armed` on every member before the snapshot is asked for.
+Until a new request is armed or refused the answer of the one before stands, so
+look at `id` too.
+
+The member stands still while its state is encoded, which `encodeMs` tells. A
+member that writes an image at that snapshot encodes once for both. A member
+that is expected to take longer than `max_pause_ms` refuses before it encodes.
+It goes by its own last encoding, for an image or for a check, scaled to the
+size of its state now, and keeps that time in `encode.time` in the cluster
+directory for its next process: then the reason is `pause_too_long`. An encoding
+for the check alone that reaches `max_pause_ms` all the same is stopped there,
+with the same reason; one that also gives an image is finished. A member
+that has none, or only the file of another member, assumes 200 MB/s or
+`SHADOW_PRODUCER_SERIALIZE_ESTIMATE_MS`; when that is above the limit the reason
+is `pause_unknown`: a guess, not a measurement. A member that does not know the
+size of its state either, because it holds no image and no full snapshot, and
+writes no image at that snapshot (a leader, for one) does not guess: it encodes,
+and is stopped at `max_pause_ms`.
+While the leader and a follower stand still together the consensus module goes on
+sending heartbeats, so no election starts, and clients keep their sessions; what
+they send waits. `/ready` turns stale after 5 s and `/health` answers 503 after
+30 s without a duty cycle of the service: that is why `max_pause_ms` ends at 5000.
+The digest, and an image `write` asked for, are the image writer's thread's work.
+A check that fails is an answer without a digest and changes nothing else: the
+snapshot is complete before it starts.
 
 ## Writer edge cases
 

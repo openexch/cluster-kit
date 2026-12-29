@@ -10,7 +10,7 @@ import io.aeron.cluster.service.ClusterMarkFile;
 /**
  * Read the already-open local consensus context from the service duty cycle.
  * No counter scan, blocking IPC query, file mapping, sleep, or lock is performed here.
- * A bounded untethered subscription observes current-term leader commit messages;
+ * An untethered subscription, read to its end in bounded time, observes current-term leader commit messages;
  * local commit equality alone cannot prove that a follower has received the log.
  * Callers suppress this poll during application callback reentry.
  */

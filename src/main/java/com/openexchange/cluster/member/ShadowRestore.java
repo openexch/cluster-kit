@@ -7,6 +7,7 @@ import com.openexchange.cluster.log.ClusterLogReader;
 import com.openexchange.cluster.log.ClusterLogReaderStoppedException;
 import com.openexchange.cluster.log.ShadowEngine;
 import com.openexchange.cluster.log.SkipWindow;
+import com.openexchange.cluster.KnownTerms;
 import com.openexchange.cluster.shadow.LogicalShadow;
 import com.openexchange.cluster.shadow.ShadowAlias;
 import com.openexchange.cluster.shadow.ShadowCatalog;
@@ -64,6 +65,9 @@ import java.util.function.LongConsumer;
  *       bounded by {@code SHADOW_PULL_STARTUP_WAIT_MS}; after a VERIFIED pull one re-scan and one repeat of rules
  *       1-3, no loop.</li>
  *   <li><b>Virtual genesis</b> when its precondition holds, loud.</li>
+ *   <li>An image left by {@link RestorableEngine#journalsEndBelow}: rules 1 and 3 pass over one whose records this
+ *       member's journals lack, because a replay from further back writes them again. Without such a replay it is
+ *       restored after all, and the engine decides.</li>
  *   <li>Otherwise {@link Halt} with the reasons.</li>
  * </ol>
  *
@@ -159,6 +163,20 @@ public final class ShadowRestore {
     record Term(long termId, long base, long recordingId, long nextBase) {
     }
 
+    /** The terms of this member: the bases of its valid term entries, and the bound the later ones set for each. */
+    private record TermLookup(Map<Long, Long> bases, KnownTerms known) implements ShadowIdentity.TermBaseLookup {
+        @Override
+        public long termBaseOf(final long leadershipTermId) {
+            return bases.getOrDefault(leadershipTermId, -1L);
+        }
+
+        @Override
+        public long endOf(final long leadershipTermId) {
+            final KnownTerms.Bound bound = known.boundOf(leadershipTermId);
+            return bound == null ? Long.MAX_VALUE : bound.base();
+        }
+    }
+
     static final int TAIL_FRAGMENT_LIMIT = 64;
     private static final long WATCHDOG_GRACE_NS = TimeUnit.SECONDS.toNanos(1);
 
@@ -225,7 +243,13 @@ public final class ShadowRestore {
     private boolean skipOverOrderJournal;
     /** Why this member's journals do not go with the skip candidate; null: they do, or there was none. */
     private RuntimeException skipRefusal;
+    /** How far the replay is: the last entry applied, and the last read of the log. */
     private volatile long tailAt = -1;
+    private volatile long tailReadAt = -1;
+    /** The positions of the images refused for dropped entries: each is counted and logged once. */
+    private final java.util.Set<Long> droppedImages = new java.util.HashSet<>();
+    /** The newest position this member's archive held an image of, in the last scan. */
+    private long newestHeld = -1;
 
     /**
      * @param engine       the engine's id, name, self-check and journal
@@ -312,7 +336,7 @@ public final class ShadowRestore {
             termBases.put(t.termId(), t.base());
         }
         final ShadowIdentity.LocalIdentity local = new ShadowIdentity.LocalIdentity(engine.engineId(),
-                in.clusterId(), stub.genesisId(), termId -> termBases.getOrDefault(termId, -1L));
+                in.clusterId(), stub.genesisId(), new TermLookup(termBases, KnownTerms.read(in.clusterDir())));
 
         AeronArchive archive = null;
         try {
@@ -349,10 +373,11 @@ public final class ShadowRestore {
 
             Selection sel = select(scan, pCm, logStart, terms, local, loader, aeron, archive, stub.genesisId());
 
-            // 3b. PULL (only with sources configured): one bounded startup pull, then one repeat of rules 1-3
+            // 3b. PULL (only with sources configured): one bounded startup pull, then one repeat of rules 1-3. Not for an
+            // image that was left for a replay: another copy of it changes nothing
             String pulled = "disabled: " + ShadowPullSettings.SOURCES + " empty";
             Loaded journalBehindSkip = sel.journalBehindSkip();
-            if (sel.chosen() == null && pull.settings.enabled()) {
+            if (sel.chosen() == null && sel.left() == null && pull.settings.enabled()) {
                 final ShadowPuller.Report report = pull(aeron, pCm, logStart, stub.genesisId());
                 pulled = report.text();
                 if (report.kind() == ShadowPuller.Report.Kind.VERIFIED) {
@@ -382,6 +407,15 @@ public final class ShadowRestore {
                     : virtualGenesisPrecondition(terms, logStart, pCm);
             if (precondition == null) {
                 return virtualGenesis(stub, rangeRecording(terms, 0, pCm), aeron, archive, startNs);
+            }
+            if (sel.left() != null) {
+                System.out.println("[shadow restore] " + sel.leftPath() + " P_s=" + sel.left().shadow().logPosition()
+                        + " taken although the journals end below it: nothing replays the log from further back (TAIL "
+                        + (sel.tailNotes().isEmpty() ? "none" : String.join(" ", sel.tailNotes()))
+                        + ", virtual genesis refused: " + precondition + ")");
+                return restoreFrom(sel.left(), sel.leftPath(), stub, sel.leftPath() == Path.TAIL
+                        ? rangeRecording(terms, sel.left().shadow().logPosition(), pCm) : logRecordingId, aeron, archive,
+                        startNs);
             }
             if (skipRefusal != null) {
                 throw skipRefusal; // the only state left does not go with this member's journals
@@ -414,17 +448,56 @@ public final class ShadowRestore {
         }
     }
 
-    /** What rules 1-3 chose over one scan, and why each said no. */
+    /**
+     * What rules 1-3 chose over one scan, and why each said no.
+     *
+     * @param left the first image left for a replay that writes this member's journals again; null: none
+     */
     private record Selection(Loaded chosen, Path path, String equal, String skip, List<String> tailNotes,
-                             Loaded journalBehindSkip) {
+                             Loaded journalBehindSkip, Loaded left, Path leftPath) {
+    }
+
+    /** Whether {@code l} is left for a replay from further back ({@link RestorableEngine#journalsEndBelow}). */
+    private boolean leftForAReplay(final Loaded l, final Path path, final Aeron aeron, final AeronArchive archive,
+                                   final long genesisId) {
+        if (!restored.journalsEndBelow(new RestorableEngine.Candidate(aeron, archive, genesisId, path,
+                l.image().header(), l.image().payload(), l.image().length()), () -> readJournalTail(aeron, archive))) {
+            return false;
+        }
+        System.err.println("[shadow restore] WARNING: " + path + " candidate P_s=" + l.shadow().logPosition()
+                + ": this member's journals end below it, a replay of the log from further back is looked for first");
+        return true;
+    }
+
+    /**
+     * An image with entries that a later term dropped is not there for any of the rules, nor to be left for a replay: an
+     * older one may still be good.
+     */
+    private boolean dropped(final LogicalShadow s, final ShadowIdentity.LocalIdentity local) {
+        final ShadowHeader h = s.representative().header();
+        final long end = local.terms().endOf(h.leadershipTermId());
+        if (end >= h.logPosition()) {
+            return false;
+        }
+        if (droppedImages.add(s.logPosition())) {
+            counters.refuse(SnapshotModeCounters.Refusal.HISTORY_MISMATCH);
+            System.out.println("[shadow restore] candidate P_s=" + s.logPosition() + " refused: a term after its term "
+                    + h.leadershipTermId() + " begins at " + end);
+        }
+        return true;
     }
 
     /** Rules 1-3 (EQUAL, SKIP, TAIL downwards) over one scan; the first candidate that passes every check. */
-    private Selection select(final ShadowCatalog.Scan scan, final long pCm, final long logStart, final List<Term> terms,
+    private Selection select(final ShadowCatalog.Scan scanned, final long pCm, final long logStart, final List<Term> terms,
                              final ShadowIdentity.LocalIdentity local, final ShadowImageLoader loader,
                              final Aeron aeron, final AeronArchive archive, final long genesisId) {
+        final ShadowCatalog.Scan scan = scanned.without(s -> dropped(s, local));
         // 1. EQUAL
         String equal = "none";
+        Loaded left = null;
+        Path leftPath = null;
+        newestHeld = scan.all().stream().filter(e -> e.header() != null).mapToLong(e -> e.header().logPosition())
+                .max().orElse(-1);
         final ShadowCatalog.Answer eq = scan.equalAt(pCm);
         Loaded chosen = null;
         Path path = null;
@@ -435,13 +508,20 @@ public final class ShadowRestore {
             chosen = check(loader, eq.shadow(), local, "EQUAL");
             equal = chosen == null ? "refused" : "found";
             path = chosen == null ? null : Path.EQUAL;
+            if (chosen != null && leftForAReplay(chosen, Path.EQUAL, aeron, archive, genesisId)) {
+                left = chosen;
+                leftPath = Path.EQUAL;
+                equal = "journals-end-below";
+                chosen = null;
+                path = null;
+            }
         }
 
         // 2. SKIP
         String skip = "none";
         skipRefusal = null;
         Loaded journalBehindSkip = null;
-        if (chosen == null) {
+        if (chosen == null && left == null) {
             final ShadowCatalog.Answer sk = scan.newestAtOrAbove(pCm + 1);
             if (sk.kind() == ShadowCatalog.Answer.Kind.CONFLICT) {
                 conflict(SnapshotModeCounters.ConflictAt.SKIP, sk.shadow());
@@ -525,12 +605,22 @@ public final class ShadowRestore {
                     pos = ps;
                     continue;
                 }
+                if (leftForAReplay(l, Path.TAIL, aeron, archive, genesisId)) {
+                    if (left == null) {
+                        left = l;
+                        leftPath = Path.TAIL;
+                    }
+                    tailNotes.add("journals-end-below@" + ps);
+                    pos = ps;
+                    continue;
+                }
                 chosen = l;
                 path = Path.TAIL;
                 break;
             }
         }
-        return new Selection(chosen, path, equal, skip, tailNotes, chosen == null ? journalBehindSkip : null);
+        return new Selection(chosen, path, equal, skip, tailNotes, chosen == null ? journalBehindSkip : null,
+                chosen == null ? left : null, chosen == null ? leftPath : null);
     }
 
     /**
@@ -798,6 +888,14 @@ public final class ShadowRestore {
         System.out.println("[SNAPSHOT] restored path=" + path + " P_s=" + ps + " P_cm=" + pCm + " rec="
                 + l.entry().recordingId() + " producer=" + l.entry().producer() + " term=" + term + " "
                 + restored.describeState() + " journalSeq=" + restored.identity().journalSeq() + " ms=" + ms);
+        if (!l.shadow().pair()) {
+            counters.unprovenStart(new UnprovenStart(ps, l.entry().producer(), h.payloadDigest(),
+                    Math.max(Math.max(ps, pCm), newestHeld)));
+            System.err.println("[shadow restore] CRITICAL: this member started from an image that only "
+                    + l.entry().producer() + " computed (P_s=" + ps + "): a wrong state in it would not show. "
+                    + SnapshotModeCounters.C.RESTORE_UNPROVEN.metricName(engine.name()) + " is 1 until this member holds"
+                    + " an equal image of another producer, or its own next image has an equal one");
+        }
         return new Outcome(path, ps, pCm, term, window, h, l.entry().recordingId());
     }
 
@@ -839,10 +937,10 @@ public final class ShadowRestore {
         final ClusterLogListener adapter = tailListener(term, frames);
         final RestorableEngine.DroppedEvents dropped = restored.dropEvents();
         final long startNs = clock.nanoTime();
-        final long timeoutNs = TimeUnit.MILLISECONDS.toNanos(settings.tailReplayTimeoutMs());
-        final long deadlineNs = startNs + timeoutNs;
+        long progressNs = startNs;
         tailAt = from;
-        final Thread watchdog = startWatchdog(deadlineNs);
+        tailReadAt = from;
+        final Thread watchdog = startWatchdog();
         final long replaySessionId;
         try {
             replaySessionId = archive.startReplay(recordingId, from, to - from, ShadowAlias.REPLAY_CHANNEL,
@@ -861,7 +959,7 @@ public final class ShadowRestore {
             final IdleStrategy idle = new BackoffIdleStrategy(10, 20, 1_000, 1_000_000);
             Image image;
             while ((image = subscription.imageBySessionId(sessionId)) == null) {
-                timedOut(deadlineNs);
+                stoodStill(progressNs);
                 idle.idle();
             }
             if (image.joinPosition() != from) {
@@ -888,7 +986,10 @@ public final class ShadowRestore {
                         throw new Halt("FATAL shadow restore: tail replay ended at " + reader.position() + " before P_cm=" + to
                                 + " (recording " + recordingId + ")");
                     }
-                    timedOut(deadlineNs);
+                    stoodStill(progressNs);
+                } else {
+                    tailReadAt = image.position();
+                    progressNs = clock.nanoTime();
                 }
                 idle.idle(n);
             }
@@ -1012,29 +1113,36 @@ public final class ShadowRestore {
         return new Halt("FATAL shadow restore: tail reader stopped: " + stopped.stop(), stopped);
     }
 
-    private void timedOut(final long deadlineNs) {
-        if (clock.nanoTime() - deadlineNs > 0) {
+    private void stoodStill(final long sinceNs) {
+        if (clock.nanoTime() - sinceNs > TimeUnit.MILLISECONDS.toNanos(settings.tailReplayTimeoutMs())) {
             throw new Halt(timeoutText());
         }
     }
 
     private String timeoutText() {
         return "FATAL shadow restore: tail replay timed out at " + tailAt + " (journal ring full?) after "
-                + settings.tailReplayTimeoutMs() + " ms (SNAPSHOT_TAIL_REPLAY_TIMEOUT_MS)";
+                + settings.tailReplayTimeoutMs() + " ms without progress (SNAPSHOT_TAIL_REPLAY_TIMEOUT_MS)";
     }
 
     /**
      * Rule 12.14: an apply that blocks inside the money-journal ring never returns to the loop's deadline check, so a
-     * daemon thread stops the node at the same deadline.
+     * daemon thread stops the node at the same limit. A replay that goes on has no limit.
      */
-    private Thread startWatchdog(final long deadlineNs) {
-        // a grace second after the loop's own deadline, so a loop that is not blocked always reports first
-        final long watchdogDeadlineNs = deadlineNs + WATCHDOG_GRACE_NS;
+    private Thread startWatchdog() {
+        // a grace second after the loop's own limit, so a loop that is not blocked always reports first
+        final long limitNs = TimeUnit.MILLISECONDS.toNanos(settings.tailReplayTimeoutMs()) + WATCHDOG_GRACE_NS;
         final Thread t = new Thread(() -> {
             try {
-                long remaining;
-                while ((remaining = watchdogDeadlineNs - clock.nanoTime()) > 0) {
-                    TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(200)));
+                long applied = tailAt;
+                long read = tailReadAt;
+                long sinceNs = clock.nanoTime();
+                while (clock.nanoTime() - sinceNs <= limitNs) {
+                    TimeUnit.MILLISECONDS.sleep(200);
+                    if (applied != tailAt || read != tailReadAt) {
+                        applied = tailAt;
+                        read = tailReadAt;
+                        sinceNs = clock.nanoTime();
+                    }
                 }
                 watchdogHalt.accept(timeoutText());
             } catch (final InterruptedException done) {

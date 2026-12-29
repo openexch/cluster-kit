@@ -78,6 +78,22 @@ public final class LogExtent {
     }
 
     /**
+     * Up to where this member's own log is the cluster's: the end of its log recording, or the base of a finding of
+     * dropped entries when that is lower ({@link DroppedEntries}). The entries between the two may still be in the
+     * recording, and are not in the cluster's log. It counts until the member applied the event of the later term: the
+     * recording is cut by then, and what it holds above the base is the cluster's.
+     *
+     * @throws IllegalStateException as {@link #local}
+     */
+    public static long clusterEnd(final AeronArchive archive, final File clusterDir) {
+        long end = local(archive, clusterDir).position;
+        for (final DroppedEntriesMark.Line finding : DroppedEntriesMark.uncut(clusterDir)) {
+            end = Math.min(end, finding.base());
+        }
+        return end;
+    }
+
+    /**
      * The position this member can continue from without help: the end of its log recording, when that log reaches back
      * to its newest valid snapshot (or to 0 without one); else that snapshot's position, or 0. A log that starts above
      * the state it is to be applied to is of no use to the member: Aeron leaves such a recording behind when it

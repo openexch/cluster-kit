@@ -38,17 +38,17 @@ public class LogGrowthTest {
         final LogGrowth g = new LogGrowth();
         g.sample(0, 0, 90 * GIB, 100 * GIB);
         g.sample(60 * S, 60L << 20, 90 * GIB, 100 * GIB);
-        assertNull("the rule takes the third", g.withoutPair(4, 4));
-        final String line = g.withoutPair(5, 5);
+        assertNull("the rule takes the third", g.withoutPair(4, 4, null));
+        final String line = g.withoutPair(5, 5, null);
         assertNotNull(line);
         assertTrue(line, line.contains("for 5 snapshots") && line.contains("grows by 1024 KiB/s")
                 && line.contains("full in about 25 hours") && line.contains("10 % is used"));
-        assertNull(g.withoutPair(6, 6));
-        assertNotNull(g.withoutPair(10, 10));
-        assertNull(g.withoutPair(0, 0));
-        assertNull("a former leader has none yet", g.withoutPair(8, 3));
+        assertNull(g.withoutPair(6, 6, null));
+        assertNotNull(g.withoutPair(10, 10, null));
+        assertNull(g.withoutPair(0, 0, null));
+        assertNull("a former leader has none yet", g.withoutPair(8, 3, null));
         assertEquals("the metric says it all the same", 8, g.snapshotsWithoutPair());
-        assertNotNull(g.withoutPair(10, 5));
+        assertNotNull(g.withoutPair(10, 5, null));
     }
 
     @Test

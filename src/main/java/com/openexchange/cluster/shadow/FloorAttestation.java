@@ -4,7 +4,8 @@ package com.openexchange.cluster.shadow;
 /**
  * A member's own verdict about the shadows its archive holds, published where every other member can read it over the
  * archive control channel alone: the alias of one small marker recording on {@link #STREAM_ID},
- * {@code oxf.v1.<engine>.c<clusterId>.g<genesisId>.m<memberId>.a<anchor>.w<witnesses>.v<margin + 1>.s<seq>}.
+ * {@code oxf.v1.<engine>.c<clusterId>.g<genesisId>.m<memberId>.a<anchor>.w<witnesses>.v<margin + 1>
+ * .t<anchorTerm>.u<marginTerm + 1>.s<seq>}.
  *
  * <p>What it states, about the archive it is listed in, at the time it was written (from a scan that could answer:
  * no scan error, the startup pass done, so every verdict is a deep read of this process):</p>
@@ -12,7 +13,9 @@ package com.openexchange.cluster.shadow;
  *   <li>{@code a}: the newest position at which this archive holds VERIFIED ALIGNED copies, not in CONFLICT, from
  *       {@code w} distinct producers (two copies of one producer are one witness);</li>
  *   <li>{@code v}: the newest position below {@code a} with a VERIFIED copy (one producer is enough: the margin), or
- *       -1; written as {@code margin + 1}, so {@code v0} is "none".</li>
+ *       -1; written as {@code margin + 1}, so {@code v0} is "none";</li>
+ *   <li>{@code t}, {@code u}: the leadership terms of these two images. The stating member may hold entries that the
+ *       cluster dropped and not know it yet; the reader knows the later term and does not take its word.</li>
  * </ul>
  *
  * <p>Why a marker: a recording listing carries a shadow's alias, start and stop, never its header, its digest or the
@@ -27,7 +30,7 @@ package com.openexchange.cluster.shadow;
  * when the stated facts stop holding. The marker recording holds no data; the alias is the whole content.</p>
  */
 public record FloorAttestation(int engineId, int clusterId, long genesisId, int memberId, long anchor, int witnesses,
-                               long margin, long seq) {
+                               long margin, long anchorTerm, long marginTerm, long seq) {
 
     /** The marker stream (the shadows are on 4301, their replays on 4302, the listing responses on 4304). */
     public static final int STREAM_ID = 4305;
@@ -39,9 +42,10 @@ public record FloorAttestation(int engineId, int clusterId, long genesisId, int 
 
     public FloorAttestation {
         if (clusterId < 0 || genesisId <= 0 || memberId < 0 || anchor < 0 || witnesses < 1 || margin < -1
-                || margin >= anchor && margin != -1 || seq < 1) {
+                || margin >= anchor && margin != -1 || anchorTerm < 0 || margin < 0 != marginTerm < 0 || marginTerm < -1
+                || seq < 1) {
             throw new IllegalArgumentException("attestation out of range: c" + clusterId + " g" + genesisId + " m"
-                    + memberId + " a" + anchor + " w" + witnesses + " v" + margin + " s" + seq);
+                    + memberId + " a" + anchor + " w" + witnesses + " v" + margin + " t" + anchorTerm + " u" + marginTerm + " s" + seq);
         }
     }
 
@@ -57,14 +61,16 @@ public record FloorAttestation(int engineId, int clusterId, long genesisId, int 
 
     public String format() {
         return HEAD + ShadowAlias.engineToken(engineId) + ".c" + clusterId + ".g" + genesisId + ".m" + memberId + ".a"
-                + anchor + ".w" + witnesses + ".v" + (margin + 1) + ".s" + seq;
+                + anchor + ".w" + witnesses + ".v" + (margin + 1) + ".t" + anchorTerm + ".u"
+                + (marginTerm + 1) + ".s" + seq;
     }
 
-    /** The same facts (anchor, witnesses, margin), whatever the seq. */
+    /** The same facts (anchor, witnesses, margin, their terms), whatever the seq. */
     public boolean sameFacts(final FloorAttestation other) {
         return other != null && engineId == other.engineId && clusterId == other.clusterId
                 && genesisId == other.genesisId && memberId == other.memberId && anchor == other.anchor
-                && witnesses == other.witnesses && margin == other.margin;
+                && witnesses == other.witnesses && margin == other.margin && anchorTerm == other.anchorTerm
+                && marginTerm == other.marginTerm;
     }
 
     /**
@@ -78,7 +84,7 @@ public record FloorAttestation(int engineId, int clusterId, long genesisId, int 
             return null;
         }
         final String[] t = alias.substring(HEAD.length()).split("\\.", -1);
-        if (t.length != 8) {
+        if (t.length != 10) {
             return null;
         }
         final int engine = ShadowAlias.engineOf(t[0]);
@@ -88,14 +94,16 @@ public record FloorAttestation(int engineId, int clusterId, long genesisId, int 
         final long anchor = number(t[4], 'a', Long.MAX_VALUE);
         final long witnesses = number(t[5], 'w', Integer.MAX_VALUE);
         final long marginPlusOne = number(t[6], 'v', Long.MAX_VALUE);
-        final long seq = number(t[7], 's', Long.MAX_VALUE);
+        final long anchorTerm = number(t[7], 't', Long.MAX_VALUE);
+        final long marginTermPlusOne = number(t[8], 'u', Long.MAX_VALUE);
+        final long seq = number(t[9], 's', Long.MAX_VALUE);
         if (engine < 0 || cluster < 0 || genesis < 0 || member < 0 || anchor < 0 || witnesses < 0 || marginPlusOne < 0
-                || seq < 0) {
+                || anchorTerm < 0 || marginTermPlusOne < 0 || seq < 0) {
             return null;
         }
         try {
             return new FloorAttestation(engine, (int)cluster, genesis, (int)member, anchor, (int)witnesses,
-                    marginPlusOne - 1, seq);
+                    marginPlusOne - 1, anchorTerm, marginTermPlusOne - 1, seq);
         } catch (final IllegalArgumentException outOfRange) {
             return null;
         }

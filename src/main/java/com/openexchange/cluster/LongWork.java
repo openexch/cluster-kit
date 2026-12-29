@@ -3,6 +3,7 @@ package com.openexchange.cluster;
 
 import io.aeron.Aeron;
 import org.agrona.concurrent.AgentInvoker;
+import org.agrona.concurrent.NanoClock;
 
 import java.util.Objects;
 
@@ -24,6 +25,8 @@ public final class LongWork {
 
     private final Runnable client;
     private int steps;
+    private NanoClock clock; // while the work has a limit
+    private long endNs;
 
     private LongWork(final Runnable client) {
         this.client = client;
@@ -54,11 +57,58 @@ public final class LongWork {
         }
     }
 
+    /** The work of {@link #within} took longer than it may. */
+    public static final class OutOfTime extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        OutOfTime() {
+            super("the work took longer than it may", null, false, false);
+        }
+
+        /** Whether {@code t} is one, or was caused by one. */
+        public static boolean in(final Throwable t) {
+            for (Throwable c = t; c != null; c = c.getCause() == c ? null : c.getCause()) {
+                if (c instanceof OutOfTime) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Runs {@code work} and ends it with {@link OutOfTime} at its first {@link #step()} or {@link #serve()} after
+     * {@code limitNs} of {@code clock}. For work that may stop half way: one that only reads, or writes what nobody has
+     * yet. The clock is the caller's: code that must read none runs these loops too, without a limit.
+     */
+    public static void within(final NanoClock clock, final long limitNs, final Runnable work) {
+        Objects.requireNonNull(clock, "clock");
+        final LongWork current = CURRENT.get();
+        if (current == null) {
+            serving(() -> { }, () -> within(clock, limitNs, work));
+            return;
+        }
+        current.endNs = clock.nanoTime() + limitNs;
+        current.clock = clock;
+        try {
+            work.run();
+        } finally {
+            current.clock = null;
+        }
+    }
+
+    private void run() {
+        client.run();
+        if (clock != null && clock.nanoTime() - endNs > 0) {
+            throw new OutOfTime();
+        }
+    }
+
     /** One more record is done. */
     public static void step() {
         final LongWork work = CURRENT.get();
         if (work != null && (++work.steps & (EVERY - 1)) == 0) {
-            work.client.run();
+            work.run();
         }
     }
 
@@ -66,7 +116,7 @@ public final class LongWork {
     public static void serve() {
         final LongWork work = CURRENT.get();
         if (work != null) {
-            work.client.run();
+            work.run();
         }
     }
 }

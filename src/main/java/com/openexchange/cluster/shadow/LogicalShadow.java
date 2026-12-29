@@ -29,6 +29,11 @@ public record LogicalShadow(int engineId, int clusterId, long genesisId, long lo
         return out;
     }
 
+    /** Two producers, by name, computed the same state: the only images a wrong state cannot hide in alone. */
+    public boolean pair() {
+        return !conflict && producers().size() >= 2;
+    }
+
     /** At least one copy VERIFIED in this process. */
     public boolean verified() {
         return !conflict && copies.stream().anyMatch(e -> e.state() == ShadowEntry.State.VERIFIED);

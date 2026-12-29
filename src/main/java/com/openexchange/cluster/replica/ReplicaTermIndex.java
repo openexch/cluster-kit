@@ -54,6 +54,17 @@ public final class ReplicaTermIndex implements ShadowIdentity.TermBaseLookup {
         return base == null ? -1 : base;
     }
 
+    @Override
+    public long endOf(final long leadershipTermId) {
+        long end = Long.MAX_VALUE;
+        for (final Map.Entry<Long, Long> t : bases.entrySet()) {
+            if (t.getKey() > leadershipTermId) {
+                end = Math.min(end, t.getValue());
+            }
+        }
+        return end;
+    }
+
     public int size() {
         return bases.size();
     }

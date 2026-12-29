@@ -54,11 +54,14 @@ public class RestoreAsksTheJournalsTest {
     }
 
     /** An engine that holds whatever image it was given, over a journal that ends at {@link FloorRig#DURABLE}. */
-    private static final class Engine implements RestorableEngine, ShadowEngine, MemberShadowEngine {
+    static final class Engine implements RestorableEngine, ShadowEngine, MemberShadowEngine {
         final List<String> calls = new ArrayList<>();
         final List<LoadedState> loaded = new ArrayList<>();
         RuntimeException missing;
         Function<Candidate, RuntimeException> refuses = c -> null;
+        /** Candidates above this position hold records the journals lack. */
+        long journalsEndAt = Long.MAX_VALUE;
+        Runnable onMessage = () -> { };
         boolean secondJournalBehind;
         long journalSeq;
 
@@ -176,6 +179,14 @@ public class RestoreAsksTheJournalsTest {
         }
 
         @Override
+        public boolean journalsEndBelow(final Candidate state,
+                                        final java.util.function.Supplier<JournalTail.Result> journalTail) {
+            assertTrue(state.loaded());
+            assertEquals(new JournalTail.Known(DURABLE, 1, 0), journalTail.get());
+            return state.header().logPosition() > journalsEndAt;
+        }
+
+        @Override
         public void stateLoaded(final LoadedState state) {
             calls.add("loaded " + state.path());
             loaded.add(state);
@@ -217,6 +228,7 @@ public class RestoreAsksTheJournalsTest {
         @Override
         public boolean onSessionMessage(final long clusterSessionId, final long logPosition, final long timestamp,
                                         final DirectBuffer buffer, final int offset, final int length) {
+            onMessage.run();
             return true;
         }
 
@@ -231,7 +243,7 @@ public class RestoreAsksTheJournalsTest {
         }
     }
 
-    private static final class Rig implements AutoCloseable {
+    static final class Rig implements AutoCloseable {
         final FloorRig rig = new FloorRig();
         final Engine engine = new Engine();
         final SnapshotModeCounters counters = new SnapshotModeCounters();
@@ -245,9 +257,12 @@ public class RestoreAsksTheJournalsTest {
         }
 
         void imageOf(final long p, final long journalSeq) {
-            final byte[] payload = FloorRig.payload(p);
-            rig.rig.raw(ShadowRig.sealed(new ShadowHeader(ENGINE, 0, ShadowKind.ALIGNED.code(), ShadowRig.R3.kind().code(),
-                    ShadowRig.R3.producerId(), p, GENESIS, p, 0, 0, 1_000 + p, 1, journalSeq, 0, 0, ShadowRig.CHUNK, 7),
+            image(ShadowRig.R3, p, journalSeq, FloorRig.payload(p));
+        }
+
+        void image(final ShadowProducer by, final long p, final long journalSeq, final byte[] payload) {
+            rig.rig.raw(ShadowRig.sealed(new ShadowHeader(ENGINE, 0, ShadowKind.ALIGNED.code(), by.kind().code(),
+                    by.producerId(), p, GENESIS, p, 0, 0, 1_000 + p, 1, journalSeq, 0, 0, ShadowRig.CHUNK, 7),
                     payload), payload, ShadowRig.Raw.COMPLETE);
         }
 
@@ -354,6 +369,49 @@ public class RestoreAsksTheJournalsTest {
         }
     }
 
+    /** What the restore put into the engine first; the rig's log has no cluster entries, so every replay of it fails. */
+    private static String startsFrom(final Rig r) {
+        try {
+            r.restore();
+        } catch (final ShadowRestore.Halt replayFails) {
+            assertTrue(replayFails.getMessage(), replayFails.getMessage().contains("tail"));
+        }
+        return r.engine.loaded.get(0).path() + r.engine.calls.stream().filter(c -> c.startsWith("at ")).findFirst()
+                .orElseThrow().substring(2);
+    }
+
+    /** A replay that was cut off left journals that end below the image: it is taken again, from as far back as needed. */
+    @Test(timeout = 120_000)
+    public void anImageTheJournalsEndBelowIsLeftForAReplay() {
+        try (Rig r = new Rig().images(P_1, P_2, P_CM, P_A)) {
+            r.engine.journalsEndAt = P_1;
+            assertEquals("TAIL " + P_1, startsFrom(r));
+        }
+        try (Rig r = new Rig().images(P_1, P_CM)) {
+            r.engine.journalsEndAt = P_1 - 1;
+            assertEquals("VIRTUAL_GENESIS 0", startsFrom(r));
+        }
+        try (Rig r = new Rig().images(P_CM)) {
+            r.engine.journalsEndAt = P_CM;
+            assertEquals("EQUAL " + P_CM, startsFrom(r));
+        }
+    }
+
+    /** Without such a replay the newest image is taken as ever, and the engine has the word. */
+    @Test(timeout = 120_000)
+    public void withoutAReplayTheEngineDecidesAboutTheImage() {
+        try (Rig r = new Rig().images(P_CM).cutLog()) {
+            r.engine.journalsEndAt = 0;
+            r.stops();
+            assertEquals(List.of("candidate EQUAL", "restore", "at " + P_CM, "loaded EQUAL"), r.engine.calls);
+        }
+        try (Rig r = new Rig().images(600_000, 700_000).cutLog()) {
+            r.engine.journalsEndAt = 0;
+            r.stops();
+            assertEquals(List.of("restore", "at 700000", "loaded TAIL"), r.engine.calls);
+        }
+    }
+
     @Test(timeout = 120_000)
     public void aRefusedImageAtTheSnapshotStopsBeforeTheEngine() {
         final RuntimeException refusal = new RecordsMissing("records of another history");
@@ -361,6 +419,49 @@ public class RestoreAsksTheJournalsTest {
             r.engine.refuses = c -> refusal;
             assertSame(refusal, assertThrows(RuntimeException.class, r::restore));
             assertEquals(List.of("candidate EQUAL"), r.engine.calls);
+        }
+    }
+
+    private static Rig laterTermAt(final long base, final Rig r) {
+        try {
+            java.nio.file.Files.writeString(r.rig.clusterDir.toPath().resolve("dropped-entries.mark"),
+                    "dropped/1 term=0 applied=" + FloorRig.LOG_BYTES + " later_term=99 base=" + base + "\n");
+        } catch (final java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return r;
+    }
+
+    /** A later term that begins below an image refuses it, whoever computed it; one that begins at its end does not. */
+    @Test(timeout = 120_000)
+    public void anImageOfDroppedEntriesIsNeitherEqualNorSkipNorTail() {
+        try (Rig r = new Rig().images(FloorRig.P_B, P_A).cutLog()) {
+            assertEquals("SKIP " + P_A, startsFrom(r));
+        }
+        try (Rig r = laterTermAt(FloorRig.P_B, new Rig().images(FloorRig.P_B, P_A).cutLog())) {
+            assertEquals("SKIP " + FloorRig.P_B, startsFrom(r));
+        }
+        try (Rig r = laterTermAt(P_2, new Rig().images(P_2, P_CM, P_A))) {
+            assertEquals("TAIL " + P_2, startsFrom(r));
+        }
+        try (Rig r = laterTermAt(P_1, new Rig().images(P_1, P_2))) {
+            assertEquals("TAIL " + P_1, startsFrom(r));
+        }
+    }
+
+    /** What is left for a replay is taken in the end when there is none: never an image of dropped entries. */
+    @Test(timeout = 120_000)
+    public void anImageOfDroppedEntriesIsNotLeftForAReplay() {
+        try (Rig r = laterTermAt(P_CM - 1, new Rig().images(P_CM).cutLog())) {
+            r.engine.journalsEndAt = 0;
+            final ShadowRestore.Halt halt = assertThrows(ShadowRestore.Halt.class, r::restore);
+            assertTrue(halt.getMessage(), halt.getMessage().contains("no restore path"));
+            assertEquals("the engine is untouched", List.of(), r.engine.calls);
+        }
+        try (Rig r = laterTermAt(600_000, new Rig().images(600_000, 700_000).cutLog())) {
+            r.engine.journalsEndAt = 0;
+            r.stops();
+            assertEquals(List.of("restore", "at 600000", "loaded TAIL"), r.engine.calls);
         }
     }
 }

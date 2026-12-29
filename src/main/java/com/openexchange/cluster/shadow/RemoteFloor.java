@@ -42,6 +42,7 @@ import java.util.function.LongSupplier;
  *             from its start) feeds nothing; empty while this node does not lead
  * accept(i) = a_i &lt;= P_cm                         (restorable by EQUAL or TAIL, never by SKIP)
  *             and w_i &gt;= 2 under two-producers     (1 under any-verified)
+ *             and neither image holds entries the cluster dropped, as far as this host knows ({@link #dropped})
  * f_i       = a_i                    margin none
  *             min(a_i, v_i)          margin previous-verified; no v_i: 0
  * remote    = min(P_cm, the holders-th largest f_i)   (holders = SHADOW_LEADER_REMOTE_HOLDERS, default 1); else 0
@@ -118,6 +119,7 @@ public final class RemoteFloor implements AutoCloseable {
     private final ShadowHousekeeping.Counters counters;
     private final Set<NegativeControl> off;
 
+    private volatile java.util.function.Supplier<DroppedState> dropped = () -> DroppedState.NONE;
     /** Guards the published listings, the role and its epoch (pruner thread and listing thread). */
     private final Object lock = new Object();
     private List<FloorAttestation> injected;
@@ -181,6 +183,15 @@ public final class RemoteFloor implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.counters = Objects.requireNonNull(counters, "counters");
         this.off = off.isEmpty() ? EnumSet.noneOf(NegativeControl.class) : EnumSet.copyOf(off);
+    }
+
+    /**
+     * What this host knows about entries the cluster dropped: a statement that rests on an image with such entries
+     * counts for nothing, also when its writer does not know it yet.
+     */
+    public RemoteFloor dropped(final java.util.function.Supplier<DroppedState> known) {
+        this.dropped = Objects.requireNonNull(known, "known");
+        return this;
     }
 
     public int holders() {
@@ -297,7 +308,10 @@ public final class RemoteFloor implements AutoCloseable {
             return new Result(Result.Kind.NO_VIEW, pCm, 0, List.of(), 0, view(false) == null ? "no listing yet"
                     : "every listing is older than " + TimeUnit.NANOSECONDS.toMillis(maxAgeNs) + " ms");
         }
-        return evaluate(pCm, margin, rule, holders, memberId, clusterId, genesisId.getAsLong(), engineId, v, off);
+        final DroppedState known = v.isEmpty() ? DroppedState.NONE : dropped.get();
+        final List<FloorAttestation> good = v.stream().filter(a -> !known.dropped(a.anchorTerm(), a.anchor())
+                && (a.margin() < 0 || !known.dropped(a.marginTerm(), a.margin()))).toList();
+        return evaluate(pCm, margin, rule, holders, memberId, clusterId, genesisId.getAsLong(), engineId, good, off);
     }
 
     /** The table of the class Javadoc over one view. Pure. */

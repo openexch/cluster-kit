@@ -355,6 +355,38 @@ public class ShadowRetentionTest {
                 () -> restoreBasePinned(false, Set.of(NegativeControl.RETENTION_BASE_PIN_OFF)));
     }
 
+    /** One pass (N = 2) with one pair at P_1 and P_2 and newer images of one producer; the log starts at {@code from}. */
+    private static List<Long> leftWithAnOldPair(final long from, final Set<NegativeControl> off) {
+        try (FloorRig r = new FloorRig()) {
+            for (final long p : new long[] {200_000, P_1}) {
+                r.shadow(p, SAFE_SEQ, FloorRig.payload(p), ShadowRig.R3, ShadowKind.ALIGNED);
+                r.shadow(p, SAFE_SEQ, FloorRig.payload(p), ShadowRig.F1, ShadowKind.ALIGNED);
+            }
+            for (final long p : new long[] {P_2, 600_000, 700_000, P_CM}) {
+                r.shadow(p, SAFE_SEQ);
+            }
+            final ShadowCatalog c = r.rig.catalog();
+            c.verifyAllComplete();
+            final ShadowFloor floor = r.floor(ShadowFloor.Margin.NONE, ShadowFloor.AnchorRule.ANY_VERIFIED, Set.of());
+            try (ShadowRetention retention = new ShadowRetention(c, floor, 2, r.hk, off.isEmpty()
+                    ? java.util.EnumSet.noneOf(NegativeControl.class) : java.util.EnumSet.copyOf(off))
+                    .returningMember(() -> from, () -> List.of(0L))) {
+                retention.apply(c.scan());
+            }
+            return c.scan().usable().stream().map(LogicalShadow::logPosition).sorted().toList();
+        }
+    }
+
+    /** One server is away: the last pair stays while the log reaches it, both copies, and nothing older. */
+    @Test
+    public void theNewestPairIsKeptAsLongAsTheLogReachesIt() {
+        assertEquals(List.of(P_1, 700_000L, P_CM), leftWithAnOldPair(0, Set.of()));
+        assertEquals(List.of(P_1, 700_000L, P_CM), leftWithAnOldPair(P_1, Set.of()));
+        assertEquals(List.of(700_000L, P_CM), leftWithAnOldPair(P_1 + 1, Set.of()));
+        assertEquals("the control", List.of(700_000L, P_CM),
+                leftWithAnOldPair(0, Set.of(NegativeControl.RETENTION_PAIR_PIN_OFF)));
+    }
+
     @Test
     public void theWitnessPairIsPinnedUnderTwoProducers() {
         witnessPairPinned(Set.of());

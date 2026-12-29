@@ -2,6 +2,7 @@
 package com.openexchange.cluster.member;
 
 import com.openexchange.cluster.ConsensusReadiness.LeaderCheckpoint;
+import com.openexchange.cluster.DroppedEntries;
 import com.openexchange.cluster.NodeReadiness;
 import com.openexchange.cluster.shadow.ShadowProducerSettings;
 import org.junit.Test;
@@ -41,6 +42,31 @@ public class EveryFollowerProducerTest {
     @Test
     public void aFullImageHasAShadowBesideItOnlyWhenTheFallbackAsksForIt() {
         assertEquals("skipped:full_image", at("every-follower", 1, false));
+    }
+
+    /** The member followed a leader whose entries were dropped: no image of that state, whatever its settings say. */
+    @Test
+    public void aMemberWithDroppedEntriesMakesNoImage() throws Exception {
+        final java.io.File dir = java.nio.file.Files.createTempDirectory("kit-image-dropped-").toFile();
+        try {
+            final java.util.List<DroppedEntries.Finding> found = new java.util.ArrayList<>();
+            final DroppedEntries guard = new DroppedEntries(dir, org.agrona.concurrent.SystemNanoClock.INSTANCE, found::add, line -> { });
+            guard.startedAt(1, 5_000);
+            final MemberShadowProducer producer = new MemberShadowProducer(new MemberShadowProducer.Host(
+                    SnapshotMode.SHADOW, ShadowProducerSettings.parse(Map.<String, String>of()::get), new NodeReadiness(),
+                    () -> true, () -> null, () -> null, () -> false, () -> 5L, () -> 0L, () -> false, () -> null,
+                    () -> MemberShadowFaults.NONE, 60_000)).droppedEntries(guard);
+            assertEquals("skipped:leader_unknown", producer.onClusterAction(5_000, true, false, 1, 0, 0, 0, null, null));
+            try (io.aeron.cluster.RecordingLog log = new io.aeron.cluster.RecordingLog(dir, true)) {
+                log.appendTerm(0, 1, 0, 1);
+                log.appendTerm(0, 2, 4_000, 2);
+            }
+            assertEquals("skipped:dropped_entries",
+                    producer.onClusterAction(5_000, true, false, 1, 0, 0, 0, null, null));
+            assertEquals(1, found.size());
+        } finally {
+            org.agrona.IoUtil.delete(dir, true);
+        }
     }
 
     /** What the page says before the first image, and the buffer as it was set. */

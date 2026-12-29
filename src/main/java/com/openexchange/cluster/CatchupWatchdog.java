@@ -72,7 +72,9 @@ import java.util.function.Supplier;
  * <p>The poller reads the election counters under the poll lock and stops before the components close
  * ({@link EngineLifecycle#awaitStop}). The position check runs outside the lock, on archive clients of its own that
  * share one Aeron client on the consensus module's driver directory (embedded or external driver alike); it is
- * opened at the first failed attempt or the end of the first wait, so a member that joins in time opens nothing.</p>
+ * opened at the first failed attempt or the end of the first wait, so a member that joins in time opens nothing, and it
+ * is closed when the member has joined: nobody polls its reader of the consensus stream after that, and an unread one
+ * holds back what the other members send.</p>
  */
 public final class CatchupWatchdog {
     static final long POLL_INTERVAL_MS = 50;
@@ -110,6 +112,9 @@ public final class CatchupWatchdog {
 
         Diagnosis diagnose();
 
+        /** The member has joined, on every poll while that is so: end what {@link #onRefusal} started; it may start again. */
+        void onJoined();
+
         @Override
         void close();
     }
@@ -128,6 +133,8 @@ public final class CatchupWatchdog {
     private volatile boolean stopped;
     private volatile Thread poller;
     private volatile long refusals;
+    /** The last observation found the member joined. The polling thread only. */
+    private boolean joined;
     private boolean inAttempt;
     private long attemptElection;
     private long firstRefusalNs;
@@ -230,7 +237,11 @@ public final class CatchupWatchdog {
 
     /** One observation; true when this call tripped the watchdog (the lifecycle's fatal fault is recorded). */
     public boolean poll(final long nowNs) {
+        joined = false;
         if (!observe(nowNs)) {
+            if (joined) {
+                probe.onJoined(); // on the thread that also reads, and outside the lock: stop() does not wait for it
+            }
             return false;
         }
         final Diagnosis diagnosis;
@@ -264,6 +275,7 @@ public final class CatchupWatchdog {
         if (isJoined(code)) {
             refusals = 0;
             inAttempt = false;
+            joined = true;
             clearWait();
             return false;
         }
@@ -398,7 +410,6 @@ public final class CatchupWatchdog {
      * archive endpoint comes from the cluster member string.
      */
     static final class ArchiveProbe implements Probe {
-        private static final int FRAGMENT_LIMIT = 32;
         private final ConsensusModule.Context context;
         private final Consumer<String> log;
         private final long timeoutMs;
@@ -471,7 +482,7 @@ public final class CatchupWatchdog {
         @Override
         public synchronized void poll() {
             if (subscription != null && !subscription.isClosed()) {
-                subscription.poll(handler, FRAGMENT_LIMIT);
+                UntetheredReader.readToEnd(subscription, handler);
             }
         }
 
@@ -524,7 +535,7 @@ public final class CatchupWatchdog {
                     return Diagnosis.unknown(failure == null ? "the watchdog's client is not open" : failure);
                 }
                 if (subscription != null && !subscription.isClosed()) {
-                    subscription.poll(handler, FRAGMENT_LIMIT);
+                    UntetheredReader.readToEnd(subscription, handler);
                 }
                 client = aeron;
                 leaderId = leaderMemberId;
@@ -577,15 +588,25 @@ public final class CatchupWatchdog {
         }
 
         @Override
+        public void onJoined() {
+            CloseHelper.quietClose(detach(false));
+        }
+
+        @Override
         public void close() {
-            final Aeron client;
-            synchronized (this) {
-                closed = true;
-                client = aeron;
-                aeron = null;
-                subscription = null;
-            }
-            CloseHelper.quietClose(client);
+            CloseHelper.quietClose(detach(true));
+        }
+
+        /** The client, to be closed outside the lock: its own thread may wait for the lock in {@link #onError}. */
+        private synchronized Aeron detach(final boolean forGood) {
+            closed |= forGood;
+            final Aeron client = aeron;
+            aeron = null;
+            subscription = null;
+            leaderMemberId = -1;
+            leadershipTermId = -1;
+            leaderRecordingId = -1;
+            return client;
         }
     }
 }

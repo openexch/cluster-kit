@@ -158,6 +158,8 @@ public final class ShadowHousekeeping implements Runnable {
     private final Counters counters;
 
     private Scan scan;
+    /** {@link #scan} without the images of dropped entries: nothing but the deep reads and retention reads the other. */
+    private Scan good;
     private long lastScanNs = NEVER;
     private long lastDeepReadNs = NEVER;
     private long deepReadDueSinceNs = NEVER;
@@ -253,29 +255,31 @@ public final class ShadowHousekeeping implements Runnable {
             }
         }
 
+        good = catalog.good(scan);
         refresh.run();
 
         if (scan.known()) {
             final ShadowRetention.Pass pass = retention.apply(scan);
             if (!pass.purged().isEmpty()) {
                 rescan();
+                good = catalog.good(scan);
             }
         }
-        floor.observe(scan);
+        floor.observe(good);
         if (attestor != null) {
-            attestor.observe(scan);
+            attestor.observe(good);
         }
         floor.pollRemote();
 
-        if (scan.known()) {
+        if (good.known()) {
             boolean appeared = false;
             final Set<Long> verifiedNow = new HashSet<>();
-            for (final LogicalShadow v : scan.verified()) {
+            for (final LogicalShadow v : good.verified()) {
                 verifiedNow.add(v.logPosition());
                 appeared |= !seenVerified.contains(v.logPosition());
             }
             seenVerified = verifiedNow;
-            final ShadowFloor.Evaluation e = floor.evaluate(scan);
+            final ShadowFloor.Evaluation e = floor.evaluate(good);
             floor.publish(e);
             if (appeared || floor.effectiveFloor(e) > Math.max(0, floor.lastApplied())) {
                 if (!floor.purgeRequested()) {
@@ -284,13 +288,13 @@ public final class ShadowHousekeeping implements Runnable {
                 floor.requestPurge();
             }
         } else {
-            floor.publish(floor.evaluate(scan));
+            floor.publish(floor.evaluate(good));
         }
     }
 
-    /** The latest scan this hook took, or null before the first poll. */
+    /** The latest scan this hook took, without the images of dropped entries; null before the first poll. */
     public Scan scan() {
-        return scan;
+        return good;
     }
 
     public boolean startupPassDone() {

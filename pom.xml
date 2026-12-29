@@ -6,7 +6,7 @@
 
     <groupId>com.openexchange</groupId>
     <artifactId>cluster-kit</artifactId>
-    <version>0.1.78-runtime.20261227.windowguard</version>
+    <version>0.1.79-runtime.20261229.statecheck</version>
     <packaging>jar</packaging>
 
     <name>Cluster Kit</name>

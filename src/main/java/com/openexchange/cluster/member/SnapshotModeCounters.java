@@ -24,6 +24,8 @@ public final class SnapshotModeCounters {
         /** 0 none, 1 FULL, 2 EQUAL, 3 SKIP, 4 TAIL, 5 VIRTUAL_GENESIS; set after the post-restore checks passed. */
         RESTORE_PATH("restore_path"),
         RESTORE_CANDIDATES_SCANNED("restore_candidates_scanned"),
+        /** 1 while nothing confirmed the image this member started from, which one producer computed ({@link UnprovenStart}). */
+        RESTORE_UNPROVEN("restore_unproven"),
         SKIP_UNSAFE_TOTAL("skip_unsafe_total"),
         /** The skips of the counter above that {@link RestorableEngine#refusesState} refused. */
         SKIP_REFUSED_BY_JOURNALS_TOTAL("skip_refused_by_journals_total"),
@@ -86,8 +88,20 @@ public final class SnapshotModeCounters {
     private final AtomicLongArray conflicts = new AtomicLongArray(ConflictAt.values().length);
     private final AtomicLongArray dropped = new AtomicLongArray(FrameKind.values().length);
 
+    private volatile UnprovenStart unprovenStart;
+
     public SnapshotModeCounters() {
         values.set(C.JOURNAL_TAIL_SEQ.ordinal(), -1);
+    }
+
+    /** The start of {@link C#RESTORE_UNPROVEN}; null: none, or it is proven. */
+    UnprovenStart unprovenStart() {
+        return unprovenStart;
+    }
+
+    void unprovenStart(final UnprovenStart start) {
+        unprovenStart = start;
+        set(C.RESTORE_UNPROVEN, start == null ? 0 : 1);
     }
 
     public long get(final C c) {

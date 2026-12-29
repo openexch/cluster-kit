@@ -113,7 +113,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         this.clock = Objects.requireNonNull(clock, "clock");
         this.halt = Objects.requireNonNull(halt, "halt");
         this.trim = new RetrievedSetTrim(cfg.retrievedSetsKeep);
-        this.recordingLog = new com.openexchange.cluster.RecordingLogReader(cfg.clusterDir());
+        this.recordingLog = new com.openexchange.cluster.RecordingLogReader(cfg.clusterDir(), clock);
         this.crashedWrites = new CrashedWriteSweep(new ShadowProducer(cfg.clusterId, ProducerKind.REPLICA, cfg.slot),
                 "[REPLICA-HK]", System.out::println, shadowCounters);
     }
@@ -237,6 +237,14 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         }
     }
 
+    /** What the backup's recording log and the mark in {@code BASE_DIR} say about dropped entries. */
+    private com.openexchange.cluster.shadow.DroppedState droppedEntries() {
+        final com.openexchange.cluster.KnownTerms now = com.openexchange.cluster.KnownTerms.read(cfg.clusterDir(),
+                recordingLog);
+        final com.openexchange.cluster.KnownTerms before = com.openexchange.cluster.KnownTerms.marked(cfg.baseDir);
+        return (term, position) -> now.passed(term, position) != null || before.passed(term, position) != null;
+    }
+
     private boolean build() {
         final long genesis = follower.knownGenesis();
         if (genesis <= 0) {
@@ -246,7 +254,7 @@ public final class ReplicaHousekeeping implements Runnable, AutoCloseable, Repli
         }
         final long timeoutNs = TimeUnit.MILLISECONDS.toNanos(cfg.loadTimeoutMs);
         catalog = new ShadowCatalog(aeron, archive, cfg.engineId, cfg.clusterId, genesis, verdicts,
-                ShadowCatalog.DEFAULT_LIST_BATCH, clock, timeoutNs, shadowCounters);
+                ShadowCatalog.DEFAULT_LIST_BATCH, clock, timeoutNs, shadowCounters).dropped(this::droppedEntries);
         final ShadowFloor[] holder = new ShadowFloor[1];
         final LongSupplier newestVerified = () -> newestVerified(holder[0] == null ? null : holder[0].scan());
         // the replica's own floor: one producer by construction, so any VERIFIED shadow anchors here

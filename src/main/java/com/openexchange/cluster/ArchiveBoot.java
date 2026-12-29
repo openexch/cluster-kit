@@ -9,6 +9,7 @@ import io.aeron.archive.codecs.MessageHeaderDecoder;
 import io.aeron.archive.codecs.mark.MarkFileHeaderDecoder;
 import io.aeron.cluster.ConsensusModule;
 import io.aeron.cluster.RecordingLog;
+import io.aeron.driver.MediaDriver;
 import org.agrona.IoUtil;
 import org.agrona.MarkFile;
 import org.agrona.concurrent.SystemEpochClock;
@@ -58,6 +59,8 @@ import java.util.regex.Pattern;
  *       profile ({@link ArchiveDurability}) on the context.</li>
  *   <li>Takes an exclusive OS lock on {@value #LOCK_FILE}, held for the life of the process, and refuses when
  *       Aeron's mark file shows a live archive (its activity timestamp still moves).</li>
+ *   <li>Refuses when a file system has less room than this start needs ({@link StartRoom}, {@code NO_ROOM_TO_START}):
+ *       before Aeron opens a file, and with exit 1, so the member comes back by itself once there is room.</li>
  *   <li>The format marker ({@value #MARKER_FILE}): written once into a fresh directory; a directory with data and no
  *       valid marker, or a catalog descriptor without a checksum, is refused. Together they make "every data frame
  *       here carries a CRC" true, so a CRC mismatch can be trusted.</li>
@@ -93,7 +96,7 @@ import java.util.regex.Pattern;
  * recording INVALID, although Aeron launches it. Its "y" answer also removes a complete last frame that may be
  * committed. Every refusal here names its own manual step instead.</p>
  *
- * <p>Every refusal is an {@link Refused} (exit {@link EngineLifecycle#EXIT_CONFIG}) with one
+ * <p>Every refusal is an {@link Refused} (exit {@link EngineLifecycle#EXIT_CONFIG}, but for too little room) with one
  * {@code [ARCHIVE-TAIL] REFUSED} line naming the reason, the values and the manual step; files are unchanged by a
  * refusal (every decision is taken before the first write). An I/O error keeps its meaning (exit 1).</p>
  */
@@ -156,8 +159,9 @@ public final class ArchiveBoot {
             return step;
         }
 
+        /** 78, which no unit starts again; 1 for {@link StartRoom#REASON}: the member comes back once there is room. */
         public int exitCode() {
-            return EngineLifecycle.EXIT_CONFIG;
+            return reason.equals(StartRoom.REASON) ? EngineLifecycle.EXIT_FATAL : EngineLifecycle.EXIT_CONFIG;
         }
 
         /** The boot-output line. */
@@ -195,6 +199,13 @@ public final class ArchiveBoot {
                     "reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
             case "LOG_DATA_MISSING" -> "acknowledged log is missing on disk: copy the directory aside as evidence,"
                     + " check the disk, reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
+            case DroppedEntriesStart.NEEDS_REPAIR -> "every snapshot here holds entries the cluster dropped: make this"
+                    + " member again from another one (repair), " + EngineLifecycle.JOURNAL_ASIDE;
+            case DroppedEntriesStart.MARK_UNREADABLE -> "the file that names the entries the cluster dropped cannot be"
+                    + " read, so no snapshot here can be trusted: check the disk, then make this member again from"
+                    + " another one (repair), " + EngineLifecycle.JOURNAL_ASIDE;
+            case StartRoom.REASON -> "make room on this file system; nothing was opened, and the member starts by itself"
+                    + " once there is enough";
             case "ARCHIVE_CHECKSUM_CONFIG" -> "remove the Aeron replay checksum property; replay checksums stay off";
             default -> "not a process-kill tail: copy the directory aside as evidence, restore this member (empty"
                     + " member directory, then rejoin or restore per the member-restore runbook) "
@@ -220,6 +231,9 @@ public final class ArchiveBoot {
         final Path bootIdFile;
         final LongSupplier clock;
         final Seams seams;
+        /** What else starts with this archive, for the room of the start; each may be null. */
+        private Archive.Context secondArchive;
+        private MediaDriver.Context embeddedDriver;
 
         private Options(final File clusterDir, final PeerLogStarts peerLogStarts, final Set<String> continuityProven,
                         final Map<Integer, String> streamKinds, final Path bootIdFile, final LongSupplier clock,
@@ -240,32 +254,54 @@ public final class ArchiveBoot {
 
         /** A member's cluster directory: its recording log names the log recording and the snapshot set. */
         public Options withClusterDir(final File dir) {
-            return new Options(dir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock, seams);
+            return with(new Options(dir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock, seams));
         }
 
         public Options withPeerLogStarts(final PeerLogStarts peers) {
-            return new Options(clusterDir, peers, continuityProven, streamKinds, bootIdFile, clock, seams);
+            return with(new Options(clusterDir, peers, continuityProven, streamKinds, bootIdFile, clock, seams));
         }
 
         /** The journal kinds whose continuity after a cut the engine has shown; a cut on any other one refuses. */
         public Options withContinuityProven(final Set<String> kinds) {
-            return new Options(clusterDir, peerLogStarts, Set.copyOf(kinds), streamKinds, bootIdFile, clock, seams);
+            return with(new Options(clusterDir, peerLogStarts, Set.copyOf(kinds), streamKinds, bootIdFile, clock, seams));
         }
 
         /** Name a stream id the engine configured away from the default. */
         public Options withStreamKind(final int streamId, final String kind) {
             final Map<Integer, String> kinds = new HashMap<>(streamKinds);
             kinds.put(streamId, kind);
-            return new Options(clusterDir, peerLogStarts, continuityProven, Map.copyOf(kinds), bootIdFile, clock,
-                    seams);
+            return with(new Options(clusterDir, peerLogStarts, continuityProven, Map.copyOf(kinds), bootIdFile, clock,
+                    seams));
+        }
+
+        /** A second archive this process launches, prepared before this one: its files need room too. */
+        public Options withSecondArchive(final Archive.Context ctx) {
+            final Options o = with(new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock,
+                    seams));
+            o.secondArchive = ctx;
+            return o;
+        }
+
+        /** The media driver this process launches itself; its directory needs room too. */
+        public Options withEmbeddedDriver(final MediaDriver.Context ctx) {
+            final Options o = with(new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock,
+                    seams));
+            o.embeddedDriver = ctx;
+            return o;
+        }
+
+        private Options with(final Options o) {
+            o.secondArchive = secondArchive;
+            o.embeddedDriver = embeddedDriver;
+            return o;
         }
 
         Options withBootIdFile(final Path file) {
-            return new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, file, clock, seams);
+            return with(new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, file, clock, seams));
         }
 
         Options withSeams(final Seams s) {
-            return new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock, s);
+            return with(new Options(clusterDir, peerLogStarts, continuityProven, streamKinds, bootIdFile, clock, s));
         }
     }
 
@@ -301,6 +337,8 @@ public final class ArchiveBoot {
         boolean flagOff;
         boolean windowStopsAtM;
         boolean inflightOff;
+        /** The free bytes of a directory's file system. */
+        java.util.function.ToLongFunction<File> free = File::getUsableSpace;
     }
 
     /** Thrown by the crash seam. */
@@ -510,7 +548,7 @@ public final class ArchiveBoot {
      * Prepare the archive of {@code ctx} for launch (see the class comment). Call it before any launch of that
      * context, and keep the returned report for the life of the process (it holds the archive lock).
      *
-     * @throws Refused             a named refusal (exit 78); nothing on disk was changed
+     * @throws Refused             a named refusal (exit 78; 1 for too little room); nothing on disk was changed
      * @throws UncheckedIOException an I/O error (exit 1)
      */
     public static TailReport prepare(final Archive.Context ctx, final ArchiveRole role,
@@ -546,7 +584,8 @@ public final class ArchiveBoot {
             final TailReport report = new TailReport(role, dir);
             lock(report, role, dir);
             try {
-                final File markDir = ctx.markFileDir() != null ? ctx.markFileDir() : markFileDirDefault(dir);
+                final File markDir = markDir(ctx, dir);
+                room(ctx, role, options, dir, markDir);
                 probeMarkFile(role, dir, new File(markDir, "archive-mark.dat"), options.clock);
                 final ArchiveBoot boot = new ArchiveBoot(ctx, role, durability, level, metricPrefix,
                         build == null ? BuildInfo.unknown() : build, log, options, dir);
@@ -560,6 +599,33 @@ public final class ArchiveBoot {
             throw r;
         } catch (final IOException e) {
             throw new UncheckedIOException(LOG + " archive=" + role.text() + " dir=" + dir + ": " + e, e);
+        }
+    }
+
+    private static File markDir(final Archive.Context ctx, final File dir) {
+        return ctx.markFileDir() != null ? ctx.markFileDir() : markFileDirDefault(dir);
+    }
+
+    /** Whether the disks have what this start writes ({@link StartRoom}), before Aeron opens any file. */
+    private static void room(final Archive.Context ctx, final ArchiveRole role, final Options options, final File dir,
+                             final File markDir) throws IOException {
+        final StartRoom room = new StartRoom().archive(ctx, dir, markDir);
+        if (options.clusterDir != null) {
+            room.cluster(options.clusterDir.getAbsoluteFile());
+        }
+        final Archive.Context second = options.secondArchive;
+        if (second != null) {
+            final File secondDir = (second.archiveDir() != null ? second.archiveDir()
+                    : new File(second.archiveDirectoryName())).getAbsoluteFile();
+            room.archive(second, secondDir, markDir(second, secondDir));
+        }
+        if (options.embeddedDriver != null) {
+            room.driver(options.embeddedDriver);
+        }
+        final StartRoom.Need need = room.missing(options.seams.free);
+        if (need != null) {
+            throw new Refused(StartRoom.REASON, role, need.dir(), "free=" + need.free() + " needed=" + need.bytes()
+                    + " for=" + need.what().replace(' ', '_'), null);
         }
     }
 
@@ -757,6 +823,19 @@ public final class ArchiveBoot {
         final int effective = hostRestart ? previous.minLevel : level;
         r.effectiveLevel = effective;
         final int ioMax = previous != null ? previous.fileIoMaxLength : ctx.fileIoMaxLength();
+        if (role.member() && options.clusterDir != null) {
+            final String unreadable = DroppedEntriesMark.unreadable(options.clusterDir);
+            if (unreadable != null) {
+                throw refuse(DroppedEntriesStart.MARK_UNREADABLE, unreadable);
+            }
+        }
+        if (role.member() && options.clusterDir != null && catalog != null) {
+            // before anything reads the newest snapshot
+            final String needsRepair = DroppedEntriesStart.apply(options.clusterDir, catalog, log);
+            if (needsRepair != null) {
+                throw refuse(DroppedEntriesStart.NEEDS_REPAIR, needsRepair);
+            }
+        }
 
         {
             if (writeMarker) {

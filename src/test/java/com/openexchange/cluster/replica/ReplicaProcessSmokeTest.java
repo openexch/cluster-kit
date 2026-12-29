@@ -149,7 +149,7 @@ public class ReplicaProcessSmokeTest {
         return true;
     }
 
-    static int freeTcp() throws IOException {
+    public static int freeTcp() throws IOException {
         try (ServerSocket s = new ServerSocket(0)) {
             return s.getLocalPort();
         }
@@ -162,8 +162,9 @@ public class ReplicaProcessSmokeTest {
      * {@code cluster.logPosition()} (the frame end), its image written in {@code onTakeSnapshot}, so the replica's
      * alignment compare sees the member snapshot it would see on a real engine.
      */
-    static final class MirrorService implements ClusteredService {
-        final EnvelopedEngine engine = new EnvelopedEngine(new HashChainEngine());
+    public static final class MirrorService implements ClusteredService {
+        public final HashChainEngine hash = new HashChainEngine();
+        final EnvelopedEngine engine = new EnvelopedEngine(hash);
         private Cluster cluster;
 
         @Override
@@ -363,8 +364,8 @@ public class ReplicaProcessSmokeTest {
     static final int ENVELOPED_IMAGE_LENGTH = com.openexchange.cluster.SnapshotEnvelope.envelopedLength(
             HashChainEngine.IMAGE_LENGTH);
 
-    static class Binding implements ReplicaEngine {
-        final HashChainEngine hash = new HashChainEngine();
+    public static class Binding implements ReplicaEngine {
+        public final HashChainEngine hash = new HashChainEngine();
         final EnvelopedEngine engine = new EnvelopedEngine(hash);
 
         @Override

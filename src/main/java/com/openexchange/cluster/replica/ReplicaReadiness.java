@@ -83,6 +83,7 @@ public final class ReplicaReadiness {
     private volatile boolean rebootstrapping;
     /** Non-null while a re-bootstrap is needed but no shadow above L.stop exists (the follower sets and clears it). */
     private volatile String rebootstrapNotTaken;
+    private volatile String logAhead;
     private volatile long followerTickNs;
     private volatile boolean followerTicked;
     private volatile long housekeepingTickNs;
@@ -178,6 +179,11 @@ public final class ReplicaReadiness {
      */
     public void rebootstrapNotTaken(final String detail) {
         rebootstrapNotTaken = detail;
+    }
+
+    /** This replica's log ends above what the supplier has; null: it does not, as far as is known. */
+    void logAhead(final String detail) {
+        logAhead = detail;
     }
 
     public void followerTick() {
@@ -287,6 +293,10 @@ public final class ReplicaReadiness {
         final String notTaken = rebootstrapNotTaken;
         if (notTaken != null) {
             return notTaken;
+        }
+        final String ahead = logAhead;
+        if (ahead != null && !alive) {
+            return ahead;
         }
         if (!verified) {
             return "unverified continuation"; // the detail names what the trust waits for

@@ -99,7 +99,18 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
     private static final long NEVER = Long.MIN_VALUE;
     private static final long LOOK_TIMEOUT_MS = 2_000;
 
-    private volatile JournalTail.Result journal = new JournalTail.Unknown("not read yet");
+    /** A read of the journal's tail and the writer's recording ({@link WriterRecording#generation}) it was made under. */
+    private record ReadTail(JournalTail.Result result, long generation) {
+    }
+
+    private static final JournalTail.Result NOT_LISTED = new JournalTail.Unknown("this member's own journal writer has no"
+            + " recording in the archive's list, so an older recording can reach numbers this member has not written");
+
+    private volatile ReadTail journal = new ReadTail(new JournalTail.Unknown("not read yet"), 0);
+    /** Null until the engine says which ({@link #journalWriter}): the tail is then not known. */
+    private volatile com.openexchange.cluster.journal.WriterRecording writerRecording;
+    /** The floor asks for the tail and {@link #NOT_LISTED} is the answer. */
+    private volatile boolean tailNotListed;
     private long lastJournalReadNs = NEVER;
     /**
      * What the periodic journal tail reads delivered so far, by recording: a later read replays only what was recorded
@@ -150,6 +161,8 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
     private com.openexchange.cluster.shadow.CrashedWriteSweep sweep;
     private volatile com.openexchange.cluster.shadow.WitnessAlarm witnessAlarm;
     private ShadowFloor.NewestImage peekedKind = ShadowFloor.NewestImage.UNKNOWN;
+    /** From the members table; -1: none. */
+    private volatile int memberId = -1;
     /** This member's id for the attestation and the remote floor; -1: neither is wired. */
     private volatile int remoteFloorMemberId = -1;
     /** {@code host:port} of each member's archive endpoint to its member id (a marker is bound to its source). */
@@ -213,7 +226,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         this.leaderNow = Objects.requireNonNull(leaderNow, "leaderNow");
         this.pullerThreadName = Objects.requireNonNull(pullerThreadName, "pullerThreadName");
         this.clusterDir = Objects.requireNonNull(clusterDir, "clusterDir");
-        this.recordingLog = new com.openexchange.cluster.RecordingLogReader(clusterDir);
+        this.recordingLog = new com.openexchange.cluster.RecordingLogReader(clusterDir, clock);
         this.archiveContext = Objects.requireNonNull(archiveContext, "archiveContext");
         this.clusterId = clusterId;
         this.settings = Objects.requireNonNull(settings, "settings");
@@ -224,7 +237,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         this.genesisId = Objects.requireNonNull(genesisId, "genesisId");
         this.fatalErrors = Objects.requireNonNull(fatalErrors, "fatalErrors");
         this.floor = new ShadowFloor(this::latestSnapshotPosition, this::newestImage,
-                h -> ShadowRestore.skipSafe(h, journal), settings.floorMargin(), settings.anchorRule(),
+                h -> ShadowRestore.skipSafe(h, journalNow()), settings.floorMargin(), settings.anchorRule(),
                 this::logStartPosition, counters);
     }
 
@@ -235,6 +248,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
      *                        member id
      */
     public MemberShadowHousekeeping members(final int memberId, final java.util.Map<String, Integer> memberOfArchive) {
+        this.memberId = memberId;
         this.memberOfArchive = java.util.Map.copyOf(memberOfArchive);
         this.origins = new com.openexchange.cluster.shadow.ShadowOrigins(memberId, memberOfArchive);
         floor.origins(origins);
@@ -362,7 +376,8 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
             final int without = leads ? -1 : pCm < 0 || full ? 0
                     : snapshots.tailSet(floor.witnessedPosition(scan, pCm), false).size();
             final String line = growth.withoutPair(without,
-                    Math.min(without, snapshots.tailSet(pairsExpectedAbove, false).size()));
+                    Math.min(without, snapshots.tailSet(pairsExpectedAbove, false).size()), tailNotListed
+                            ? "a newer image is there and does not count: " + ((JournalTail.Unknown)NOT_LISTED).reason() : null);
             if (line != null) {
                 System.err.println("[SHADOW-FLOOR] CRITICAL: " + line);
             }
@@ -479,6 +494,28 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         return this;
     }
 
+    /**
+     * What this member's own journal writer says of its recording, before the pruner starts; a member that writes no
+     * journal gives {@link com.openexchange.cluster.journal.WriterRecording#withoutWriter}. Without it the journal's tail
+     * is never known, and an image above the newest snapshot frees no log.
+     */
+    public MemberShadowHousekeeping journalWriter(final com.openexchange.cluster.journal.WriterRecording recording) {
+        this.writerRecording = Objects.requireNonNull(recording, "recording");
+        return this;
+    }
+
+    private long writerGeneration() {
+        final com.openexchange.cluster.journal.WriterRecording w = writerRecording;
+        return w == null ? 0 : w.generation();
+    }
+
+    /** The last read of the tail while it still counts: the writer's recording is listed and the one it was made under. */
+    private JournalTail.Result journalNow() {
+        final ReadTail read = journal;
+        final long now = writerGeneration();
+        return now > 0 && now == read.generation() ? read.result() : NOT_LISTED;
+    }
+
     private com.openexchange.cluster.journal.TailReadBudget tailReadBudget() {
         com.openexchange.cluster.journal.TailReadBudget b = tailReadBudget;
         if (b == null) {
@@ -577,8 +614,33 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
                 + pullSettings.periodMs() + " kinds=" + pullSettings.kinds() + " genesisId=" + genesisId.getAsLong());
     }
 
+    /** What this member's recording log and mark say about dropped entries, read again for each scan. */
+    private com.openexchange.cluster.shadow.DroppedState droppedEntries() {
+        final com.openexchange.cluster.KnownTerms terms = com.openexchange.cluster.KnownTerms.read(clusterDir,
+                recordingLog);
+        return (term, position) -> terms.passed(term, position) != null;
+    }
+
+    /**
+     * The start from an image of one producer ends being unproven with what this member's archive holds now. An image
+     * with entries that are not in the cluster's log is not in {@code scan} and proves nothing.
+     */
+    private void proveStart(final ShadowCatalog.Scan scan) {
+        final UnprovenStart start = snapshotModeCounters.unprovenStart();
+        if (start == null || scan == null || !scan.known()) {
+            return;
+        }
+        final String proof = start.proof(scan, memberId);
+        if (proof != null) {
+            snapshotModeCounters.unprovenStart(null);
+            System.out.println("[shadow restore] the start from the image at P_s=" + start.position() + " is proven: "
+                    + proof);
+        }
+    }
+
     /** After every catalog poll: arm the writer once, sweep this producer's crashed writes, the witness alarm. */
     private void afterScan(final ShadowCatalog.Scan scan) {
+        proveStart(scan);
         final ProducerWiring w = producerWiring;
         if (w == null || scan == null || !scan.known()) {
             return;
@@ -729,7 +791,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         final long timeoutNs = TimeUnit.MILLISECONDS.toNanos(settings.loadTimeoutMs());
         final ShadowCatalog catalog = new ShadowCatalog(archive.context().aeron(), archive,
                 engine.engineId(), clusterId, genesis, verdicts, ShadowCatalog.DEFAULT_LIST_BATCH,
-                clock, timeoutNs, shadowCounters);
+                clock, timeoutNs, shadowCounters).dropped(this::droppedEntries);
         try {
             retention = new ShadowRetention(catalog, floor, settings.retainN(), counters)
                     .returningMember(this::logStartPosition, this::termBases);
@@ -764,7 +826,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
                         memberOfArchive, pullSettings.responseEndpoint() != null ? pullSettings.responseEndpoint().udpChannel()
                                 : "aeron:udp?endpoint=" + responseHost + ":0",
                         peerCredentials, pullSettings.periodMs(), settings.leaderRemoteMaxAgeMs(), settings.leaderRemoteHolders(),
-                        clock, counters);
+                        clock, counters).dropped(this::droppedEntries);
                 floor.leaderRemote(leaderNow, remoteFloor);
                 System.out.println("[SHADOW-FLOOR] leader remote floor armed: member=" + memberId + " sources="
                         + pullSettings.sources() + " members=" + new java.util.TreeMap<>(memberOfArchive)
@@ -793,9 +855,12 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
      * then at most once per {@code SHADOW_SCAN_PERIOD_MS} (one replay session per journal recording whose end moved
      * since the last read, of the bytes recorded since; the first read of a recording replays up to one term).
      * Otherwise the floor answers before any {@code skipSafe} (FULL
-     * -> P_cm, no shadow above P_cm -> the table never asks), and nothing is replayed. A stale tail is a lower bound
-     * of the durable seq (it only grows), so it can refuse a safe SKIP candidate for one period, never accept an
-     * unsafe one.
+     * -> P_cm, no shadow above P_cm -> the table never asks), and nothing is replayed.
+     *
+     * <p>A stale tail is a lower bound of the durable seq only under one recording of this member's writer: there the
+     * number only grows. A member that lost the end of its log goes on at a lower number, and until its new recording is
+     * listed the old one's number counts, which is too high. So the tail is not known while the writer's recording is not
+     * listed, and an answer counts only for the recording it was read under ({@link #journalNow}).</p>
      */
     private void refreshJournal() {
         final ShadowCatalog.Scan scan = housekeeping == null ? null : housekeeping.scan();
@@ -808,10 +873,20 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         }
         if (scan == null || !needsJournalTail(kind, pCm, scan.verified())) {
             snapshotModeCounters.increment(SnapshotModeCounters.C.JOURNAL_TAIL_READS_SKIPPED_TOTAL);
+            tailNotListed = false;
             return;
         }
+        final long generation = writerGeneration();
+        if (generation <= 0) {
+            if (!tailNotListed) {
+                tailNotListed = true;
+                ShadowRestore.publishJournalTail(NOT_LISTED, snapshotModeCounters);
+            }
+            return;
+        }
+        tailNotListed = false;
         final long nowNs = clock.nanoTime();
-        if (lastJournalReadNs != NEVER
+        if (lastJournalReadNs != NEVER && journal.generation() == generation
                 && nowNs - lastJournalReadNs < TimeUnit.MILLISECONDS.toNanos(settings.scanPeriodMs())) {
             return;
         }
@@ -822,7 +897,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
                 tailReadBudget()).read(TimeUnit.MILLISECONDS.toNanos(settings.loadTimeoutMs()));
         snapshotModeCounters.set(SnapshotModeCounters.C.JOURNAL_TAIL_READ_MS,
                 TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - t0));
-        journal = r;
+        journal = new ReadTail(r, generation); // the one before the read: a change since then makes it count for nothing
         ShadowRestore.publishJournalTail(r, snapshotModeCounters);
     }
 
@@ -922,6 +997,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
 
     private ShadowFloor.NewestImage readNewestImage() {
         long newest = -1;
+        long term = -1;
         long serviceRecordingId = -1;
         final RecordingLog log = recordingLog.read();
         for (final RecordingLog.Entry e : log.entries()) {
@@ -930,6 +1006,7 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
             }
             if (e.logPosition > newest) {
                 newest = e.logPosition;
+                term = e.leadershipTermId;
                 serviceRecordingId = -1;
             }
             if (e.logPosition == newest && e.serviceId != ConsensusModule.Configuration.SERVICE_ID) {
@@ -938,6 +1015,11 @@ public final class MemberShadowHousekeeping implements com.openexchange.cluster.
         }
         if (serviceRecordingId < 0) {
             return unreadable("no service snapshot entry at P_cm=" + newest);
+        }
+        if (droppedEntries().dropped(term, newest)) {
+            refusedOnce("[SHADOW-FLOOR] CRITICAL: the snapshot at P_cm=" + newest + " holds entries the cluster"
+                    + " dropped, the next start needs an older one and the log above it: purge nothing");
+            return ShadowFloor.NewestImage.UNKNOWN;
         }
         if (serviceRecordingId == peekedRecordingId) {
             return peekedKind;

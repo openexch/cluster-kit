@@ -512,4 +512,42 @@ public class ShadowReplayReadTest {
                     + subscriptions);
         }
     }
+
+    /** A member that stops closes its client under the thread that reads: that thread must not wait for its deadline. */
+    @Test(timeout = 60_000)
+    public void aReplayBeingOpenedEndsWhenItsClientIsClosed() throws Exception {
+        try (ShadowRig rig = new ShadowRig(); RecordedLogFixture other = new RecordedLogFixture()) {
+            final ShadowWriter.WriteResult r = ShadowRig.writeOk(rig.writer(R3), image(1_000, 1), ShadowKind.CADENCE,
+                    cursor(10_000L));
+            final io.aeron.Aeron reader = io.aeron.Aeron.connect(new io.aeron.Aeron.Context()
+                    .aeronDirectoryName(other.aeronDirectoryName())); // another driver: no image comes
+            final Thread closer = new Thread(() -> {
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(500));
+                reader.close();
+            });
+            final ShadowReplay replay = new ShadowReplay(reader, rig.archive(), ShadowRig.CLOCK, true,
+                    new ShadowReplay.Observer() {
+                        @Override
+                        public void onReplayOpen(final long recordingId, final long from, final long length) {
+                        }
+
+                        @Override
+                        public void beforeSubscribe(final long replaySessionId) {
+                            closer.start();
+                        }
+                    });
+            final long t0 = System.nanoTime();
+            try {
+                replay.readAll(r.recordingId(), 0, r.bytes(), (b, o, l, h) -> { }, t0 + TimeUnit.SECONDS.toNanos(20));
+                fail("nothing could be read");
+            } catch (final RuntimeException ended) {
+                final long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                assertTrue("ended after " + ms + " ms by " + ended, ms < 5_000);
+                assertTrue(ended.toString(), ended.getMessage().contains("the client was closed"));
+            } finally {
+                closer.join();
+                reader.close();
+            }
+        }
+    }
 }

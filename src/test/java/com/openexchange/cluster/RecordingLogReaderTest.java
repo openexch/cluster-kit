@@ -23,7 +23,8 @@ public class RecordingLogReaderTest {
 
     private final File dir = Files.createTempDirectory("recording-log-reader-").toFile();
     private final File file = new File(dir, RecordingLog.RECORDING_LOG_FILE_NAME);
-    private final RecordingLogReader reader = new RecordingLogReader(dir);
+    private long nowNs;
+    private final RecordingLogReader reader = new RecordingLogReader(dir, () -> nowNs);
 
     public RecordingLogReaderTest() throws IOException {
         try (RecordingLog log = new RecordingLog(dir, true)) {
@@ -43,8 +44,11 @@ public class RecordingLogReaderTest {
         log.appendSnapshot(9, 0, 0, position, 0, 0);
     }
 
-    private void age(final long ms) throws IOException {
-        Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(System.currentTimeMillis() - ms));
+    /** The file has had the same time for so long that the time alone answers. */
+    private void settle() {
+        assertEquals(2_000, newest());
+        nowNs += RecordingLogReader.SETTLED_NS + 1;
+        assertEquals(2_000, newest());
     }
 
     private long newest() {
@@ -54,14 +58,27 @@ public class RecordingLogReaderTest {
     /** What a replica does in an hour of looks: one parse, and no direct buffer for each look. */
     @Test
     public void thousandsOfLooksTakeOneParse() throws Exception {
-        age(60_000);
-        assertEquals(2_000, newest());
+        settle();
         final long before = directBuffers();
         for (int i = 0; i < 10_000; i++) {
             assertEquals(2_000, newest());
         }
         assertEquals(1, reader.parses());
         assertTrue("direct buffers taken: " + (directBuffers() - before), directBuffers() - before < 100);
+    }
+
+    /** Right after a change the time says nothing yet: the bytes are compared, and not parsed again. */
+    @Test
+    public void looksRightAfterAChangeTakeOneParse() {
+        for (int i = 0; i < 100; i++) {
+            assertEquals(2_000, newest());
+        }
+        assertEquals(1, reader.parses());
+        try (RecordingLog log = new RecordingLog(dir, false)) {
+            assertTrue(log.invalidateLatestSnapshot());
+        }
+        assertEquals(1_000, newest());
+        assertEquals(2, reader.parses());
     }
 
     private static long directBuffers() {
@@ -84,9 +101,8 @@ public class RecordingLogReaderTest {
     }
 
     @Test
-    public void aLaterChangeIsSeen() throws Exception {
-        age(60_000);
-        assertEquals(2_000, newest());
+    public void aLaterChangeIsSeen() {
+        settle();
         try (RecordingLog log = new RecordingLog(dir, false)) {
             assertTrue(log.invalidateLatestSnapshot());
         }
@@ -99,10 +115,21 @@ public class RecordingLogReaderTest {
 
     @Test
     public void aMissingFileIsNotTheOldAnswer() throws Exception {
-        age(60_000);
-        assertEquals(2_000, newest());
+        settle();
         Files.delete(file.toPath());
         assertFalse(reader.exists());
         assertThrows(RuntimeException.class, reader::read);
+    }
+
+    /** For somebody who asks at every look: the reader he keeps answers, and no direct buffer is taken. */
+    @Test
+    public void theTermsAreReadThroughTheReaderOfTheCaller() throws Exception {
+        settle();
+        final long before = directBuffers();
+        for (int i = 0; i < 1_000; i++) {
+            assertTrue(KnownTerms.read(dir, reader).any());
+        }
+        assertEquals(1, reader.parses());
+        assertTrue("direct buffers taken: " + (directBuffers() - before), directBuffers() - before < 100);
     }
 }

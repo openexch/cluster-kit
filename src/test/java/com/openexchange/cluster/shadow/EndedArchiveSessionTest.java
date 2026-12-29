@@ -72,7 +72,10 @@ public class EndedArchiveSessionTest {
         }
     }
 
-    /** The member's wakes are two seconds apart: every session of its own has ended at every wake. */
+    /**
+     * The member's wakes are four seconds apart: every session of its own has ended at every wake. That takes
+     * half a term of lines and the connect timeout; with a line every 2 ms instead of every one, two seconds were too few.
+     */
     @Test(timeout = 180_000)
     public void aMemberPurgesAndWritesImagesAllTheSame() throws Exception {
         final BlockingQueue<ShadowWriter.WriteResult> written = new ArrayBlockingQueue<>(10);
@@ -83,7 +86,7 @@ public class EndedArchiveSessionTest {
             final SnapshotLogPruner p = new SnapshotLogPruner(rig.clusterDir, context(rig),
                     0, () -> true).wake(() -> true).onWake(hk);
             PrunerSeams.retentionFloorGivenUp(p);
-            PrunerSeams.paces(p, 2_000, 2_000).start();
+            PrunerSeams.paces(p, 4_000, 4_000).start();
             try {
                 await(() -> ArmedWriter.isArmed(hk) && polls(rig) >= 2);
                 // a loaded host writes the lines more slowly, so go on until enough sessions have ended

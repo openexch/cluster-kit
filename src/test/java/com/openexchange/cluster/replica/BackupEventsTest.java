@@ -65,6 +65,32 @@ public class BackupEventsTest {
         assertEquals(4, e.replayBelowStart());
         assertEquals(false, BackupEvents.isReplayBelowStart("Live log replay failed: ERROR"));
     }
+
+    private static ClusterException refused(final String why) {
+        return new ClusterException("Live log replay failed (replaySessionId=-1): errorMessage=" + why
+                + ", errorCode=INVALID_POSITION");
+    }
+
+    /** Only "no entry begins there" counts towards a new copy of the log; a shorter log of the supplier is shown. */
+    @Test
+    public void aReplicaAheadOfItsSupplierIsToldFromOneWithAnotherLog() {
+        final BackupEvents e = new BackupEvents(SystemNanoClock.INSTANCE);
+        final String ahead = "requested replay start position=1024 must be less than the limit position=";
+        for (int i = 0; i < 10; i++) {
+            e.onPossibleFailure(refused(ahead + "960 for recording 0"));
+            e.onPossibleFailure(refused(ahead + "1024 for recording 0")); // level with a recording that was stopped
+        }
+        assertEquals(20, e.replayAboveLimitConsecutive());
+        assertEquals(0, e.replayNoFrameConsecutive());
+        e.onPossibleFailure(refused("replayPosition=1024 does not point to a valid frame"));
+        e.onPossibleFailure(refused("replayPosition=1024 does not point to a valid frame"));
+        assertEquals(2, e.replayNoFrameConsecutive());
+        e.onPossibleFailure(refused(ahead + "960 for recording 0"));
+        assertEquals("the supplier's log does not reach there after all", 0, e.replayNoFrameConsecutive());
+        e.onLiveLogProgress(0, 1, 2048);
+        assertEquals(0, e.replayAboveLimitConsecutive());
+    }
+
     /** The feed hears a newly named member snapshot once, a retrieved set, and every reset. */
     @Test
     public void namedRetrievedAndResetsReachTheActivityFeed() {

@@ -196,6 +196,72 @@ public class ShadowWriterThreadTest {
         }
     }
 
+    /** A digest alone writes nothing; one that cannot be computed stops neither the thread nor a write. */
+    @Test
+    public void aDigestIsAnAnswerBesideTheWrites() throws Exception {
+        try (ShadowRig rig = new ShadowRig()) {
+            final BlockingQueue<Done> done = new ArrayBlockingQueue<>(4);
+            final BlockingQueue<String> digests = new ArrayBlockingQueue<>(4);
+            final ShadowWriterThread.DigestListener told = (r, digest, failure, written) ->
+                    digests.add((digest != null) + " " + (failure != null) + " " + (written == null ? "none"
+                            : written.reason()));
+            final ShadowWriterThread t = new ShadowWriterThread(rig.writer(R3),
+                    (req, res) -> done.add(new Done(req, res, Thread.currentThread())), errors::add, rig.counters);
+            try {
+                assertTrue(t.offer(ShadowWriterThread.Request.of(image(100, 1), ENGINE, ShadowKind.ALIGNED,
+                        cursor(4096), ID), false, told));
+                assertEquals("true false none", digests.poll(10, TimeUnit.SECONDS));
+                assertTrue(await(t::isIdle, 5_000));
+                assertEquals("the write listener is not called", 0, done.size());
+                final ShadowIdentitySource noGenesis = new ShadowRig.Id(0, true, 41, 7);
+                assertTrue(t.offer(ShadowWriterThread.Request.of(image(100, 1), ENGINE, ShadowKind.ALIGNED,
+                        cursor(4096), noGenesis), false, told));
+                assertEquals("false true none", digests.poll(10, TimeUnit.SECONDS));
+                assertTrue(await(t::isIdle, 5_000));
+                assertTrue(t.offer(ShadowWriterThread.Request.of(image(100, 1), ENGINE, ShadowKind.ALIGNED,
+                        cursor(4096), ID), true, (r, digest, failure, written) -> {
+                            told.onDigest(r, digest, failure, written);
+                            throw new IllegalStateException("listener bug");
+                        }));
+                assertEquals("true false " + ShadowWriter.Reason.OK, digests.poll(10, TimeUnit.SECONDS));
+                assertTrue(done.poll(10, TimeUnit.SECONDS).result().ok());
+                assertTrue(await(t::isIdle, 5_000));
+                assertTrue("the thread lives on", t.isRunning());
+                assertTrue(errors.isEmpty());
+            } finally {
+                assertTrue(t.close(5_000));
+            }
+        }
+    }
+
+    /** An abort while the digest is still computed holds for the write behind it, and for no later one. */
+    @Test
+    public void anAbortBeforeTheWriteStartedKeepsItUnwritten() throws Exception {
+        try (ShadowRig rig = new ShadowRig()) {
+            final BlockingQueue<Done> done = new ArrayBlockingQueue<>(4);
+            final BlockingQueue<String> digests = new ArrayBlockingQueue<>(4);
+            final ShadowWriterThread t = new ShadowWriterThread(rig.writer(R3),
+                    (req, res) -> done.add(new Done(req, res, Thread.currentThread())), errors::add, rig.counters);
+            try {
+                t.abort(); // nothing is held: no effect on what comes
+                // an image large enough that its digest is still being computed when the abort comes
+                assertTrue(t.offer(ShadowWriterThread.Request.of(image(64 << 20, 1), ENGINE, ShadowKind.ALIGNED,
+                        cursor(4096), ID), true, (r, digest, failure, written) ->
+                                digests.add((digest != null) + " " + written.reason())));
+                t.abort();
+                assertEquals("true " + ShadowWriter.Reason.ABORTED, digests.poll(30, TimeUnit.SECONDS));
+                assertEquals(ShadowWriter.Reason.ABORTED, done.poll(10, TimeUnit.SECONDS).result().reason());
+                assertTrue(await(t::isIdle, 5_000));
+                assertEquals("no recording was begun", 0, rig.catalog().scan().all().size());
+                assertTrue(t.offer(ShadowWriterThread.Request.of(image(100, 1), ENGINE, ShadowKind.ALIGNED, cursor(4096),
+                        ID)));
+                assertTrue(done.poll(10, TimeUnit.SECONDS).result().ok());
+            } finally {
+                assertTrue(t.close(5_000));
+            }
+        }
+    }
+
     @Test
     public void requestsFreezeTheIdentityAtOfferTime() {
         final ShadowRig.Id live = new ShadowRig.Id(9, true, 3, 4);

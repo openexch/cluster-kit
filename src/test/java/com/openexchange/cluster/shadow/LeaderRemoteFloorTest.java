@@ -44,7 +44,7 @@ public class LeaderRemoteFloorTest {
     private static final long MAX_AGE_MS = 60_000;
 
     private static FloorAttestation att(final int member, final long anchor, final int witnesses, final long margin) {
-        return new FloorAttestation(ENGINE, 0, GENESIS, member, anchor, witnesses, margin, 1);
+        return new FloorAttestation(ENGINE, 0, GENESIS, member, anchor, witnesses, margin, 3, margin < 0 ? -1 : 3, 1);
     }
 
     private static RemoteFloor.Result eval(final ShadowFloor.Margin margin, final ShadowFloor.AnchorRule rule,
@@ -132,8 +132,8 @@ public class LeaderRemoteFloorTest {
     @Test
     public void foreignMarkersNeverCount() {
         final String named = "a foreign attestation moved the leader's floor";
-        final FloorAttestation otherGenesis = new FloorAttestation(ENGINE, 0, GENESIS + 1, 1, P_CM, 2, P_2, 1);
-        final FloorAttestation otherCluster = new FloorAttestation(ENGINE, 7, GENESIS, 1, P_CM, 2, P_2, 1);
+        final FloorAttestation otherGenesis = new FloorAttestation(ENGINE, 0, GENESIS + 1, 1, P_CM, 2, P_2, 3, 3, 1);
+        final FloorAttestation otherCluster = new FloorAttestation(ENGINE, 7, GENESIS, 1, P_CM, 2, P_2, 3, 3, 1);
         final FloorAttestation self = att(LEADER_ID, P_CM, 2, P_2);
         for (final FloorAttestation a : List.of(otherGenesis, otherCluster, self)) {
             assertNoFloor(named, eval(Set.of(), a));
@@ -144,15 +144,15 @@ public class LeaderRemoteFloorTest {
 
     @Test
     public void markerAliasRoundTripAndRefusals() {
-        final FloorAttestation a = new FloorAttestation(ENGINE, 3, GENESIS, 2, 22_846_528L, 2, 11_000_000L, 9);
+        final FloorAttestation a = new FloorAttestation(ENGINE, 3, GENESIS, 2, 22_846_528L, 2, 11_000_000L, 7, 6, 9);
         assertEquals(a, FloorAttestation.tryParse(a.channel()));
-        final FloorAttestation none = new FloorAttestation(ENGINE, 0, GENESIS, 0, 0, 1, -1, 1);
+        final FloorAttestation none = new FloorAttestation(ENGINE, 0, GENESIS, 0, 0, 1, -1, 0, -1, 1);
         assertEquals(none, FloorAttestation.tryParse(none.channel()));
         assertTrue(a.channel(), a.channel().contains(FloorAttestation.prefix(ENGINE)));
         final String ok = a.format();
         for (final String bad : new String[] {
             ok.replace(".w2.", ".w0."), ok.replace(".w2.", ".w02."), ok.replace(".w2.", ".w-2."),
-            ok.replace(".w2.", "."), ok + ".x1", ok.replace(".a22846528.", ".a1."), ok.replace(".g", ".g0"),
+            ok.replace(".w2.", "."), ok.replace(".t7.", "."), ok.replace(".u7.", ".u0."), ok + ".x1", ok.replace(".a22846528.", ".a1."), ok.replace(".g", ".g0"),
             ok.replace("oxf.v1.", "oxs.v1."), ok.replace(".s9", ".s0"), ok.replace(".m2.", ".m."),
             ok.replace(".a22846528.", ".a99999999999999999999999.")}) {
             assertNull(bad, FloorAttestation.tryParse("aeron:ipc?term-length=64k|alias=" + bad));
@@ -321,7 +321,7 @@ public class LeaderRemoteFloorTest {
             // the second producer arrives later: the follower attests, the leader's next listing sees it
             f.rig.shadow(P_CM, SAFE_SEQ, image, F1, ShadowKind.ALIGNED);
             attestor.observe(f.verifiedScan());
-            assertEquals(List.of(new FloorAttestation(ENGINE, 0, GENESIS, FOLLOWER_ID, P_CM, 2, P_2, 1)), f.markers());
+            assertEquals(List.of(new FloorAttestation(ENGINE, 0, GENESIS, FOLLOWER_ID, P_CM, 2, P_2, 3, 3, 1)), f.markers());
             assertEquals(P_CM, f.rig.hk.get(ShadowHousekeeping.Counter.ATTESTED_ANCHOR_POSITION));
             l.awaitView();
             final long start = l.pass();
@@ -366,7 +366,7 @@ public class LeaderRemoteFloorTest {
             assertEquals(1, f.markers().size());
             l.wire(f, ShadowFloor.AnchorRule.TWO_PRODUCERS, Set.of());
             l.awaitView();
-            assertEquals(List.of(new FloorAttestation(ENGINE, 0, GENESIS, FOLLOWER_ID, P_CM, 2, P_2, 1)),
+            assertEquals(List.of(new FloorAttestation(ENGINE, 0, GENESIS, FOLLOWER_ID, P_CM, 2, P_2, 3, 3, 1)),
                     l.remote.view());
         }
         try (Follower f = new Follower(FOLLOWER_ID, true); Leader l = new Leader()) {
@@ -521,7 +521,7 @@ public class LeaderRemoteFloorTest {
     @Test
     public void anotherEnginesMarkerNeverCounts() throws Exception {
         final String named = "a foreign attestation moved the leader's floor";
-        final FloorAttestation core = new FloorAttestation(ShadowHeader.ENGINE_CORE, 0, GENESIS, 1, P_CM, 2, P_2, 1);
+        final FloorAttestation core = new FloorAttestation(ShadowHeader.ENGINE_CORE, 0, GENESIS, 1, P_CM, 2, P_2, 3, 3, 1);
         assertNoFloor(named, eval(Set.of(), core));
         nc("REMOTE_FLOOR_FOREIGN_ACCEPTED engine", named, () -> assertNoFloor(named,
                 eval(Set.of(NegativeControl.REMOTE_FLOOR_FOREIGN_ACCEPTED), core)));

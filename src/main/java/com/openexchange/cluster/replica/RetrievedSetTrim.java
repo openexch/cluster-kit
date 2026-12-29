@@ -49,9 +49,13 @@ public final class RetrievedSetTrim {
         this.keep = keep;
     }
 
+    private static com.openexchange.cluster.RecordingLogReader oneLook(final File clusterDir) {
+        return new com.openexchange.cluster.RecordingLogReader(clusterDir, () -> 0);
+    }
+
     /** The valid SNAPSHOT entries of the backup RecordingLog, newest position first (read side, as {@code ArchiveHousekeeping.purgeBelow} reads them). */
     static TreeMap<Long, List<RecordingLog.Entry>> sets(final File clusterDir) {
-        return sets(new com.openexchange.cluster.RecordingLogReader(clusterDir));
+        return sets(oneLook(clusterDir));
     }
 
     static TreeMap<Long, List<RecordingLog.Entry>> sets(final com.openexchange.cluster.RecordingLogReader reader) {
@@ -71,7 +75,7 @@ public final class RetrievedSetTrim {
      * @param purge false for the SET_TRIM_OFF control: measure, purge nothing
      */
     public Pass apply(final File clusterDir, final AeronArchive archive, final boolean purge) {
-        return apply(new com.openexchange.cluster.RecordingLogReader(clusterDir), archive, purge, Set.of());
+        return apply(oneLook(clusterDir), archive, purge, Set.of());
     }
 
     /**

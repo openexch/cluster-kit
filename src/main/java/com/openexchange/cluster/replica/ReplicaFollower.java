@@ -6,6 +6,9 @@ import com.openexchange.cluster.log.ClusterLogReader;
 import com.openexchange.cluster.log.FrameKind;
 import com.openexchange.cluster.log.LogCursor;
 import com.openexchange.cluster.log.ReplayContainer;
+import com.openexchange.cluster.DroppedEntries;
+import com.openexchange.cluster.KnownTerms;
+import com.openexchange.cluster.RecordingLogReader;
 import com.openexchange.cluster.shadow.LogicalShadow;
 import com.openexchange.cluster.shadow.ProducerKind;
 import com.openexchange.cluster.shadow.ShadowCatalog;
@@ -170,6 +173,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private final ShadowCounters shadowCounters;
     private final ShadowVerdicts verdicts;
     private final NanoClock clock;
+    /** The recording log the backup writes, for the terms it knows. */
+    private final RecordingLogReader backupLog;
     private final IdleStrategy idle;
     private final Halt halt;
     private final ReplicaTermIndex termIndex = new ReplicaTermIndex();
@@ -199,8 +204,13 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
     private volatile long appliedClusterTime = -1;
     /** The genesis of the local usable shadows at bootstrap (the geneses rule leaves at most one), 0 when there are none. */
     private volatile long localShadowGenesis;
+    private static final long DROPPED_LOOK_NS = TimeUnit.MILLISECONDS.toNanos(50);
     /** The moved-aside dir name a decided re-bootstrap asks the process close for, null when none. */
     private volatile String rebootstrapDir;
+    /** Finds that this replica applied entries that are not in the cluster's log; follower thread, null before it follows. */
+    private volatile DroppedEntries dropped;
+    private long nextDroppedLookNs;
+    private long saidAhead;
     private volatile long rebootstrapTotal;
     /** The replay-below-start count in a row at which the next re-bootstrap attempt is due. */
     private long nextRebootstrapAt;
@@ -276,6 +286,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
         this.shadowCounters = Objects.requireNonNull(shadowCounters, "shadowCounters");
         this.verdicts = Objects.requireNonNull(verdicts, "verdicts");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.backupLog = new RecordingLogReader(cfg.clusterDir(), clock);
         this.idle = Objects.requireNonNull(idle, "idle");
         this.halt = Objects.requireNonNull(halt, "halt");
         this.mapFailures = Objects.requireNonNull(mapFailures, "mapFailures");
@@ -531,6 +542,10 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
         // restore from a local shadow
         final List<LogicalShadow> candidates = new ArrayList<>(scan.usable());
+        if (!candidates.isEmpty()) {
+            awaitTerms();
+        }
+        candidates.removeIf(this::ofDroppedEntries);
         candidates.sort(Comparator.comparingLong(LogicalShadow::logPosition).reversed());
         final ShadowImageLoader loader = new ShadowImageLoader(aeron, archive, verdicts, clock, loadTimeoutNs,
                 shadowCounters);
@@ -596,6 +611,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 if (r.kind() == ShadowPuller.Report.Kind.VERIFIED) {
                     final ShadowCatalog.Scan again = bootCatalog.verifyAllComplete();
                     final List<LogicalShadow> pulled = new ArrayList<>(again.usable());
+                    pulled.removeIf(this::ofDroppedEntries);
                     pulled.sort(Comparator.comparingLong(LogicalShadow::logPosition).reversed());
                     for (final LogicalShadow s : pulled) {
                         if (s.conflict() || s.logPosition() < start) {
@@ -706,6 +722,9 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             if (!ShadowIdentity.accepted(outcome, ShadowIdentity.Policy.BOOTSTRAP_ADOPT)) {
                 System.out.println("[REPLICA] bootstrap: rec=" + e.recordingId() + " P=" + h.logPosition()
                         + " refused by identity: " + outcome);
+                continue;
+            }
+            if (ofDroppedEntries(h)) {
                 continue;
             }
             if (h.payloadLength() <= 0 || h.payloadLength() > ShadowHeader.MAX_PAYLOAD_LENGTH) {
@@ -863,7 +882,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                     }
                 }, cfg.faults, cfg.off);
         policy.startAt(container.cursor());
-        policy.fencedProbe(() -> fence.reason() != null); // a fence on any thread stops every hand-off
+        policy.fencedProbe(this::stopped); // a fence on any thread stops every hand-off
         final ReplicaActivity a = activity;
         if (a != null) {
             policy.activity(a);
@@ -901,7 +920,7 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 ReplicaContexts.writerIdle(cfg));
         writer.reconnect(() -> AeronArchive.connect(writerArchiveContext.clone().aeron(aeron).ownsAeronClient(false)));
         writerThread = new ShadowWriterThread(writer, policy, this::onWriterError, shadowCounters);
-        writerThread.fenceLatch(() -> fence.reason() != null); // read by the writer thread before each write starts
+        writerThread.fenceLatch(this::stopped); // read by the writer thread before each write starts
         policy.attachWriter(ShadowTriggerPolicy.port(writerThread));
         readiness.restored(path);
         bootstrapDone = true;
@@ -947,15 +966,33 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 + " (restore path " + readiness.restorePath() + ")");
         sampledApplied = first;
         sampledAtNs = clock.nanoTime();
+        final DroppedEntries guard = new DroppedEntries(cfg.clusterDir(), clock, f -> { }, System.err::println);
+        dropped = guard;
+        try {
+            guard.startedAt(container.cursor().leadershipTermId(), first);
+        } catch (final DroppedEntries.Stop stop) {
+            holdsDropped(guard.finding());
+            return;
+        }
         idle.reset();
         while (running && fence.reason() == null) {
+            if (guard.finding() != null || clock.nanoTime() - nextDroppedLookNs >= 0) {
+                nextDroppedLookNs = clock.nanoTime() + DROPPED_LOOK_NS;
+                try {
+                    guard.check();
+                } catch (final DroppedEntries.Stop stop) {
+                    holdsDropped(guard.finding());
+                    return;
+                }
+            }
             logView.beginPass();
             readiness.followerTick();
             readArchiveSession();
             int work = 0;
             clearNotTakenWhenTheStreakEnded();
+            sayWhenAhead();
             if (image == null && subscription == null) {
-                if (!recordedHolds.active() && maybeRebootstrap()) {
+                if (!recordedHolds.active() && (logIsNotTheClusters() || maybeRebootstrap())) {
                     return;
                 }
                 work += tryAttach();
@@ -973,6 +1010,9 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                 final int fragments;
                 try {
                     fragments = reader.poll(image, Long.MAX_VALUE);
+                } catch (final DroppedEntries.Stop stop) {
+                    holdsDropped(guard.finding());
+                    return;
                 } catch (final RuntimeException | Error failed) {
                     if (cfg.off.contains(ReplicaNegativeControl.FENCE_OFF)) {
                         System.err.println("[REPLICA] NC FENCE_OFF: apply failure swallowed at "
@@ -997,9 +1037,17 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                     final LogCursor at = container.cursor();
                     applied = at.logPosition();
                     appliedClusterTime = at.clusterTime();
+                    guard.applied(applied);
                     armGenesisIfAdopted();
                     policy.observeFrames(at);
                     if (policy.hasPending()) {
+                        nextDroppedLookNs = clock.nanoTime(); // before the image of this state is handed over
+                        try {
+                            guard.check();
+                        } catch (final DroppedEntries.Stop stop) {
+                            holdsDropped(guard.finding());
+                            return;
+                        }
                         policy.producePending();
                         if (fence.reason() != null) {
                             return;
@@ -1023,6 +1071,118 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
             status();
             idle.idle(work);
         }
+    }
+
+    /** The backup files the leader's last term right after it began to record; what comes later the guard finds. */
+    private void awaitTerms() {
+        final long deadlineNs = clock.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (running && !KnownTerms.read(cfg.clusterDir(), backupLog).any() && clock.nanoTime() - deadlineNs < 0) {
+            readiness.followerTick();
+            sleepQuietly(20);
+        }
+    }
+
+    private boolean ofDroppedEntries(final LogicalShadow s) {
+        return s.copies().stream().allMatch(e -> ofDroppedEntries(e.header()));
+    }
+
+    /** Whether a later term, known from the leader or marked by this replica before, begins below the shadow. */
+    private boolean ofDroppedEntries(final ShadowHeader h) {
+        for (final KnownTerms terms : List.of(KnownTerms.read(cfg.clusterDir(), backupLog), KnownTerms.marked(cfg.baseDir))) {
+            final KnownTerms.Bound bound = terms.passed(h.leadershipTermId(), h.logPosition());
+            if (bound != null) {
+                System.out.println("[REPLICA] bootstrap: shadow at " + h.logPosition() + " refused: it holds dropped"
+                        + " entries of term " + h.leadershipTermId() + ", term " + bound.laterTerm() + " begins at "
+                        + bound.base());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Fenced, or it holds dropped entries: no image is written or handed over. */
+    private boolean stopped() {
+        final DroppedEntries guard = dropped;
+        return fence.reason() != null || guard != null && guard.finding() != null;
+    }
+
+    /**
+     * This replica applied entries that are not in the cluster's log. Its state, its images above the end of that log
+     * and its copy of the log are of no use: the images are purged, the backup state moves aside and the process
+     * starts again as after a re-bootstrap. The mark in {@code BASE_DIR} refuses an image that the purge did not reach.
+     */
+    private void holdsDropped(final DroppedEntries.Finding found) {
+        abortWriter();
+        try {
+            DroppedEntries.mark(cfg.baseDir, found);
+        } catch (final RuntimeException e) {
+            // the purge and the terms of the new copy of the log still keep its images out
+            System.err.println("[REPLICA] CRITICAL: the mark of the dropped entries could not be written: " + e);
+        }
+        final String why = "this replica holds dropped entries: " + found;
+        final boolean purged = fence.purgeAbove(found.base(), why);
+        startAgain(why + "; own images above " + found.base()
+                + (purged ? " purged" : " not all purged, refused at the next start"));
+    }
+
+    /** The supplier's log is shorter than this one: {@code /ready} says so, and nothing is done about it. */
+    private void sayWhenAhead() {
+        final long inARow = events.replayAboveLimitConsecutive();
+        if (inARow != saidAhead) {
+            saidAhead = inARow;
+            readiness.logAhead(inARow == 0 ? null : "log-ahead: this replica's log ends at " + applied
+                    + ", above what the members have committed (" + inARow + " replay refusals); it waits for their"
+                    + " log to reach it");
+        }
+    }
+
+    /**
+     * No entry of the cluster's log begins where this replica's log ends, several times in a row: the log here is not a
+     * beginning of the cluster's and no replay can go on from it. The library learns the later term only from a replay
+     * that runs, so the rule of {@link KnownTerms} says nothing yet; the new copy of the log brings the term, and with
+     * it the images above its base are refused.
+     */
+    private boolean logIsNotTheClusters() {
+        final long inARow = events.replayNoFrameConsecutive();
+        if (cfg.rebootstrapReplayFailures <= 0 || inARow < cfg.rebootstrapReplayFailures
+                || liveCounterId(logRecordingId) != Aeron.NULL_VALUE) {
+            return false;
+        }
+        abortWriter();
+        startAgain("this replica's log ends at " + applied + " where the cluster's log cannot go on (" + inARow
+                + " replay refusals)");
+        return true;
+    }
+
+    private void abortWriter() {
+        final ShadowWriter w = writer;
+        if (w != null) {
+            w.requestAbort();
+        }
+    }
+
+    private void startAgain(final String why) {
+        final long nowMs = org.agrona.concurrent.SystemEpochClock.INSTANCE.time();
+        final String loop = RebootstrapGuard.check(cfg.baseDir, nowMs, cfg.rebootstrapMaxConsecutive,
+                cfg.rebootstrapWindowMs);
+        if (loop != null) {
+            refuse(rebootstrapRefusal(loop + "; " + why, RUNBOOK_LOOP));
+            return;
+        }
+        try {
+            RebootstrapGuard.record(cfg.baseDir, nowMs, cfg.rebootstrapWindowMs);
+        } catch (final RuntimeException e) {
+            System.err.println("[REPLICA] CRITICAL: this re-bootstrap is not counted by the loop guard: " + e);
+        }
+        final String dir = RebootstrapGuard.dirName(nowMs);
+        rebootstrapDir = dir;
+        rebootstrapTotal++;
+        final String reason = "replica re-bootstrap: " + why + "; backup state will move to " + dir + "; restarting";
+        System.err.println("[REPLICA] CRITICAL: " + reason);
+        report(ReplicaActivity.Kind.REBOOTSTRAP_DECIDED, applied, reason + " (exit 3)");
+        readiness.rebootstrapping();
+        running = false;
+        halt.restart(reason);
     }
 
     /**
@@ -1830,6 +1990,11 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
                                              final int leaderMemberId, final int logSessionId,
                                              final TimeUnit timeUnit, final int appVersion) {
             cfg.faults.beforeFrame(FrameKind.NEW_LEADERSHIP_TERM, logPosition);
+            final DroppedEntries guard = dropped;
+            if (guard != null) {
+                guard.applied(container.logPosition());
+                guard.newTerm(leadershipTermId, termBaseLogPosition, logPosition);
+            }
             container.onNewLeadershipTermEvent(leadershipTermId, logPosition, timestamp, termBaseLogPosition,
                     leaderMemberId, logSessionId, timeUnit, appVersion);
             termIndex.observe(leadershipTermId, termBaseLogPosition);

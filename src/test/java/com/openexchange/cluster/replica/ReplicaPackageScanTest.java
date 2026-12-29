@@ -215,4 +215,53 @@ public class ReplicaPackageScanTest {
         }
         assertEquals(java.util.TreeSet.class, AlignmentTrust.class.getDeclaredField("actions").getType());
     }
+
+    /**
+     * The classes of the whole kit that the follower and the trigger policy reach read no clock, schedule nothing, hold
+     * no cluster handle and launch nothing; the clock they need is given to them. An engine that builds its replica on
+     * this kit asks for the same. A closure goes through every type a class names, so it also enters five classes
+     * whose code the apply side does not call; what is behind these is left out here.
+     */
+    @Test
+    public void theApplySideReadsNoClockInAnyPackage() {
+        final String kit = "com/openexchange/cluster/";
+        final Set<String> launch = Set.of("launch", "launchEmbedded");
+        final Map<String, Set<String>> members = new java.util.HashMap<>();
+        members.put("java/lang/System", Set.of("currentTimeMillis", "nanoTime"));
+        members.put("org/agrona/concurrent/SystemNanoClock", Set.of("nanoTime"));
+        members.put("org/agrona/concurrent/SystemEpochClock", Set.of("time"));
+        for (final String owner : List.of("io/aeron/driver/MediaDriver", "io/aeron/archive/Archive",
+                "io/aeron/archive/ArchivingMediaDriver", "io/aeron/cluster/ClusterBackup",
+                "io/aeron/cluster/ClusterBackupMediaDriver", "io/aeron/cluster/ClusteredMediaDriver",
+                "io/aeron/cluster/ConsensusModule", "io/aeron/cluster/service/ClusteredServiceContainer")) {
+            members.put(owner, launch);
+        }
+        final NeverSchedulesScan.Rules rules = new NeverSchedulesScan.Rules(
+                Set.of("io/aeron/cluster/service/Cluster", "io/aeron/cluster/service/ClientSession", kit + "TimerPort",
+                        "io/aeron/cluster/client/AeronCluster", "io/aeron/cluster/service/ClusterClock",
+                        "java/util/Timer", "java/util/TimerTask", "java/util/concurrent/ScheduledExecutorService",
+                        "java/util/concurrent/ScheduledThreadPoolExecutor"),
+                List.of("com/openexchange/core/", "com/match/"),
+                Set.of("scheduleTimer", "cancelTimer", "newScheduledThreadPool", "newSingleThreadScheduledExecutor"),
+                members, Map.of("java/time/", Set.of("now")), Map.of());
+        // a value's outer class; a setting named in a refusal; the settings of an archive the process boots; its login
+        final List<String> named = List.of(kit + "NodeReadiness", kit + "time/ClusterTimeUnitSetting",
+                kit + "ArchiveDurability", kit + "auth/ClusterAuthenticator", kit + "StagingArchive");
+        for (final String root : List.of(PKG + "ReplicaFollower", PKG + "ShadowTriggerPolicy")) {
+            final NeverSchedulesScan.Report r = NeverSchedulesScan.scanClosure(main(), root, kit, rules);
+            assertTrue("scanned " + r.classesScanned(), r.classesScanned() >= 20);
+            final List<NeverSchedulesScan.Finding> own = r.findings().stream()
+                    // its restarts are counted over processes, by the time of day; nothing it applies reads that
+                    .filter(f -> !(is(f.className(), PKG + "ReplicaFollower")
+                            && f.reference().equals("org/agrona/concurrent/SystemEpochClock.time")))
+                    .filter(f -> f.path().stream()
+                    .noneMatch(hop -> named.stream().anyMatch(c -> c.equals(named.get(0))
+                            ? hop.equals(c) || hop.startsWith(c + "$Evidence") : is(hop, c)))).toList();
+            assertTrue("from " + root + ": " + own, own.isEmpty());
+        }
+        final List<String> looks = NeverSchedulesScan.scanClosure(main(), PKG + "ReplicaFollower", kit, rules).classes();
+        for (final String c : List.of("DroppedEntries", "KnownTerms", "RecordingLogReader", "LongWork")) {
+            assertTrue("control: the follower reaches " + c, looks.contains(kit + c));
+        }
+    }
 }

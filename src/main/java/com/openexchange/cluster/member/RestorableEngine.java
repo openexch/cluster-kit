@@ -83,6 +83,19 @@ public interface RestorableEngine {
     RuntimeException refusesState(Candidate state);
 
     /**
+     * Whether this member's journals end below {@code state} although it wrote them: a replay that was writing them again
+     * ended early, or the end of a journal was lost. A replay of the log that reaches further back writes the records
+     * again, so an image at the snapshot or below it is left for that. It is taken all the same when this member has no
+     * such replay, and then {@link #stateLoaded} decides. False for a member that never wrote these records.
+     *
+     * @param state       loaded, at or below this member's snapshot
+     * @param journalTail as in {@link LoadedState}
+     */
+    default boolean journalsEndBelow(final Candidate state, final Supplier<JournalTail.Result> journalTail) {
+        return false;
+    }
+
+    /**
      * The state a restore loaded. On {@link ShadowRestore.Path#VIRTUAL_GENESIS} it is the empty one.
      *
      * @param overSecondJournal the skip was taken over the journal of {@link #skipSafe}, which is behind the state

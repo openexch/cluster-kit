@@ -24,6 +24,10 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     /** The supplier archive's replay-before-start text (AC:2270-2275, ArchiveException:262-263). */
     static final String REPLAY_BEFORE_START = "is less than recording start position";
 
+    /** The supplier archive's texts for a position above the leader's commit, and for one where no entry begins. */
+    static final String REPLAY_ABOVE_LIMIT = "must be less than the limit position";
+    static final String REPLAY_NO_FRAME = "does not point to a valid frame";
+
     private final NanoClock clock;
     private final ClusterBackupEventsListener delegate;
 
@@ -35,6 +39,10 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     /** Replay refusals because the supplier pruned below the requested position: total and in a row. */
     private volatile long replayBelowStart;
     private volatile long replayBelowStartConsecutive;
+    /** Refusals in a row because no entry of the supplier's log begins where this replica's log ends. */
+    private volatile long replayNoFrameConsecutive;
+    /** Refusals in a row because the supplier's log is shorter than this replica's. */
+    private volatile long replayAboveLimitConsecutive;
     private volatile long otherFailures;
     private volatile boolean authRejectedSinceResponse;
     private volatile String lastFailure;
@@ -96,6 +104,12 @@ public final class BackupEvents implements ClusterBackupEventsListener {
         lastFailure = String.valueOf(ex);
         lastFailureNs = clock.nanoTime();
         final String text = String.valueOf(ex.getMessage());
+        if (isReplayRefusal(text, REPLAY_NO_FRAME)) {
+            replayNoFrameConsecutive++;
+        } else if (isReplayRefusal(text, REPLAY_ABOVE_LIMIT)) {
+            replayNoFrameConsecutive = 0;
+            replayAboveLimitConsecutive++;
+        }
         if (text.contains("AUTHENTICATION_REJECTED")) {
             replayBelowStartConsecutive = 0;
             authRejected++;
@@ -204,6 +218,8 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     @Override
     public void onLiveLogProgress(final long recordingId, final long recordingPosCounterId, final long logPosition) {
         replayBelowStartConsecutive = 0; // the supplier replays again
+        replayNoFrameConsecutive = 0;
+        replayAboveLimitConsecutive = 0;
         liveRecordingId = recordingId;
         liveCounterId = (int)recordingPosCounterId;
         liveLogPosition = logPosition;
@@ -264,6 +280,29 @@ public final class BackupEvents implements ClusterBackupEventsListener {
     static boolean isReplayBelowStart(final String text) {
         return text != null && text.contains(LIVE_LOG_REPLAY_FAILED) && text.contains("errorCode=INVALID_POSITION")
                 && text.contains(REPLAY_BEFORE_START);
+    }
+
+    private static boolean isReplayRefusal(final String text, final String why) {
+        return text.contains(LIVE_LOG_REPLAY_FAILED) && text.contains("errorCode=INVALID_POSITION")
+                && text.contains(why);
+    }
+
+    /**
+     * Refusals in a row because no entry begins at the requested position. The archive looks at the entry only when its
+     * log goes on past that position, and a member answers a backup only outside an election; a healthy replica ends
+     * where an entry ends, and there the next one begins. A reset of another kind in between does not end the row.
+     */
+    public long replayNoFrameConsecutive() {
+        return replayNoFrameConsecutive;
+    }
+
+    /**
+     * Refusals in a row because the requested position is above the supplier's commit, or the supplier has just stopped
+     * its recording there. That says nothing about the history: a healthy replica can be ahead of a new leader's
+     * commit, or level with one that begins an election. It is shown and never acted on.
+     */
+    public long replayAboveLimitConsecutive() {
+        return replayAboveLimitConsecutive;
     }
 
     /** {@code shadow_replica_backup_replay_below_start_total}. */

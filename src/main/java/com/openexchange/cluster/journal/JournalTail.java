@@ -20,8 +20,16 @@ public interface JournalTail {
     record Known(long seq, int recordings, int active) implements Result {
     }
 
-    /** No journal recording with any bytes. */
-    record NoJournal(int recordings) implements Result {
+    /**
+     * No journal recording with any bytes.
+     *
+     * @param startsAt the number of the first record the newest recording was opened for; 0 without a recording, or
+     *                 when the reader does not know
+     */
+    record NoJournal(int recordings, long startsAt) implements Result {
+        public NoJournal(final int recordings) {
+            this(recordings, 0);
+        }
     }
 
     /**

@@ -51,8 +51,62 @@ public class ConsensusCommitObserverTest {
             // Wait for receipt on the normal subscriber, leaving the observer unread.
             deadline = System.nanoTime() + 100_000_000;
             while (System.nanoTime() < deadline) { consensus.poll((b,o,l,h) -> {}, 100); }
-            assertNull("full batch must not certify an undrained observer", observer.poll(System.nanoTime()));
-            await(observer, consensus, 8, 240);
+            final var drained = observer.poll(System.nanoTime());
+            assertNotNull("one sample reads to the end of what has arrived", drained);
+            assertEquals(240, drained.position());
+        } finally {
+            if (Files.exists(directory)) {
+                try (var paths = Files.walk(directory)) {
+                    for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) { Files.delete(path); }
+                }
+            }
+        }
+    }
+
+    /**
+     * Ten messages a millisecond and a sample every 10 ms: the observer keeps up, so it never holds the sender back. One
+     * that takes a fixed number of messages a sample is a window behind soon, and the sender waits until the driver lets
+     * the observer go (5 s here, Aeron's default).
+     */
+    @Test public void theObserverNeverHoldsTheMembersMessagesBack() throws Exception {
+        final int port = TestPorts.freeUdpPort();
+        final var directory = Files.createTempDirectory("consensus-observer-");
+        final String channel = "aeron:udp?endpoint=127.0.0.1:" + port + "|term-length=64k";
+        final var buffer = new UnsafeBuffer(new byte[64]);
+        final var encoder = new CommitPositionEncoder().wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
+        final int length = MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength();
+        try (var driver = MediaDriver.launch(new MediaDriver.Context().aeronDirectoryName(directory.toString())
+                    .untetheredWindowLimitTimeoutNs(5_000_000_000L)
+                    .threadingMode(ThreadingMode.SHARED).dirDeleteOnStart(true).dirDeleteOnShutdown(true));
+             var aeron = Aeron.connect(new Aeron.Context().aeronDirectoryName(driver.aeronDirectoryName()));
+             var consensus = aeron.addSubscription(channel, 19);
+             var publication = aeron.addPublication(channel, 19);
+             var observer = new ConsensusCommitObserver(new ConsensusModule.Context().clusterMemberId(1)
+                    .consensusStreamId(19).clusterMembers(
+                        "0,localhost:1,localhost:2,localhost:3,localhost:4,localhost:5|"
+                        + "1,localhost:1,127.0.0.1:" + port + ",localhost:3,localhost:4,localhost:5"))) {
+            observer.start(aeron);
+            send(publication, consensus, 7, 0, 1);
+            await(observer, consensus, 7, 1);
+            final long start = System.nanoTime();
+            long sent = 0, moved = start, sampled = start, proofs = 0;
+            while (sent < 20_000) {
+                final long now = System.nanoTime();
+                consensus.poll((b, o, l, h) -> { }, 1_000);
+                if (sent < (now - start) / 100_000) {
+                    encoder.leadershipTermId(7).leaderMemberId(0).logPosition(2 + sent);
+                    if (publication.offer(buffer, 0, length) > 0) {
+                        sent++;
+                        moved = now;
+                    }
+                }
+                if (now - sampled >= ConsensusReadiness.SAMPLE_INTERVAL_NS) {
+                    sampled = now;
+                    proofs += observer.poll(now) == null ? 0 : 1;
+                }
+                assertTrue("the sender has stood still for 1 s after " + sent + " messages", now - moved < 1_000_000_000L);
+            }
+            assertTrue("proofs in 2 s: " + proofs, proofs > 100);
         } finally {
             if (Files.exists(directory)) {
                 try (var paths = Files.walk(directory)) {

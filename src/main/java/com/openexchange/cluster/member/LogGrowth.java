@@ -44,9 +44,10 @@ final class LogGrowth {
     /**
      * @param snapshots how many there are after the newest one with a verified pair; -1: this member cannot tell
      * @param expected  those of them whose pair should be here by now
+     * @param why       what keeps a newer image from counting, or null
      * @return the CRITICAL line, once per {@link #ALARM_SNAPSHOTS} more, or null
      */
-    String withoutPair(final int snapshots, final int expected) {
+    String withoutPair(final int snapshots, final int expected, final String why) {
         snapshotsWithoutPair = snapshots;
         if (expected < ALARM_SNAPSHOTS) {
             lineAt = 0;
@@ -59,7 +60,7 @@ final class LogGrowth {
         final long s = secondsUntilFull();
         return "no verified pair of images for " + snapshots + " snapshots: the log is not cut and grows by "
                 + bytesPerSecond / 1024 + " KiB/s; " + (s < 0 ? "" : "the disk is full in about "
-                + (s >= 7_200 ? s / 3_600 + " hours" : s / 60 + " minutes") + ", ") + usedPct + " % is used now";
+                + (s >= 7_200 ? s / 3_600 + " hours" : s / 60 + " minutes") + ", ") + usedPct + " % is used now" + (why == null ? "" : "; " + why);
     }
 
     int snapshotsWithoutPair() {

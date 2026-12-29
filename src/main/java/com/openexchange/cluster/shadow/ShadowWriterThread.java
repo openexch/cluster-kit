@@ -42,6 +42,21 @@ public final class ShadowWriterThread implements AutoCloseable {
         void onResult(Request request, ShadowWriter.WriteResult result);
     }
 
+    /** Told the payload digest of an image, on the writer thread, before the host gets the buffer back. */
+    @FunctionalInterface
+    public interface DigestListener {
+        /**
+         * @param digest  null when it could not be computed
+         * @param failure why {@code digest} is null, else null
+         * @param written the result of the write, null when none was asked for
+         */
+        void onDigest(Request request, Long digest, String failure, ShadowWriter.WriteResult written);
+    }
+
+    /** What the slot holds: an image to write, to digest, or both. */
+    private record Job(Request request, boolean write, DigestListener digest) {
+    }
+
     static final long TEND_NS = java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
 
     private final ShadowWriter writer;
@@ -50,9 +65,12 @@ public final class ShadowWriterThread implements AutoCloseable {
     private final ShadowCounters counters;
     private final boolean guardOff;
     private final AtomicBoolean busy = new AtomicBoolean();
-    private final AtomicReference<Request> slot = new AtomicReference<>();
+    private final AtomicReference<Job> slot = new AtomicReference<>();
     private final Thread thread;
     private volatile boolean running = true;
+    /** What the busy flag is held for, and the last one {@link #abort} was called for. */
+    private volatile Job working;
+    private volatile Job aborted;
     /** The host's fence latch, read before each write starts; never set: no latch. */
     private volatile java.util.function.BooleanSupplier fenceLatch = () -> false;
 
@@ -85,11 +103,25 @@ public final class ShadowWriterThread implements AutoCloseable {
      *         thread ended on an {@code Error}
      */
     public boolean offer(final Request request) {
-        Objects.requireNonNull(request, "request");
+        return offer(new Job(Objects.requireNonNull(request, "request"), true, null));
+    }
+
+    /**
+     * As {@link #offer(Request)}, and tells {@code digest} the payload digest the image has. With {@code write} false
+     * nothing is written and the write listener is not called. A digest that fails stops neither the write nor the
+     * thread.
+     */
+    public boolean offer(final Request request, final boolean write, final DigestListener digest) {
+        return offer(new Job(Objects.requireNonNull(request, "request"), write,
+                Objects.requireNonNull(digest, "digest")));
+    }
+
+    private boolean offer(final Job request) {
         if (!running || !busy.compareAndSet(false, true)) {
             counters.increment(ShadowCounters.Counter.WRITE_SKIPPED_BUSY_TOTAL);
             return false;
         }
+        working = request;
         slot.set(request);
         LockSupport.unpark(thread);
         if (!running) {
@@ -110,6 +142,15 @@ public final class ShadowWriterThread implements AutoCloseable {
      */
     public void fenceLatch(final java.util.function.BooleanSupplier latch) {
         this.fenceLatch = Objects.requireNonNull(latch, "latch");
+    }
+
+    /**
+     * Aborts the write of the image this thread holds, also one that did not start because its digest is computed first:
+     * that one is handed back {@code ABORTED(ABORT_REQUESTED)} unwritten. Without an image it does nothing.
+     */
+    public void abort() {
+        aborted = working;
+        writer.requestAbort();
     }
 
     /** No write in flight and the slot is free: the host's buffer is back. */
@@ -142,7 +183,11 @@ public final class ShadowWriterThread implements AutoCloseable {
 
     /** The request handed back unwritten because the host's fence latched before the write started. */
     static ShadowWriter.WriteResult fencedBeforeWrite() {
-        return new ShadowWriter.WriteResult(ShadowWriter.Reason.ABORTED, FENCED_BEFORE_WRITE,
+        return notStarted(FENCED_BEFORE_WRITE);
+    }
+
+    private static ShadowWriter.WriteResult notStarted(final String why) {
+        return new ShadowWriter.WriteResult(ShadowWriter.Reason.ABORTED, why,
                 ShadowWriter.AbortCause.ABORT_REQUESTED, -1, -1, null, 0, 0, 0,
                 new ShadowWriter.Purge(ShadowWriter.Purge.Kind.NOT_ATTEMPTED, -1, null));
     }
@@ -157,8 +202,8 @@ public final class ShadowWriterThread implements AutoCloseable {
         }
         try {
             while (running) {
-                final Request r = slot.getAndSet(null);
-                if (r == null) {
+                final Job job = slot.getAndSet(null);
+                if (job == null) {
                     LockSupport.parkNanos(this, TEND_NS);
                     if (running && slot.get() == null) {
                         try {
@@ -172,6 +217,24 @@ public final class ShadowWriterThread implements AutoCloseable {
                     }
                     continue;
                 }
+                final Request r = job.request();
+                Long digest = null;
+                String digestFailure = null;
+                if (job.digest() != null) {
+                    try {
+                        digest = writer.payloadDigest(r);
+                    } catch (final Throwable failed) { // an answer without a digest, whatever it was
+                        digestFailure = failed.toString();
+                    }
+                    if (!job.write()) {
+                        try {
+                            tell(job, digest, digestFailure, null);
+                        } finally {
+                            busy.set(false);
+                        }
+                        continue;
+                    }
+                }
                 ShadowWriter.WriteResult result;
                 Error fatal = null;
                 try {
@@ -180,7 +243,8 @@ public final class ShadowWriterThread implements AutoCloseable {
                         result = fencedBeforeWrite();
                     } else {
                         writer.tend();
-                        result = writer.write(r.image(), r.engineId(), r.kind(), r.at(), r.identity());
+                        result = aborted == job ? notStarted("aborted before the write started")
+                                : writer.write(r.image(), r.engineId(), r.kind(), r.at(), r.identity());
                     }
                 } catch (final RuntimeException e) {
                     report(e);
@@ -198,7 +262,11 @@ public final class ShadowWriterThread implements AutoCloseable {
                 } catch (final RuntimeException e) {
                     report(e); // a listener bug never ends the thread
                 } finally {
-                    busy.set(false);
+                    try {
+                        tell(job, digest, digestFailure, result);
+                    } finally {
+                        busy.set(false);
+                    }
                 }
                 if (fatal != null) {
                     return; // an Error ends the thread; running is cleared below, the host halts on its handler
@@ -216,11 +284,12 @@ public final class ShadowWriterThread implements AutoCloseable {
      */
     private void runUnguarded() {
         while (running) {
-            final Request r = slot.getAndSet(null);
-            if (r == null) {
+            final Job job = slot.getAndSet(null);
+            if (job == null) {
                 LockSupport.park(this);
                 continue;
             }
+            final Request r = job.request();
             ShadowWriter.WriteResult result = null;
             try {
                 result = writer.write(r.image(), r.engineId(), r.kind(), r.at(), r.identity());
@@ -238,17 +307,31 @@ public final class ShadowWriterThread implements AutoCloseable {
         }
     }
 
+    private void tell(final Job job, final Long digest, final String failure, final ShadowWriter.WriteResult written) {
+        if (job.digest() != null) {
+            try {
+                job.digest().onDigest(job.request(), digest, failure, written);
+            } catch (final RuntimeException listenerBug) {
+                System.err.println("[SHADOW-WRITER] a digest listener failed: " + listenerBug);
+            }
+        }
+    }
+
     /** Closed (or ended) with a request still in the slot: hand the buffer back, never written. */
     private void handBackLeft() {
-        final Request left = slot.getAndSet(null);
+        final Job left = slot.getAndSet(null);
         if (left != null) {
+            final ShadowWriter.WriteResult closed = new ShadowWriter.WriteResult(ShadowWriter.Reason.ABORTED,
+                    "writer thread closed", ShadowWriter.AbortCause.ABORT_REQUESTED, -1, -1, null, 0, 0, 0,
+                    new ShadowWriter.Purge(ShadowWriter.Purge.Kind.NOT_ATTEMPTED, -1, null));
             try {
-                listener.onResult(left, new ShadowWriter.WriteResult(ShadowWriter.Reason.ABORTED, "writer thread closed",
-                        ShadowWriter.AbortCause.ABORT_REQUESTED, -1, -1, null, 0, 0, 0,
-                        new ShadowWriter.Purge(ShadowWriter.Purge.Kind.NOT_ATTEMPTED, -1, null)));
+                if (left.write()) {
+                    listener.onResult(left.request(), closed);
+                }
             } catch (final Throwable t) {
                 report(t);
             } finally {
+                tell(left, null, "writer thread closed", left.write() ? closed : null);
                 busy.set(false);
             }
         }

@@ -143,7 +143,7 @@ public final class ShadowReplay {
      * @param deadlineNs an absolute value of the injected clock
      * @throws ArchiveException        the archive refused the replay (code kept)
      * @throws ReplayTimeoutException  past the deadline
-     * @throws IllegalStateException   the image closed before end of stream
+     * @throws IllegalStateException   the image closed before end of stream, or the client before there was one
      * @throws ReplayJoinedLateException  the image did not start at {@code from}
      * @throws ReplayEndedEarlyException  end of stream before {@code from + length}, or the publication revoked
      */
@@ -160,6 +160,10 @@ public final class ShadowReplay {
             final IdleStrategy idle = new DeadlineIdle(clock, deadlineNs, recordingId, from, length);
             Image image;
             while ((image = subscription.imageBySessionId(sessionId)) == null) {
+                if (subscription.isClosed()) { // its client was closed: no image will come
+                    throw new IllegalStateException("the client was closed while the replay of recording " + recordingId
+                            + " was opened");
+                }
                 idle.idle(0);
             }
             if (image.joinPosition() != from && !observer.joinCheckOff()) {

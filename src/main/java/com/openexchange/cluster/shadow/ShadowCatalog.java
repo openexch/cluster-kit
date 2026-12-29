@@ -119,6 +119,13 @@ public final class ShadowCatalog {
             return Answer.EMPTY;
         }
 
+        /** This scan without the usable images {@code hidden} names; the copies of one have one term. Conflicts stay. */
+        public Scan without(final java.util.function.Predicate<LogicalShadow> hidden) {
+            return new Scan(all, usable.stream().filter(hidden.negate()).toList(),
+                    verified.stream().filter(hidden.negate()).toList(), conflicts, errors, counts, startupPassDone,
+                    foreign, firstForeign, seqReuse);
+        }
+
         /** SKIP restore attempt: the newest position {@code >= p}; CONFLICT if that position is in conflict. */
         public Answer newestAtOrAbove(final long p) {
             return newestIn(p, Long.MAX_VALUE, true);
@@ -223,6 +230,7 @@ public final class ShadowCatalog {
     private final ShadowVerdicts verdicts;
     private final int listBatch;
     private final NanoClock clock;
+    private java.util.function.Supplier<DroppedState> dropped = () -> DroppedState.NONE;
     private final long replayTimeoutNs;
     private final ShadowCounters counters;
     private final ShadowReplay replay;
@@ -320,6 +328,24 @@ public final class ShadowCatalog {
     public void holdUnknown(final boolean on) {
         holdUnknown = on;
         heldUnknown = null;
+    }
+
+    /** What the host knows about entries the cluster dropped, asked once for each {@link #good}; before the first scan. */
+    public ShadowCatalog dropped(final java.util.function.Supplier<DroppedState> known) {
+        this.dropped = Objects.requireNonNull(known, "known");
+        return this;
+    }
+
+    /**
+     * {@code scan} without the images that hold dropped entries: what frees log and pins images reads this one. The
+     * copies stay in {@link Scan#all}.
+     */
+    public Scan good(final Scan scan) {
+        if (scan.usable().isEmpty()) {
+            return scan;
+        }
+        final DroppedState known = dropped.get();
+        return scan.without(known::dropped);
     }
 
     /** 6.2. Never throws. */

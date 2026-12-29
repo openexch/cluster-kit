@@ -24,6 +24,7 @@ import io.aeron.driver.ThreadingMode;
 import io.aeron.driver.ext.DebugReceiveChannelEndpoint;
 import io.aeron.driver.ext.DebugSendChannelEndpoint;
 import io.aeron.logbuffer.Header;
+import io.aeron.protocol.DataHeaderFlyweight;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
 import org.agrona.concurrent.BackoffIdleStrategy;
@@ -32,6 +33,7 @@ import org.agrona.concurrent.UnsafeBuffer;
 import org.agrona.concurrent.status.AtomicCounter;
 
 import java.io.File;
+import java.nio.ByteOrder;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -59,6 +61,9 @@ final class ThreeMemberCluster implements AutoCloseable {
     private AeronCluster client;
     /** Applied to every pruner at start (the tests shorten the poll and set the bound). */
     java.util.function.Consumer<SnapshotLogPruner> prunerSetup = p -> { };
+    /** Makes the service of the next member started. */
+    java.util.function.BiFunction<java.util.concurrent.CountDownLatch, BooleanSupplier, CountingService> newService =
+            CountingService::new;
     /**
      * False (default): each member runs Aeron's clustered media driver, the embedded driver mode. True: the media
      * driver is launched on its own and the archive and the consensus module connect to its directory as clients,
@@ -70,6 +75,14 @@ final class ThreeMemberCluster implements AutoCloseable {
      * (with {@link #standAloneDriver}). {@link Node#cut} has no effect on it.
      */
     String externalDriver;
+    /** True: each started member has a {@link DroppedEntries}; its finding is the fatal end of its lifecycle, if any. */
+    boolean guardEntries;
+    /** Null, or a new service for {@link CountingService#mirror} at each start. */
+    java.util.function.Supplier<ClusteredService> mirrors;
+    /** False: a member starts without the start rule of the archive boot. */
+    boolean startRule = true;
+    /** False: the guard is not told of the library's report that it cut the log. */
+    boolean reportCuts = true;
     /** Whether a started member wires the retention floor ({@code reportWatermark}), as both engines do. */
     boolean wireRetention = true;
     /**
@@ -121,6 +134,18 @@ final class ThreeMemberCluster implements AutoCloseable {
         volatile boolean holdJoin;
         /** While set, this member's driver drops every UDP frame in both directions: the member is cut off. */
         volatile boolean cut;
+        /** While set, this member receives nothing of the log, whoever sends it. */
+        volatile boolean muteLog;
+        /** The session of a log this member receives nothing of; 0: none. */
+        volatile int muteLogSession;
+        /** While set, this member receives no consensus message. */
+        volatile boolean muteConsensus;
+        /** Set by {@link ThreeMemberCluster#guardEntries} at the start; its finding ends the member. */
+        DroppedEntries dropped;
+        /** Called on the service thread of the next start once the guard took a term event, with the term. */
+        volatile java.util.function.LongConsumer afterTerm = term -> { };
+        /** What the guard told its reaction. */
+        final List<DroppedEntries.Finding> findings = new CopyOnWriteArrayList<>();
         /** The member version of the next start, wired as the engines do; null: Aeron's defaults, no refusal. */
         MemberCompat compat;
         /** Whose version check the next start takes from the kit; the other side accepts every version. */
@@ -132,6 +157,21 @@ final class ThreeMemberCluster implements AutoCloseable {
 
         boolean running() {
             return module != null;
+        }
+
+        /** The data and setup frames {@link #muteLog}, {@link #muteLogSession} and {@link #muteConsensus} name. */
+        private boolean muted(final UnsafeBuffer frame, final int length) {
+            if (cut) {
+                return true;
+            }
+            if (!muteLog && muteLogSession == 0 && !muteConsensus || length < DataHeaderFlyweight.HEADER_LENGTH) {
+                return false;
+            }
+            final int stream = frame.getInt(DataHeaderFlyweight.STREAM_ID_FIELD_OFFSET, ByteOrder.LITTLE_ENDIAN);
+            return stream == ConsensusModule.Configuration.LOG_STREAM_ID_DEFAULT
+                    ? muteLog || muteLogSession != 0 && muteLogSession
+                            == frame.getInt(DataHeaderFlyweight.SESSION_ID_FIELD_OFFSET, ByteOrder.LITTLE_ENDIAN)
+                    : muteConsensus && stream == ConsensusModule.Configuration.CONSENSUS_STREAM_ID_DEFAULT;
         }
 
         ConsensusModule.Context consensus() {
@@ -210,11 +250,22 @@ final class ThreeMemberCluster implements AutoCloseable {
     }
 
     /** Counts session messages; the snapshot is the count. */
-    static final class CountingService implements ClusteredService {
+    static class CountingService implements ClusteredService {
         volatile long applied;
         volatile long lastPosition;
+        /** Of every message applied since genesis, by its position and time: two members with one log have one value. */
+        volatile long digest;
+        /** Null, or what each entry and each snapshot asks first, as the engines wire it. */
+        DroppedEntries dropped;
+        java.util.function.LongConsumer afterTerm = term -> { };
+        /** Null, or a service that gets every callback after this one and writes the snapshots instead of it. */
+        ClusteredService mirror;
+        /** Called inside the next snapshot, after the state is written. */
+        volatile Runnable inSnapshot;
         volatile Cluster.Role role = Cluster.Role.FOLLOWER;
         volatile Cluster cluster;
+        /** The session of the current leader's log. */
+        volatile int logSession;
         private final java.util.concurrent.CountDownLatch startGate;
 
         private final BooleanSupplier holdJoin;
@@ -250,47 +301,105 @@ final class ThreeMemberCluster implements AutoCloseable {
                     cluster.idleStrategy().idle();
                 }
             }
-            if (snapshotImage != null) {
+            if (mirror != null) {
+                mirror.onStart(cluster, snapshotImage);
+            } else if (snapshotImage != null) {
                 final long[] loaded = {-1};
                 while (loaded[0] < 0 && !snapshotImage.isEndOfStream()) {
-                    snapshotImage.poll((buffer, offset, length, header) -> loaded[0] = buffer.getLong(offset), 1);
+                    snapshotImage.poll((buffer, offset, length, header) -> {
+                        loaded[0] = buffer.getLong(offset);
+                        digest = buffer.getLong(offset + Long.BYTES);
+                    }, 1);
                     cluster.idleStrategy().idle();
                 }
                 applied = Math.max(0, loaded[0]);
+            }
+            if (dropped != null) {
+                dropped.startedAt(cluster.logPosition());
+            }
+        }
+
+        private void entry() {
+            if (dropped != null) {
+                dropped.entry(cluster.logPosition());
+            }
+        }
+
+        @Override
+        public void onNewLeadershipTermEvent(final long leadershipTermId, final long logPosition, final long timestamp,
+                                             final long termBaseLogPosition, final int leaderMemberId,
+                                             final int logSessionId, final TimeUnit timeUnit, final int appVersion) {
+            logSession = logSessionId;
+            if (dropped != null) {
+                dropped.newTerm(leadershipTermId, termBaseLogPosition, logPosition);
+                afterTerm.accept(leadershipTermId);
             }
         }
 
         @Override
         public void onSessionOpen(final ClientSession session, final long timestamp) {
+            entry();
+            if (mirror != null) {
+                mirror.onSessionOpen(session, timestamp);
+            }
         }
 
         @Override
         public void onSessionClose(final ClientSession session, final long timestamp, final CloseReason closeReason) {
+            entry();
+            if (mirror != null) {
+                mirror.onSessionClose(session, timestamp, closeReason);
+            }
         }
 
         @Override
         public void onSessionMessage(final ClientSession session, final long timestamp, final DirectBuffer buffer,
                                      final int offset, final int length, final Header header) {
+            entry();
+            if (mirror != null) {
+                mirror.onSessionMessage(session, timestamp, buffer, offset, length, header);
+            }
+            digest = digest * 31 + (timestamp ^ header.position());
             applied++;
             lastPosition = header.position();
         }
 
         @Override
         public void onTimerEvent(final long correlationId, final long timestamp) {
+            entry();
         }
 
         @Override
         public void onTakeSnapshot(final ExclusivePublication snapshotPublication) {
-            final UnsafeBuffer buffer = new UnsafeBuffer(new byte[Long.BYTES]);
-            buffer.putLong(0, applied);
-            while (snapshotPublication.offer(buffer, 0, Long.BYTES) < 0) {
-                cluster.idleStrategy().idle();
+            if (dropped != null) {
+                dropped.check();
+            }
+            if (mirror != null) {
+                mirror.onTakeSnapshot(snapshotPublication);
+            } else {
+                final UnsafeBuffer buffer = new UnsafeBuffer(new byte[2 * Long.BYTES]);
+                buffer.putLong(0, applied);
+                buffer.putLong(Long.BYTES, digest);
+                while (snapshotPublication.offer(buffer, 0, 2 * Long.BYTES) < 0) {
+                    cluster.idleStrategy().idle();
+                }
+            }
+            final Runnable hook = inSnapshot;
+            if (hook != null) {
+                inSnapshot = null;
+                hook.run();
+            }
+            if (dropped != null) {
+                dropped.check();
             }
         }
 
         @Override
         public void onRoleChange(final Cluster.Role newRole) {
             role = newRole;
+            if (dropped != null) {
+                dropped.check();
+            }
         }
 
         @Override
@@ -299,8 +408,22 @@ final class ThreeMemberCluster implements AutoCloseable {
     }
 
     ThreeMemberCluster(final File baseDir) {
+        this(baseDir, freePorts(MEMBERS * PORTS_PER_MEMBER));
+    }
+
+    /** The engines' layout, which a replica expects: member {@code i} at {@code portBase + i * stride}. */
+    static int[] enginePorts(final int portBase, final int stride) {
+        final int[] offsets = {2, 3, 4, 5, 1}; // ingress, consensus, log, catch-up, archive
+        final int[] out = new int[MEMBERS * PORTS_PER_MEMBER];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = portBase + i / PORTS_PER_MEMBER * stride + offsets[i % PORTS_PER_MEMBER];
+        }
+        return out;
+    }
+
+    ThreeMemberCluster(final File baseDir, final int[] ports) {
         this.baseDir = baseDir;
-        ports = freePorts(MEMBERS * PORTS_PER_MEMBER);
+        this.ports = ports;
         final StringBuilder sb = new StringBuilder();
         for (int i = 0; i < MEMBERS; i++) {
             sb.append(i);
@@ -370,15 +493,36 @@ final class ThreeMemberCluster implements AutoCloseable {
         n.holdAfterVote = false;
         n.held = false;
         n.releaseForClose = false;
-        n.service = new CountingService(n.startGate, () -> n.holdJoin && n.joining());
+        n.service = newService.apply(n.startGate, () -> n.holdJoin && n.joining());
+        if (mirrors != null) {
+            n.service.mirror = mirrors.get();
+        }
         final File clusterDir = clusterDir(id);
+        if (guardEntries) {
+            if (startRule) {
+                startRule(n, clusterDir);
+            }
+            n.dropped = new DroppedEntries(clusterDir, org.agrona.concurrent.SystemNanoClock.INSTANCE, f -> {
+                n.findings.add(f);
+                if (lifecycle != null) {
+                    lifecycle.fatal(EngineLifecycle.EXIT_FATAL, "CRITICAL: this member holds dropped entries: " + f);
+                }
+            }, why -> {
+                n.log.add("CRITICAL: " + why);
+                if (lifecycle != null) {
+                    lifecycle.fatal(EngineLifecycle.EXIT_FATAL, why);
+                }
+            }, n.log::add).start();
+            n.service.dropped = n.dropped;
+            n.service.afterTerm = n.afterTerm;
+        }
         final MediaDriver.Context driverContext = new MediaDriver.Context()
                 .aeronDirectoryName(aeronDir(id))
                 .threadingMode(ThreadingMode.SHARED)
                 .sharedIdleStrategy(new BackoffIdleStrategy())
                 .receiveChannelEndpointSupplier((udpChannel, dispatcher, statusIndicator, context) ->
                         new DebugReceiveChannelEndpoint(udpChannel, dispatcher, statusIndicator, context,
-                                (address, buffer, length) -> n.cut, (address, buffer, length) -> n.cut))
+                                (address, buffer, length) -> n.muted(buffer, length), (address, buffer, length) -> n.cut))
                 .sendChannelEndpointSupplier((udpChannel, statusIndicator, context) ->
                         new DebugSendChannelEndpoint(udpChannel, statusIndicator, context,
                                 (address, buffer, length) -> n.cut, (address, buffer, length) -> n.cut))
@@ -387,6 +531,7 @@ final class ThreeMemberCluster implements AutoCloseable {
         final Archive.Context archiveContext = new Archive.Context()
                 .aeronDirectoryName(aeronDir(id))
                 .archiveDir(new File(memberDir(id), "archive"))
+                .archiveId(1_000 + id) // by itself the first id of each driver, the same for all: the kit goes by it
                 .controlChannel("aeron:udp?endpoint=localhost:" + port(id, 4))
                 .localControlChannel("aeron:ipc")
                 // a protected member archive, as the engines run it: the owner key for the member's own clients,
@@ -402,6 +547,7 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .errorHandler(n.errors::add)
                 .threadingMode(ArchiveThreadingMode.SHARED);
         final ConsensusModule.Context consensusContext = new ConsensusModule.Context()
+                .maxConcurrentSessions(1_000) // a client whose leader is gone leaves its session until it times out
                 .aeronDirectoryName(aeronDir(id))
                 .clusterMemberId(id)
                 .clusterMembers(members)
@@ -426,6 +572,13 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .serviceId(0)
                 .idleStrategySupplier(BackoffIdleStrategy::new)
                 .errorHandler(n.errors::add);
+        if (n.dropped != null && reportCuts) {
+            final DroppedEntries dropped = n.dropped;
+            consensusContext.errorHandler(t -> {
+                n.errors.add(t);
+                dropped.onError(t);
+            });
+        }
         if (n.compat != null) {
             final org.agrona.ErrorHandler toLifecycle = t -> {
                 n.errors.add(t);
@@ -482,6 +635,28 @@ final class ThreeMemberCluster implements AutoCloseable {
     }
 
     /** An aeronmd on the member's driver directory; returns once it has written its counters file. */
+    /** Only what comes before the library in a start of {@code id}. */
+    void startRule(final int id) {
+        startRule(nodes[id], clusterDir(id));
+    }
+
+    /** What the archive boot of an engine does before a start. */
+    private void startRule(final Node n, final File clusterDir) {
+        final File archiveDir = new File(memberDir(n.id), "archive");
+        if (!ArchiveCatalogFile.file(archiveDir).exists()) {
+            return;
+        }
+        final String needsRepair;
+        try {
+            needsRepair = DroppedEntriesStart.apply(clusterDir, ArchiveCatalogFile.read(archiveDir), n.log::add);
+        } catch (final java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        if (needsRepair != null) {
+            throw new IllegalStateException(DroppedEntriesStart.NEEDS_REPAIR + " " + needsRepair);
+        }
+    }
+
     private Process launchDriver(final int id) {
         final ProcessBuilder b = new ProcessBuilder(externalDriver).redirectErrorStream(true)
                 .redirectOutput(new File(baseDir, "aeronmd-" + id + ".log"));
@@ -510,6 +685,10 @@ final class ThreeMemberCluster implements AutoCloseable {
     /** Stop one member: its position on disk is what a killed member restarts from. */
     void stop(final int id) {
         final Node n = nodes[id];
+        if (n.dropped != null) {
+            n.dropped.close();
+            n.dropped = null;
+        }
         if (n.pruner != null) {
             n.pruner.stop();
         }
@@ -688,6 +867,13 @@ final class ThreeMemberCluster implements AutoCloseable {
             }
         }
         return extent;
+    }
+
+    /** {@link LogExtent#clusterEnd} of a running member, through its own archive. */
+    long clusterEnd(final int id) {
+        try (AeronArchive archive = AeronArchive.connect(localArchive(id))) {
+            return LogExtent.clusterEnd(archive, clusterDir(id));
+        }
     }
 
     static void await(final String what, final long timeoutMs, final BooleanSupplier condition) {

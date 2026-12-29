@@ -81,6 +81,36 @@ public class LongWorkTest {
         assertEquals(500, calls[0]);
     }
 
+    /** Work with a limit ends at it, also when it stands inside work that has a client; the next work has none. */
+    @Test
+    public void workEndsAtItsLimit() {
+        final int[] calls = {0};
+        final Runnable endless = () -> {
+            while (true) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                LongWork.serve();
+            }
+        };
+        final long began = System.nanoTime();
+        org.junit.Assert.assertThrows(LongWork.OutOfTime.class,
+                () -> LongWork.within(System::nanoTime, TimeUnit.MILLISECONDS.toNanos(50), endless));
+        assertTrue(System.nanoTime() - began >= TimeUnit.MILLISECONDS.toNanos(50));
+        LongWork.serving(() -> calls[0]++, () -> {
+            final RuntimeException wrapped = org.junit.Assert.assertThrows(IllegalStateException.class, () -> {
+                try {
+                    LongWork.within(System::nanoTime, TimeUnit.MILLISECONDS.toNanos(50), endless);
+                } catch (final LongWork.OutOfTime e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            assertTrue(LongWork.OutOfTime.in(wrapped));
+            assertFalse(LongWork.OutOfTime.in(new IllegalStateException()));
+            assertTrue("the client was served", calls[0] > 0);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            LongWork.serve();
+        });
+    }
+
     @Test
     public void theClientIsCalledOnceForEveryThousandRecordsAndNeverOutside() {
         final int[] calls = {0};
@@ -100,6 +130,7 @@ public class LongWorkTest {
                     throw new IllegalStateException("the image is refused");
                 }));
         assertEquals("the image is refused", refused.getMessage());
+        LongWork.within(System::nanoTime, TimeUnit.MINUTES.toNanos(1), records);
         records.run();
         LongWork.serve();
         assertEquals("not bound any more", 20, calls[0]);

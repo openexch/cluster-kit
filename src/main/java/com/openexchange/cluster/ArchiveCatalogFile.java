@@ -78,20 +78,16 @@ final class ArchiveCatalogFile {
     /** Every descriptor of the catalog; the caller checks {@link Catalog#compatible()} before trusting them. */
     static Catalog read(final File archiveDir) throws IOException {
         final File file = file(archiveDir);
-        final ByteBuffer bytes;
-        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.READ)) {
-            final long size = channel.size();
+        final byte[] bytes;
+        // no channel: an interrupt of the thread would close it
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            final long size = file.length();
             if (size < CatalogHeaderDecoder.BLOCK_LENGTH || size > Integer.MAX_VALUE) {
                 throw new IOException("catalog " + file + " has size " + size);
             }
-            bytes = ByteBuffer.allocateDirect((int)size).order(ByteOrder.LITTLE_ENDIAN);
-            while (bytes.hasRemaining()) {
-                if (channel.read(bytes, bytes.position()) < 0) {
-                    break;
-                }
-            }
+            bytes = in.readNBytes((int)size);
         }
-        final int size = bytes.position();
+        final int size = bytes.length;
         final UnsafeBuffer buffer = new UnsafeBuffer(bytes, 0, size);
         final CatalogHeaderDecoder header = new CatalogHeaderDecoder()
                 .wrap(buffer, 0, CatalogHeaderDecoder.BLOCK_LENGTH, CatalogHeaderDecoder.SCHEMA_VERSION);

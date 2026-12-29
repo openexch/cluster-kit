@@ -14,7 +14,6 @@ import org.agrona.DirectBuffer;
 
 /** Passive, untethered view of the same consensus stream consumed by this member. */
 final class ConsensusCommitObserver implements AutoCloseable {
-    static final int FRAGMENT_LIMIT = 32;
     private final ConsensusModule.Context context;
     private final MessageHeaderDecoder headerDecoder = new MessageHeaderDecoder();
     private final CommitPositionDecoder commitDecoder = new CommitPositionDecoder();
@@ -44,9 +43,8 @@ final class ConsensusCommitObserver implements AutoCloseable {
     ConsensusReadiness.LeaderCheckpoint poll(final long nowNs) {
         if (subscription == null || subscription.isClosed() || !subscription.isConnected()) { return null; }
         pollingNs = nowNs;
-        // A full batch means the observer may be behind; never call its buffered
-        // checkpoint fresh until it has reached the available end of the stream.
-        if (subscription.poll(handler, FRAGMENT_LIMIT) == FRAGMENT_LIMIT || ambiguous) { return null; }
+        // Never call a buffered checkpoint fresh before the observer has reached the available end of the stream.
+        if (!UntetheredReader.readToEnd(subscription, handler) || ambiguous) { return null; }
         return checkpoint;
     }
 

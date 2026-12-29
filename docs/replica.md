@@ -167,6 +167,22 @@ from that member's (or a peer's) archive and restored at the second start
 (LOCAL_SHADOW). Crashed writes of the replica's own producer from before this
 process are purged by the kit's `CrashedWriteSweep` through retention.
 
+### A replica with dropped entries
+
+A replica that followed a leader whose entries were dropped finds it by the same
+rule as a member ([readiness](readiness.md#dropped-entries)): it purges its own
+images above the base of the later term, moves the backup state aside and starts
+again (exit 3, the loop guard counts it). `dropped-entries.mark` in `BASE_DIR`
+refuses an image the purge did not reach.
+
+The backup learns the later term only from a replay that runs. While the members
+have committed less than the replica holds, no replay runs and `/ready` is 503 with
+`log-ahead`; nothing is done, a healthy replica can be ahead of a new leader for a
+moment. Once their log has passed the replica's end and no entry begins there,
+the log is another one: after `rebootstrapReplayFailures` such refusals in a row
+the replica starts again the same way. The new copy of the log brings the term, and
+images above its base are refused then.
+
 ## Trust after a restore
 
 A replica that did not replay from genesis cannot know that its restored state

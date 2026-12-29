@@ -81,6 +81,10 @@ public class WatchdogThreadsTest {
                     }
 
                     @Override
+                    public void onJoined() {
+                    }
+
+                    @Override
                     public void close() {
                     }
                 }).startDaemon("test");

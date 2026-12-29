@@ -40,8 +40,8 @@ import java.util.TreeSet;
  */
 public final class FloorAttestor {
 
-    /** What a scan states: the witnessed anchor, its witnesses and the margin position (-1: none). */
-    public record Facts(long anchor, int witnesses, long margin) {
+    /** What a scan states: the witnessed anchor, its witnesses, the margin position (-1: none) and the two terms. */
+    public record Facts(long anchor, int witnesses, long margin, long anchorTerm, long marginTerm) {
     }
 
     private final AeronArchive archive;
@@ -119,13 +119,18 @@ public final class FloorAttestor {
         if (anchor == null) {
             return null;
         }
-        long margin = -1;
+        LogicalShadow margin = null;
         for (final LogicalShadow v : source) {
-            if (v.logPosition() < anchor.logPosition()) {
-                margin = Math.max(margin, v.logPosition());
+            if (v.logPosition() < anchor.logPosition() && (margin == null || v.logPosition() > margin.logPosition())) {
+                margin = v;
             }
         }
-        return new Facts(anchor.logPosition(), witnesses, margin);
+        return new Facts(anchor.logPosition(), witnesses, margin == null ? -1 : margin.logPosition(), term(anchor),
+                margin == null ? -1 : term(margin));
+    }
+
+    private static long term(final LogicalShadow v) {
+        return v.representative().header().leadershipTermId();
     }
 
     private static int usableProducers(final LogicalShadow v) {
@@ -191,7 +196,8 @@ public final class FloorAttestor {
             }
             maxSeq = Math.max(maxSeq, a.seq());
             if (facts != null && a.anchor() == facts.anchor() && a.witnesses() == facts.witnesses()
-                    && a.margin() == facts.margin() && ids.get(i)[1] != AeronArchive.NULL_POSITION
+                    && a.margin() == facts.margin() && a.anchorTerm() == facts.anchorTerm()
+                    && a.marginTerm() == facts.marginTerm() && ids.get(i)[1] != AeronArchive.NULL_POSITION
                     && (current < 0 || a.seq() > parsed.get(current).seq())) {
                 current = i;
             }
@@ -199,7 +205,8 @@ public final class FloorAttestor {
         long keep = current < 0 ? -1 : ids.get(current)[0];
         if (facts != null && current < 0) {
             final FloorAttestation next = new FloorAttestation(engineId, clusterId, genesisId, memberId,
-                    facts.anchor(), facts.witnesses(), facts.margin(), maxSeq + 1);
+                    facts.anchor(), facts.witnesses(), facts.margin(), facts.anchorTerm(), facts.marginTerm(),
+                    maxSeq + 1);
             keep = write(next);
             counters.increment(ShadowHousekeeping.Counter.ATTESTATIONS_TOTAL);
             System.out.println("[SHADOW-ATTEST] member " + memberId + " attests anchor=" + facts.anchor()

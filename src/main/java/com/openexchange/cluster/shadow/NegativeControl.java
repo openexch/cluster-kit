@@ -56,6 +56,8 @@ enum NegativeControl {
     RETENTION_ANCHOR_PIN_OFF,
     /** Retention does not pin the restore base at or below P_cm: without an anchor only the newest is pinned. */
     RETENTION_BASE_PIN_OFF,
+    /** Retention does not pin the newest position two producers computed alike. */
+    RETENTION_PAIR_PIN_OFF,
     /** Retention does not pin the base of a leader that left at an election the log still reaches back to. */
     RETENTION_RETURN_PIN_OFF,
     /** A term's pin for a former leader ends at the term's own base, not at the next term's. */

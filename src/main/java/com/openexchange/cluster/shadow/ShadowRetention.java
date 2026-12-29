@@ -27,7 +27,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *       the newest VERIFIED shadow (the anchor rule, which {@link ShadowCatalog#purge} also enforces), and the restore
  *       base: the newest VERIFIED position at or below P_cm and the one below it, witnessed or not. The floor has no
  *       anchor while the witnesses are not counted (after a restart, with one producer); the base this node restores
- *       from does not depend on that. At most three positions are pinned by these: an anchor above P_cm is the newest
+ *       from does not depend on that. Also the newest VERIFIED position two producers computed alike, while the log
+ *       is held down to it: a restore prefers it to a newer image of one producer. Without it at most three
+ *       positions are pinned by these: an anchor above P_cm is the newest
  *       position, an anchor at P_cm is the base. Under the
  *       two-producer anchor rule the anchor is the witnessed position (every copy of it is kept), while a
  *       single-producer newest VERIFIED stays pinned as the newest.
@@ -52,6 +54,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *       (unknown), ACTIVE (being written), TOO_SHORT and NO_TRAILER (a crashed write the writer owns). They are
  *       counted {@code shadow_retention_skipped_non_usable{state}}; removing them is an operator action
  *       ({@code force} plus a reason).</li>
+ *   <li>An image that holds entries the cluster dropped ({@link ShadowCatalog#good}) is no pin and takes the place of
+ *       no other image; its copies go like any older one's.</li>
  *   <li>Nothing is purged while the scan cannot answer ({@code !scan.known()}).</li>
  * </ul>
  *
@@ -169,6 +173,12 @@ public final class ShadowRetention implements AutoCloseable {
                     .filter(p -> p <= e.latestSnapshotPosition())
                     .boxed().sorted(Comparator.reverseOrder()).limit(2).forEach(pins::add);
         }
+        if (logStart != null && !off.contains(NegativeControl.RETENTION_PAIR_PIN_OFF)) {
+            // while the log reaches it, a restore prefers it to any image of one producer
+            final long from = logStart.getAsLong();
+            scan.verified().stream().filter(LogicalShadow::pair).mapToLong(LogicalShadow::logPosition)
+                    .filter(p -> p >= from).max().ifPresent(pins::add);
+        }
         return pins;
     }
 
@@ -224,20 +234,24 @@ public final class ShadowRetention implements AutoCloseable {
         if (closed || scan == null || !scan.known()) {
             return Pass.notRun();
         }
-        final ShadowFloor.Evaluation e = floor.evaluate(scan);
-        final Set<Long> own = ownPins(scan, e);
+        final Scan good = catalog.good(scan);
+        final ShadowFloor.Evaluation e = floor.evaluate(good);
+        Set<Long> own;
         Set<Long> returning;
         try {
-            returning = returningPins(scan);
+            own = ownPins(good, e);
+            returning = returningPins(good);
         } catch (final RuntimeException unreadable) {
             if (!off.contains(NegativeControl.RETENTION_UNREADABLE_TERMS_PURGE)) {
                 System.err.println("[SHADOW-RETENTION] the log's start or its terms are unreadable, nothing is purged: "
                         + unreadable);
                 return Pass.notRun();
             }
+            own = Set.of();
             returning = Set.of();
         }
-        final Set<Long> newest = newestUsable(scan);
+        final Set<Long> newest = newestUsable(good);
+        newest.addAll(newestUsable(scan)); // an image of dropped entries takes no other's place and is not pulled again
         reportReturningPins(returning, own, newest);
         final Set<Long> pins = new TreeSet<>(own);
         pins.addAll(returning);
@@ -328,8 +342,9 @@ public final class ShadowRetention implements AutoCloseable {
             final Scan s = catalog.scan();
             final ShadowEntry target = s.entry(recordingId);
             if (target != null && target.header() != null && s.known()) {
-                final ShadowFloor.Evaluation e = floor.evaluate(s);
-                if (pins(s, e).contains(target.header().logPosition())) {
+                final Scan good = catalog.good(s);
+                final ShadowFloor.Evaluation e = floor.evaluate(good);
+                if (pins(good, e).contains(target.header().logPosition())) {
                     counters.increment(ShadowHousekeeping.Counter.PURGE_REFUSED_PINNED_TOTAL);
                     return new PurgeResult(PurgeResult.Kind.REFUSED, PURGE_CODE_PINNED,
                             "PURGE_REFUSED(PINNED): P=" + target.header().logPosition() + " is pinned by the floor "

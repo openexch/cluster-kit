@@ -32,6 +32,7 @@ public class CatchupWatchdogTest {
     private final AtomicInteger diagnoses = new AtomicInteger();
     private final AtomicInteger refusalsSeen = new AtomicInteger();
     private final AtomicInteger closes = new AtomicInteger();
+    private final AtomicInteger joins = new AtomicInteger();
     private volatile CatchupWatchdog.Diagnosis answer = new CatchupWatchdog.Diagnosis(3_105_056, 2, TERM, 3_145_728, null);
     private long now;
     private static final long TERM = 4;
@@ -50,6 +51,11 @@ public class CatchupWatchdogTest {
         public CatchupWatchdog.Diagnosis diagnose() {
             diagnoses.incrementAndGet();
             return answer;
+        }
+
+        @Override
+        public void onJoined() {
+            joins.incrementAndGet();
         }
 
         @Override
@@ -122,6 +128,19 @@ public class CatchupWatchdogTest {
         lf.awaitStop();
         lf.finish();
         assertEquals(List.of(78), halts);
+    }
+
+    @Test
+    public void theProbeIsToldOnlyThatTheMemberJoined() {
+        final CatchupWatchdog w = watchdog(lifecycle());
+        assertFalse(failedAttempt(w));
+        assertEquals("not while it fails", 0, joins.get());
+        state.set(ElectionState.CLOSED.code());
+        assertFalse(w.poll(now += 1_000_000));
+        assertEquals(1, joins.get());
+        assertFalse(failedAttempt(w));
+        assertEquals("the next failure starts it again", 2, refusalsSeen.get());
+        assertEquals(1, joins.get());
     }
 
     /**

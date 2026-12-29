@@ -177,19 +177,27 @@ final class ReplicaFence {
             halt.fatal(why);
             return;
         }
-        int purged;
-        try {
-            purged = pending.await(purgeWaitMs);
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            purged = -1;
-        }
-        if (purged < 0) {
+        if (!finished(pending)) {
             final int n = pending.suspects();
             System.err.println("[REPLICA] CRITICAL: history fence: purge of " + (n < 0 ? "?" : Integer.toString(n))
                     + " suspect shadows did not finish in " + purgeWaitMs + " ms: wipe BASE_DIR");
         }
         halt.fatal(why);
+    }
+
+    private boolean finished(final Pending pending) {
+        try {
+            return pending.await(purgeWaitMs) >= 0;
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** Purges this replica's own shadows above {@code position} and waits for it; false when it did not finish. */
+    boolean purgeAbove(final long position, final String why) {
+        final SuspectPurge p = purge;
+        return p != null && finished(p.request(position, why));
     }
 
     /** Housekeeping pass: the record of the hold until it is on disk, only then the hold's own bound. */

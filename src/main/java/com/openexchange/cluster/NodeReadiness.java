@@ -25,6 +25,8 @@ public final class NodeReadiness {
     private volatile boolean started;
     private volatile boolean stopping;
     private volatile String terminalReason;
+    /** Null, or what {@link MemberDroppedEntries} says until the member is ready again. */
+    private volatile String droppedEntries;
     private volatile Role role;
     private volatile Evidence evidence;
     // Service-thread-owned checkpoint state. Hold a target until applied rather
@@ -75,6 +77,11 @@ public final class NodeReadiness {
     /** Terminal for this process incarnation; restarting does not itself repair state. */
     public void needsReseed(final String reason) {
         terminalReason = reason == null ? "unspecified" : reason;
+    }
+
+    /** The text of an open finding of dropped entries, for the other members and the operator; null: none. */
+    void droppedEntries(final String text) {
+        droppedEntries = text;
     }
 
     /** Withdraw evidence when its source disappears, closes or changes during a read. */
@@ -149,6 +156,7 @@ public final class NodeReadiness {
         final Evidence e = evidence;
         final long now = clock.getAsLong();
         final String reason = reason(e, now, knownTick, tick);
+        final String dropped = droppedEntries;
         final String detail = "role=" + (e == null ? role : e.role) + " recovery=" + reason
                 + " source=" + (e == null ? -1 : e.source)
                 + " term=" + (e == null ? -1 : e.term)
@@ -159,7 +167,8 @@ public final class NodeReadiness {
                 + " observationAgeMs=" + (e == null ? -1 : TimeUnit.NANOSECONDS.toMillis(age(now, e.observedNs)))
                 + " consensusAgeMs=" + (e == null ? -1 : e.consensusAgeMs)
                 + " maxLagBytes=" + MAX_APPLY_LAG_BYTES
-                + " maxCheckpointAgeMs=" + MAX_CHECKPOINT_AGE_MS;
+                + " maxCheckpointAgeMs=" + MAX_CHECKPOINT_AGE_MS
+                + (dropped == null ? "" : " " + dropped);
         return new Probe(knownTick && age(now, tick) < livenessStaleNs, reason.equals("ready"), detail);
     }
 

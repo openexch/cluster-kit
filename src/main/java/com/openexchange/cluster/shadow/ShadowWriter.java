@@ -407,6 +407,33 @@ public final class ShadowWriter {
         }
     }
 
+    /** The header of an image but for its digest: what {@link ShadowImageBlock} puts in front of the engine image. */
+    private ShadowHeader draft(final long genesisId, final int payloadLength, final int engineId, final ShadowKind kind,
+                               final LogCursor at, final ShadowIdentitySource id) {
+        return new ShadowHeader(engineId, producer.clusterId(), kind == null ? 0 : kind.code(),
+                producer.kind().code(), producer.producerId(), producerSeq, genesisId, at.logPosition(),
+                at.leadershipTermId(), at.termBaseLogPosition(), at.clusterTime(), id.journalEnabled() ? 1 : 0,
+                id.journalSeq(), payloadLength <= 0 ? payloadLength : (long)ShadowImageBlock.LENGTH + payloadLength, 0,
+                chunkLength, id.payloadLayoutHint());
+    }
+
+    /**
+     * The payload digest a write of this image would carry, on the writing thread; nothing is written.
+     *
+     * @throws IllegalStateException a write would refuse the image's cursor or identity
+     */
+    long payloadDigest(final ShadowWriterThread.Request r) {
+        final ShadowHeader draft = draft(r.identity().genesisId(), r.image().payloadLength(), r.engineId(), r.kind(),
+                r.at(), r.identity());
+        final ShadowHeader.Problem problem = draft.validate(ShadowHeader.Options.forEngine(r.engineId()));
+        if (problem != null || draft.genesisId() <= 0) {
+            throw new IllegalStateException("the image's header is refused: " + problem + " " + draft);
+        }
+        ShadowImageBlock.encode(draft, r.image().buffer(), ShadowHeader.LENGTH);
+        final int length = ShadowImageBlock.LENGTH + r.image().payloadLength();
+        return PayloadDigest.of(new UnsafeBuffer(r.image().buffer(), ShadowHeader.LENGTH, length), 0, length);
+    }
+
     private WriteResult doWrite(final ShadowImageBuffer image, final int engineId, final ShadowKind kind,
                                 final LogCursor at, final ShadowIdentitySource id) {
         Objects.requireNonNull(image, "image");
@@ -432,11 +459,7 @@ public final class ShadowWriter {
                     + lastWrittenPosition);
         }
         // W3
-        final ShadowHeader draft = new ShadowHeader(engineId, producer.clusterId(), kind == null ? 0 : kind.code(),
-                producer.kind().code(), producer.producerId(), producerSeq, genesisId, at.logPosition(),
-                at.leadershipTermId(), at.termBaseLogPosition(), at.clusterTime(), id.journalEnabled() ? 1 : 0,
-                id.journalSeq(), payloadLength <= 0 ? payloadLength : (long)ShadowImageBlock.LENGTH + payloadLength, 0,
-                chunkLength, id.payloadLayoutHint());
+        final ShadowHeader draft = draft(genesisId, payloadLength, engineId, kind, at, id);
         final ShadowHeader.Problem problem = draft.validate(ShadowHeader.Options.forEngine(engineId));
         final boolean cursorOff = off.contains(NegativeControl.CURSOR_CHECK_OFF) && problem != null
                 && ("clusterTime".equals(problem.field()) || "term".equals(problem.field())

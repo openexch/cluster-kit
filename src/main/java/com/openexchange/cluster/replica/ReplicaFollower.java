@@ -1075,8 +1075,8 @@ public final class ReplicaFollower implements Runnable, AutoCloseable {
 
     /** The backup files the leader's last term right after it began to record; what comes later the guard finds. */
     private void awaitTerms() {
-        final long deadline = clock.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (running && !KnownTerms.read(cfg.clusterDir(), backupLog).any() && clock.nanoTime() - deadline < 0) {
+        final long deadlineNs = clock.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (running && !KnownTerms.read(cfg.clusterDir(), backupLog).any() && clock.nanoTime() - deadlineNs < 0) {
             readiness.followerTick();
             sleepQuietly(20);
         }

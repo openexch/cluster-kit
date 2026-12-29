@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The pom of the published artifact, not a build: build.py makes the jar. Like the official aeron-all it names no
+     dependency; Agrona 2.7.2 comes from the consumer. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.openexchange</groupId>
+    <artifactId>aeron-all</artifactId>
+    <version>1.54.3-oe.1</version>
+    <packaging>jar</packaging>
+    <name>Aeron 1.54.3, modified by Open Exchange</name>
+    <description>The official io.aeron:aeron-all 1.54.3 with a changed consensus module. Not a release of the Aeron project.</description>
+    <url>https://github.com/openexch/cluster-kit/tree/main/aeron</url>
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+    <scm>
+        <url>https://github.com/openexch/cluster-kit</url>
+    </scm>
+</project>

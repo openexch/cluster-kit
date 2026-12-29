@@ -1,0 +1,36 @@
+{
+  "group": "com.openexchange",
+  "artifact": "aeron-all",
+  "version": "1.54.3-oe.1",
+  "inputs": {
+    "jar": {
+      "path": "io/aeron/aeron-all/1.54.3/aeron-all-1.54.3.jar",
+      "sha256": "b801d0ef08aebddbeabd4363a05b83a1754fb6bacba186beb90403b295efacab"
+    },
+    "sources": {
+      "path": "io/aeron/aeron-all/1.54.3/aeron-all-1.54.3-sources.jar",
+      "sha256": "92e04b626aa8003c887893ed3260c9376747f8abf2f47d970f6e9d4d4f6848fd"
+    },
+    "agrona": {
+      "path": "org/agrona/agrona/2.7.2/agrona-2.7.2.jar",
+      "sha256": "eb32ab584c6bd7574c9ff15880841b3cda21b7e5a4ffb7b46c697c418d5d089e"
+    }
+  },
+  "patch": {
+    "path": "aeron-1.54.3.patch",
+    "sha256": "54d6495df39791b9d4eb98cd130413dec986184a45236d54c7960dfc9e9414e5"
+  },
+  "sources": [
+    "io/aeron/cluster/ClusterMember.java",
+    "io/aeron/cluster/ConsensusModuleAgent.java",
+    "io/aeron/cluster/Election.java"
+  ],
+  "classes": {
+    "io/aeron/cluster/ClusterMember.class": "e1cadad4a8143970f8b59a87e3a25d8b2430f22fdfcf250d5c004dea92370045",
+    "io/aeron/cluster/ConsensusModuleAgent$1.class": "0806fa8426f9340b29171cec4adc47c0f8e03273d9d153a09ea6769385a631d3",
+    "io/aeron/cluster/ConsensusModuleAgent.class": "4b3439ede9f908143bc7652d00b36df891898fb46b7d408e4c265703d10537ee",
+    "io/aeron/cluster/Election$1.class": "6dbaa42fa818075b0448faf0a64d998e4889c180907160c591db2cf378d99a6c",
+    "io/aeron/cluster/Election.class": "6d1a2e5c607372d89d3e43c0312ea53289046ab179012bb32b74d7077878a3d9"
+  },
+  "jar_sha256": "0c7ad22d2cadad9f500642a8a888af8341ab0e9c6420bfe2253b03552aa46690"
+}

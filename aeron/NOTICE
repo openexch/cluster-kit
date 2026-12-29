@@ -1,0 +1,18 @@
+com.openexchange:aeron-all, a modified copy of Aeron
+Modifications copyright 2026 Ziya Emre Bulutlar
+
+This is Aeron 1.54.3 (https://github.com/aeron-io/aeron), licensed under the Apache License, Version 2.0 (see
+../LICENSE), modified by Open Exchange. It is not a release of the Aeron project and is not endorsed by it.
+
+Changed files, each marked "Modified by openexchange" in its header:
+
+  io/aeron/cluster/ClusterMember.java
+  io/aeron/cluster/ConsensusModuleAgent.java
+  io/aeron/cluster/Election.java
+
+aeron-1.54.3.patch holds every change. All other content is that of the official io.aeron:aeron-all 1.54.3 jar, which
+also contains:
+
+  HdrHistogram 2.2.2, relocated as io.aeron.shadow.org.HdrHistogram
+    (https://github.com/HdrHistogram/HdrHistogram). Released to the public domain (CC0 1.0) and also offered under the
+    BSD 2-Clause License; its licence text is in the jar as META-INF/LICENSE.txt.

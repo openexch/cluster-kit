@@ -199,7 +199,7 @@ public final class ArchiveBoot {
                     "reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
             case "LOG_DATA_MISSING" -> "acknowledged log is missing on disk: copy the directory aside as evidence,"
                     + " check the disk, reseed this member " + EngineLifecycle.JOURNAL_ASIDE;
-            case DroppedEntriesStart.NEEDS_REPAIR -> "every snapshot here holds entries the cluster dropped: make this"
+            case DroppedEntriesStart.NEEDS_REPAIR -> "no start from here leads past the entries the cluster dropped: make this"
                     + " member again from another one (repair), " + EngineLifecycle.JOURNAL_ASIDE;
             case DroppedEntriesStart.MARK_UNREADABLE -> "the file that names the entries the cluster dropped cannot be"
                     + " read, so no snapshot here can be trusted: check the disk, then make this member again from"

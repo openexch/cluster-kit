@@ -126,6 +126,17 @@ public class DroppedEntriesReplicaTest {
         return n.running() && n.isLeader() && n.electionState() == ElectionState.CLOSED.code();
     }
 
+    private boolean inOneTerm() {
+        for (int id = 0; id < 3; id++) {
+            final ThreeMemberCluster.Node n = cluster.node(id);
+            if (n.electionState() != ElectionState.CLOSED.code()
+                    || n.leadershipTermId() != cluster.node(0).leadershipTermId()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private HashChainEngine member(final int id) {
         return ((ReplicaProcessSmokeTest.MirrorService) cluster.node(id).service.mirror).hash;
     }
@@ -235,6 +246,9 @@ public class DroppedEntriesReplicaTest {
             ThreeMemberCluster.await("the next leader: " + cluster.describe(), 40_000,
                     () -> leads((l + 1) % 3) || leads((l + 2) % 3));
             cluster.node(l).cut = false;
+            // until it is back in the term it can still ask for votes in a higher one: the leader and the client's
+            // session would go in the middle of a send, and the next round waits for that send with two members muted
+            ThreeMemberCluster.await("all members in one term: " + cluster.describe(), 40_000, this::inOneTerm);
             send(20);
             equal(b, cluster.awaitLeader(30_000).id);
             assertEquals("round " + round, List.of(), restarts);

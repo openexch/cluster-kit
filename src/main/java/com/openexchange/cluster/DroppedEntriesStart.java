@@ -20,7 +20,8 @@ import java.util.function.Consumer;
  * does it. Nothing is deleted: the entries and their recordings stay for whoever looks into it, and the library starts
  * from the good one and applies the log after it.</p>
  *
- * <p>When there is no good one nothing is changed, and the member needs a repair.</p>
+ * <p>When there is no good one nothing is changed, and the member needs a repair. So it does when a process that started
+ * from an older snapshot found the same again: its own log still has the entries.</p>
  */
 final class DroppedEntriesStart {
 
@@ -37,6 +38,10 @@ final class DroppedEntriesStart {
     static String apply(final File clusterDir, final ArchiveCatalogFile.Catalog archive, final Consumer<String> log) {
         if (!new File(clusterDir, RecordingLog.RECORDING_LOG_FILE_NAME).exists()) {
             return null;
+        }
+        final DroppedEntriesMark.Line again = DroppedEntriesMark.foundAgain(clusterDir);
+        if (again != null) {
+            return "found_again=1 term=" + again.term() + " later_term=" + again.laterTerm() + " base=" + again.base();
         }
         final KnownTerms terms = KnownTerms.read(clusterDir);
         try (RecordingLog recordingLog = new RecordingLog(clusterDir, false)) {

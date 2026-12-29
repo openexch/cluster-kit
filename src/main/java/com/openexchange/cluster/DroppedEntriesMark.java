@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -24,6 +25,10 @@ import java.util.List;
  * them: {@code cut/1}, the member's own log holds none of these entries any more, and {@code ready/1}, the member was
  * ready again. What is after the last line end says nothing: a line that a crash
  * cut, or the {@link #reserve reserve}. Any other line that cannot be read is refused.</p>
+ *
+ * <p>A line {@code not-begun/1} is no finding, and only the member's own look at its recording log reads it
+ * ({@link NotBegun}). It is about the cluster's log, not about this directory, so it stays true in a directory that is
+ * made again.</p>
  *
  * <p>The reserve is written while the member is healthy, so a line goes over bytes the file has already and needs no
  * room on the disk. A finding on a full disk may be in no other file: the recording log cannot take the later term
@@ -51,6 +56,23 @@ final class DroppedEntriesMark {
     record Line(long term, long applied, long laterTerm, long base) {
         String text() {
             return FORMAT + " term=" + term + " applied=" + applied + " later_term=" + laterTerm + " base=" + base;
+        }
+    }
+
+    private static final String NOT_BEGUN = "not-begun/1";
+
+    /**
+     * The recording log has {@code laterTerm} at {@code base}, and this member saw its log go on there with an entry of
+     * {@code entryTerm}: the later term did not begin there.
+     */
+    record NotBegun(long recordingId, long laterTerm, long base, long entryTerm) {
+        String text() {
+            return NOT_BEGUN + " recording=" + recordingId + " later_term=" + laterTerm + " base=" + base + " entry_term="
+                    + entryTerm;
+        }
+
+        boolean is(final KnownTerms.Term t) {
+            return recordingId == t.recordingId() && laterTerm == t.id() && base == t.base();
         }
     }
 
@@ -88,11 +110,25 @@ final class DroppedEntriesMark {
                 if (READY.equals(line) ? ready : cut) {
                     out.clear();
                 }
+            } else if (line.startsWith(NOT_BEGUN)) {
+                notBegun(clusterDir, line);
             } else {
                 out.add(parse(clusterDir, line));
             }
         }
         return out;
+    }
+
+    /** The filed terms this member saw not begin at their base. */
+    static List<NotBegun> notBegun(final File clusterDir) {
+        final String text = text(clusterDir);
+        return text.substring(0, text.lastIndexOf('\n') + 1).lines().filter(l -> l.startsWith(NOT_BEGUN))
+                .map(l -> notBegun(clusterDir, l)).toList();
+    }
+
+    private static NotBegun notBegun(final File clusterDir, final String line) {
+        final long[] v = values(clusterDir, line, NOT_BEGUN, "recording=", "later_term=", "base=", "entry_term=");
+        return new NotBegun(v[0], v[1], v[2], v[3]);
     }
 
     /** The last finding while the member was not ready since, or null. */
@@ -104,6 +140,22 @@ final class DroppedEntriesMark {
     /** The findings whose entries this member's log recording may still hold, above the lowest of their bases. */
     static List<Line> uncut(final File clusterDir) {
         return since(clusterDir, true, true);
+    }
+
+    /**
+     * A finding that a later process made again, or null. The log is still not cut, so a start from an older snapshot
+     * applies the same entries once more: it does not lead out of the finding.
+     */
+    static Line foundAgain(final File clusterDir) {
+        final List<Line> uncut = uncut(clusterDir);
+        for (int i = 1; i < uncut.size(); i++) {
+            final Line line = uncut.get(i);
+            if (uncut.subList(0, i).stream().anyMatch(b -> b.term() == line.term() && b.laterTerm() == line.laterTerm()
+                    && b.base() == line.base())) {
+                return line;
+            }
+        }
+        return null;
     }
 
     /** Why the mark cannot be read, as {@code key=value} without a blank, or null: it can, or there is none. */
@@ -119,11 +171,15 @@ final class DroppedEntriesMark {
     }
 
     private static Line parse(final File clusterDir, final String line) {
+        final long[] v = values(clusterDir, line, FORMAT, "term=", "applied=", "later_term=", "base=");
+        return new Line(v[0], v[1], v[2], v[3]);
+    }
+
+    private static long[] values(final File clusterDir, final String line, final String format, final String... keys) {
         final String[] f = line.split(" ", -1);
-        final String[] keys = {"term=", "applied=", "later_term=", "base="};
         final long[] v = new long[keys.length];
         try {
-            if (f.length != keys.length + 1 || !FORMAT.equals(f[0])) {
+            if (f.length != keys.length + 1 || !format.equals(f[0])) {
                 throw new NumberFormatException("format");
             }
             for (int i = 0; i < keys.length; i++) {
@@ -135,11 +191,16 @@ final class DroppedEntriesMark {
         } catch (final NumberFormatException e) {
             throw new IllegalStateException(file(clusterDir) + " holds a line that cannot be read: '" + line + "'", e);
         }
-        return new Line(v[0], v[1], v[2], v[3]);
+        return v;
     }
 
     /** Adds one line and returns when it is on the disk. */
     static synchronized void append(final File clusterDir, final Line line) {
+        append(clusterDir, line.text());
+    }
+
+    /** As above. */
+    static synchronized void append(final File clusterDir, final NotBegun line) {
         append(clusterDir, line.text());
     }
 
@@ -192,10 +253,10 @@ final class DroppedEntriesMark {
             final byte[] blank = new byte[RESERVE];
             java.util.Arrays.fill(blank, (byte) ' ');
             write(channel, blank, end);
+            force(clusterDir);
         } catch (final IOException e) {
             throw new UncheckedIOException(file + " cannot be written: " + e.getMessage(), e);
         }
-        force(clusterDir);
     }
 
     private static FileChannel open(final Path file) throws IOException {
@@ -222,19 +283,37 @@ final class DroppedEntriesMark {
         channel.force(true);
     }
 
+    /** An interrupt of the thread, which closes a channel, is kept for after the line. */
     private static void append(final File clusterDir, final String line) {
         final Path file = file(clusterDir);
-        try (FileChannel channel = open(file)) {
-            write(channel, (line + '\n').getBytes(StandardCharsets.US_ASCII), lastLineEnd(channel));
-        } catch (final IOException e) {
-            throw new UncheckedIOException(file + " cannot be written: " + e.getMessage(), e);
+        boolean interrupted = false;
+        long at = -1;
+        try {
+            while (true) {
+                interrupted |= Thread.interrupted();
+                try (FileChannel channel = open(file)) {
+                    at = at < 0 ? lastLineEnd(channel) : at;
+                    write(channel, (line + '\n').getBytes(StandardCharsets.US_ASCII), at);
+                    force(clusterDir);
+                    return;
+                } catch (final ClosedByInterruptException again) {
+                    // at the same place: a line that is there twice would say that it was found twice
+                } catch (final IOException e) {
+                    throw new UncheckedIOException(file + " cannot be written: " + e.getMessage(), e);
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
-        force(clusterDir);
     }
 
-    private static void force(final File clusterDir) {
+    private static void force(final File clusterDir) throws ClosedByInterruptException {
         try (FileChannel dir = FileChannel.open(clusterDir.toPath(), StandardOpenOption.READ)) {
             dir.force(true); // the name of a new file
+        } catch (final ClosedByInterruptException e) {
+            throw e;
         } catch (final IOException e) {
             throw new UncheckedIOException(clusterDir + " cannot be forced", e);
         }

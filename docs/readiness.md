@@ -154,6 +154,22 @@ An equal position is an ordinary change of leader. Two sources are read:
 The report is recognised by its text. With another text the first source still
 ends the member before it writes a snapshot.
 
+A filed term need not have begun at its base. A leader-elect files its term, and
+names its base to the others, before it writes the term's event. When it gives
+the election up in between, the term before goes on at that position. A member
+passes such a term over only when it saw that itself: since this process started
+its own log (`archive` beside the cluster directory) got an entry of an earlier
+term at that base (`OwnLog`). It writes `not-begun/1` with the recording, the
+term, the base and the entry's term into the mark first, because a restart
+applies the same entries again. In doubt the filed term counts: for what was in
+the log before the start, for an archive or a line that cannot be read or
+written, and for a copy of the log (a replica's). The reported end is compared
+in the same way.
+
+The start rule and the start from an image do not read these lines. A snapshot or
+an image from the short stretch behind such a base is refused, and the member
+starts from an older one and applies the log over it.
+
 `MemberDroppedEntries` is what a member runs. At a finding `/ready` is 503
 (`recovery=needs-reseed:dropped-entries`), no snapshot and no image is written
 or handed over, the state check has no answer, one line starts with
@@ -166,7 +182,10 @@ newer one that is not good is marked invalid in the recording log, as
 `ClusterTool invalidate-latest-snapshot` does; its entry and its recordings
 stay. When no snapshot is good and the log does not begin at 0, the archive boot
 refuses with `NEEDS_REPAIR_DROPPED_ENTRIES`, and when the mark file cannot be read
-with `NEEDS_REPAIR_DROPPED_ENTRIES_MARK`. The engine then calls
+with `NEEDS_REPAIR_DROPPED_ENTRIES_MARK`. It refuses with the first of the two
+also when a process that started below the base found the same term and base
+again: the member's own log still has these entries, and another start would
+apply them once more. The engine then calls
 `MemberDroppedEntries.holdForRepair`: `/health` is 200, `/ready` is 503 with
 `recovery=needs-repair:dropped-entries`, nothing of Aeron runs. Only a repair
 ends that: it makes the member again from another one.
@@ -195,5 +214,14 @@ Limits:
 - A member that starts from a snapshot copied from another member gets `cut/1`
   only at its next term event. Ended before that, its next start can refuse the
   snapshot; make it again from another one then.
+- A finding can still be made on a member whose state is right:
+  - It ended after its log went on behind the base of a term that did not begin
+    and before the next look, at most about 50 ms later, wrote the line. No later
+    process can tell these entries from dropped ones. The next one finds them, the
+    one after it finds them again, and then the member needs a repair.
+  - A leader that has such a term in its recording log makes it cut its log
+    there. It ends once and starts from an older snapshot.
+  - It starts with a snapshot from behind such a base and has none older than the
+    base. It needs a repair.
 - A replica has no hold for a repair: when the mark in its `BASE_DIR` cannot be
   read, it fails with that error.

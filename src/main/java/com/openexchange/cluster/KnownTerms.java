@@ -20,13 +20,18 @@ import java.util.List;
  * only one that knows the term can win the next election, and that term begins at the end of the winner's log.</p>
  *
  * <p>The terms are the valid term entries of the {@link RecordingLog} and the lines of the {@link DroppedEntriesMark}.
- * A term entry that is filed late has a higher base, never a lower one, so an incomplete list can miss a finding and
- * cannot make one up.</p>
+ * An incomplete list can miss a finding.</p>
+ *
+ * <p>A filed term need not have begun at its base. A leader-elect files its term, and names its base to the others,
+ * before it writes the term's event; when it gives the election up in between, the term before goes on there. The
+ * recording log does not show it, so without more every filed term counts and in doubt the state is not good. A member
+ * that saw its log go on there has it in its mark ({@link DroppedEntriesMark.NotBegun}) and passes such a term over
+ * while it applies its log. A start from a snapshot or an image does not: it takes an older one then.</p>
  */
 public final class KnownTerms {
 
     /** One term: its base and, when the recording log has it, its end ({@code -1}: open). */
-    private record Term(long id, long base, long end) {
+    record Term(long id, long base, long end, long recordingId) {
     }
 
     /** Where the log of a term ends for the cluster: the lowest base of the later terms, and the term that has it. */
@@ -58,11 +63,11 @@ public final class KnownTerms {
         final List<Term> terms = new ArrayList<>();
         for (final RecordingLog.Entry e : entries) {
             if (e.type == RecordingLog.ENTRY_TYPE_TERM && e.isValid) {
-                terms.add(new Term(e.leadershipTermId, e.termBaseLogPosition, e.logPosition));
+                terms.add(new Term(e.leadershipTermId, e.termBaseLogPosition, e.logPosition, e.recordingId));
             }
         }
         for (final DroppedEntriesMark.Line m : marks) {
-            terms.add(new Term(m.laterTerm(), m.base(), -1));
+            terms.add(new Term(m.laterTerm(), m.base(), -1, -1));
         }
         return new KnownTerms(List.copyOf(terms));
     }
@@ -87,6 +92,23 @@ public final class KnownTerms {
     public Bound passed(final long term, final long position) {
         final Bound bound = boundOf(term);
         return bound != null && bound.base() < position ? bound : null;
+    }
+
+    /** As above, but a term that did not begin at its base counts only for a state older than the entry seen there. */
+    Bound passed(final long term, final long position, final List<DroppedEntriesMark.NotBegun> notBegun) {
+        Bound lowest = null;
+        for (final Term t : terms) {
+            if (t.id() > term && t.base() < position && (lowest == null || t.base() < lowest.base())
+                    && notBegun.stream().noneMatch(n -> n.is(t) && n.entryTerm() <= term)) {
+                lowest = new Bound(t.id(), t.base());
+            }
+        }
+        return lowest;
+    }
+
+    /** The terms the recording log has, with the recording each is in. */
+    List<Term> filed() {
+        return terms.stream().filter(t -> t.recordingId() >= 0).toList();
     }
 
     /**

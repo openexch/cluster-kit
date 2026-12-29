@@ -9,8 +9,10 @@ import java.io.File;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
@@ -31,6 +33,12 @@ import java.util.function.Consumer;
  * <p>After such a report the end the recording log gives for the current term counts too, when it was written in this
  * process: the library writes it when it cuts, before the later term is filed. Without the report it does not count: an
  * end can also be left over from a shutdown.</p>
+ *
+ * <p>A filed term, or a reported end, does not count where a member saw its own log go on ({@link OwnLog}). For a filed
+ * term that is written into the mark before it is used, because a restart applies the same entries again and cannot see
+ * it any more. Every look searches the filed terms that have no
+ * answer yet, so the line is there soon after the entry. A copy of
+ * the log is not looked into: nobody cuts it.</p>
  *
  * <p>A finding is final. The service thread gets a {@link Stop} from every call, the {@link DroppedEntriesMark} is on
  * the disk before anybody is told, and then the reaction runs, once.</p>
@@ -82,6 +90,8 @@ public final class DroppedEntries implements AutoCloseable {
 
     private final File clusterDir;
     private final RecordingLogReader recordingLog;
+    /** Null for a copy of the log. */
+    private final OwnLog ownLog;
     private final Consumer<Finding> reaction;
     /** Null: nobody asks this directory's mark how far its log is the cluster's. */
     private final Consumer<String> cutUnwritten;
@@ -110,6 +120,12 @@ public final class DroppedEntries implements AutoCloseable {
     /** Guarded by this: the last recording log read and its terms; the reader gives the same one until it changed. */
     private RecordingLog readLog;
     private KnownTerms readTerms;
+    /** Guarded by this: the filed terms that did not begin at their base; null until the service starts. */
+    private List<DroppedEntriesMark.NotBegun> notBegun;
+    /** Guarded by this: the filed terms with the event of a term at their base, as {@link #key}. */
+    private final Set<DroppedEntriesMark.NotBegun> begun = new HashSet<>();
+    /** Guarded by this: the end the current term went on at, after a reported cut; -1: none. */
+    private long wentOnAt = -1;
     /** Guarded by this: the terms every earlier position was compared with; their positions change no more. */
     private KnownTerms earlierCompared;
 
@@ -126,7 +142,7 @@ public final class DroppedEntries implements AutoCloseable {
     }
 
     /**
-     * For a member, which starts again in the same directory.
+     * For a member, which starts again in the same directory and has its archive in {@code archive} beside it.
      *
      * @param cutUnwritten ends the member, with the reason, when the mark cannot say that the log is cut; runs once, on
      *                     the service thread
@@ -135,6 +151,8 @@ public final class DroppedEntries implements AutoCloseable {
                           final Consumer<String> cutUnwritten, final Consumer<String> log) {
         this.clusterDir = Objects.requireNonNull(clusterDir, "clusterDir");
         this.recordingLog = new RecordingLogReader(clusterDir, clock);
+        this.ownLog = cutUnwritten == null ? null
+                : new OwnLog(new File(clusterDir.getAbsoluteFile().getParentFile(), "archive"));
         this.reaction = Objects.requireNonNull(reaction, "reaction");
         this.cutUnwritten = cutUnwritten;
         this.log = Objects.requireNonNull(log, "log");
@@ -150,6 +168,14 @@ public final class DroppedEntries implements AutoCloseable {
 
     /** The service starts from an image of {@code term} at {@code position}. */
     public void startedAt(final long term, final long position) {
+        synchronized (this) {
+            if (ownLog != null) {
+                ownLog.started();
+                if (notBegun == null) {
+                    notBegun = new ArrayList<>(DroppedEntriesMark.notBegun(clusterDir));
+                }
+            }
+        }
         enter(term, position);
         check();
     }
@@ -215,6 +241,7 @@ public final class DroppedEntries implements AutoCloseable {
             this.position = position;
             cutInTerm = false;
             bound = Long.MAX_VALUE;
+            wentOnAt = -1;
             final KnownTerms now = read();
             endAtFirst = now == null ? -1 : now.endOf(term);
         } else {
@@ -329,7 +356,7 @@ public final class DroppedEntries implements AutoCloseable {
             }
             try {
                 look();
-            } catch (final RuntimeException failed) {
+            } catch (final RuntimeException | Error failed) {
                 say("CRITICAL: looking for dropped entries failed, it is tried again: " + failed);
             }
             LockSupport.parkNanos(this, TimeUnit.MILLISECONDS.toNanos(LOOK_MS));
@@ -358,9 +385,17 @@ public final class DroppedEntries implements AutoCloseable {
         if (known == null) {
             return null; // tried again at the next look; the report of a cut stays
         }
+        final long end = term < 0 ? -1 : known.endOf(term);
+        final boolean ended = end >= 0 && end != endAtFirst; // written in this process
+        if (ownLog != null && notBegun != null) {
+            if (ended && (cut || cutInTerm)) { // cut there
+                known.filed().stream().filter(t -> t.id() == term).forEach(t -> ownLog.endedAt(t.recordingId(), end));
+            }
+            search(known);
+        }
         if (known != earlierCompared) {
             for (final Applied a : earlier) {
-                final KnownTerms.Bound b = known.passed(a.term(), a.position());
+                final KnownTerms.Bound b = passed(known, a.term(), a.position());
                 if (b != null) {
                     return new Finding(a.term(), a.position(), b.laterTerm(), b.base());
                 }
@@ -368,24 +403,77 @@ public final class DroppedEntries implements AutoCloseable {
             earlierCompared = known;
         }
         final long applied = (long) POSITION.getOpaque(this);
-        final KnownTerms.Bound b = term < 0 ? null : known.passed(term, applied);
+        final KnownTerms.Bound b = term < 0 ? null : passed(known, term, applied);
         if (b != null) {
             return new Finding(term, applied, b.laterTerm(), b.base());
         }
         if (cut) {
             cutInTerm = true;
             reported = false;
+            wentOnAt = -1;
         }
-        if (cutInTerm && term >= 0) {
-            final long end = known.endOf(term);
-            if (end >= 0 && end != endAtFirst) {
-                bound = end;
-                if (applied > end) {
-                    return new Finding(term, applied, term + 1, end);
-                }
+        if (cutInTerm && ended && end != wentOnAt) {
+            if (goesOn(known, end)) {
+                wentOnAt = end;
+                bound = Long.MAX_VALUE;
+                return null;
+            }
+            bound = end;
+            if (applied > end) {
+                return new Finding(term, applied, term + 1, end);
             }
         }
         return null;
+    }
+
+    private KnownTerms.Bound passed(final KnownTerms known, final long term, final long position) {
+        final KnownTerms.Bound filed = known.passed(term, position);
+        if (filed == null || ownLog == null || notBegun == null) {
+            return filed;
+        }
+        return known.passed(term, position, notBegun);
+    }
+
+    /** Whether the current term goes on where a reported cut ended it: who asked for the cut gave the election up. */
+    private boolean goesOn(final KnownTerms known, final long end) {
+        if (ownLog == null || notBegun == null) {
+            return false;
+        }
+        for (final KnownTerms.Term t : known.filed()) {
+            final long there = t.id() == term ? ownLog.termAt(t.recordingId(), end) : OwnLog.UNKNOWN;
+            if (there >= 0 && there <= term) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The filed term alone; its end can still be written. */
+    private static DroppedEntriesMark.NotBegun key(final KnownTerms.Term t) {
+        return new DroppedEntriesMark.NotBegun(t.recordingId(), t.id(), t.base(), -1);
+    }
+
+    /** Writes down each filed term that this process saw its log pass over. Without its line the term counts. */
+    private void search(final KnownTerms known) {
+        for (final KnownTerms.Term t : known.filed()) {
+            if (begun.contains(key(t)) || notBegun.stream().anyMatch(n -> n.is(t))) {
+                continue;
+            }
+            final long there = ownLog.termAt(t.recordingId(), t.base());
+            if (there == OwnLog.EVENT) {
+                begun.add(key(t));
+            } else if (there >= 0 && there < t.id()) {
+                final DroppedEntriesMark.NotBegun line = new DroppedEntriesMark.NotBegun(t.recordingId(), t.id(), t.base(),
+                        there);
+                try {
+                    DroppedEntriesMark.append(clusterDir, line);
+                    notBegun.add(line);
+                } catch (final RuntimeException e) {
+                    say("CRITICAL: it could not be written down that a filed term did not begin (" + line.text() + "): "
+                            + e);
+                }
+            }
+        }
     }
 
     private KnownTerms read() {

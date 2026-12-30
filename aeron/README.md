@@ -4,6 +4,14 @@
 replaced. The members of the matching engine and of the core run on it. Clients and the media driver can stay on the
 official Aeron 1.54.3: they speak the same protocol.
 
+This is not an official Aeron release. It is not made or endorsed by the Aeron project. The licence is Aeron's, Apache 2.0;
+`NOTICE` names the changed files, and each of them says in its header that it was modified.
+
+## Why
+
+The leader of 1.54.3 counts the position a member reports without looking at the leadership term it is from, see Aeron
+issue 2338. This copy is for the time until an official release changes that; the engines then go back to it.
+
 ## What is changed
 
 Three source files of the Java consensus module (`aeron-1.54.3.patch`):

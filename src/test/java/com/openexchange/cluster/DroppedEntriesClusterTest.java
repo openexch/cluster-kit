@@ -516,7 +516,26 @@ public class DroppedEntriesClusterTest {
         send(20);
     }
 
+    /**
+     * The leader sends its termination position once, and a member takes it only in the leader's term. One that is still
+     * on its way back is in an older term: it would stay up, and wait for a leader alone.
+     */
+    private void awaitAllInTheLeadersTerm() {
+        ThreeMemberCluster.await("every member in the leader's term: " + cluster.describe(), 60_000, () -> {
+            final ThreeMemberCluster.Node leader = cluster.leader();
+            for (int i = 0; leader != null && i < ThreeMemberCluster.MEMBERS; i++) {
+                final ThreeMemberCluster.Node n = cluster.node(i);
+                if (n.electionState() != ElectionState.CLOSED.code()
+                        || n.leadershipTermId() != leader.leadershipTermId()) {
+                    return false;
+                }
+            }
+            return leader != null;
+        });
+    }
+
     private void shutdownWithTheTool() {
+        awaitAllInTheLeadersTerm();
         final java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
         assertTrue(text.toString(), io.aeron.cluster.ClusterTool.shutdown(
                 cluster.clusterDir(cluster.awaitLeader(30_000).id), new java.io.PrintStream(text)));

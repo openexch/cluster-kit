@@ -1,0 +1,317 @@
+diff --git a/io/aeron/cluster/ClusterMember.java b/io/aeron/cluster/ClusterMember.java
+index 52b11bd..4550e6e 100644
+--- a/io/aeron/cluster/ClusterMember.java
++++ b/io/aeron/cluster/ClusterMember.java
+@@ -12,6 +12,8 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified by openexchange in December 2026: changed from the file of the same name in Aeron 1.54.3.
+  */
+ package io.aeron.cluster;
+ 
+@@ -53,6 +55,7 @@ public final class ClusterMember
+     private long changeCorrelationId = NULL_VALUE;
+     private long logPosition = NULL_POSITION;
+     private long timeOfLastAppendPositionNs = NULL_VALUE;
++    private long catchupLeadershipTermId = NULL_VALUE;
+     private ExclusivePublication publication;
+     private String consensusChannel;
+     private final String consensusEndpoint;
+@@ -146,6 +149,7 @@ public final class ClusterMember
+         candidateTermId = NULL_VALUE;
+         leadershipTermId = NULL_VALUE;
+         logPosition = NULL_POSITION;
++        catchupLeadershipTermId = NULL_VALUE;
+     }
+ 
+     /**
+@@ -877,23 +881,73 @@ public final class ClusterMember
+         {
+             if (member.isActive(nowNs, timeoutNs))
+             {
+-                long newPosition = member.logPosition;
+-                for (int i = 0; i < length; i++)
+-                {
+-                    final long rankedPosition = rankedPositions[i];
+-
+-                    if (newPosition > rankedPosition)
+-                    {
+-                        rankedPositions[i] = newPosition;
+-                        newPosition = rankedPosition;
+-                    }
+-                }
++                rankPosition(rankedPositions, member.logPosition);
+             }
+         }
+ 
+         return rankedPositions[length - 1];
+     }
+ 
++    static void rankPosition(final long[] rankedPositions, final long position)
++    {
++        long newPosition = position;
++        for (int i = 0; i < rankedPositions.length; i++)
++        {
++            final long rankedPosition = rankedPositions[i];
++
++            if (newPosition > rankedPosition)
++            {
++                rankedPositions[i] = newPosition;
++                newPosition = rankedPosition;
++            }
++        }
++    }
++
++    /**
++     * Position up to which the log of a member is known to be the same as the log of the leader.
++     * <p>
++     * A member that follows the leader's term has truncated its log to match before it reports that term. A member that
++     * is catching up records the leader's log, but it reports the last term it has replayed. Any other member reports
++     * the last term in its own log: up to the end of that term in the leader's log both logs came from the same leader,
++     * and nothing is known about what the member holds after it.
++     *
++     * @param leadershipTermId    of the leader.
++     * @param logLeadershipTermId of the last term in the log of the leader.
++     * @param recordingLog        of the leader.
++     * @return the position which can be counted towards the commit position of the leader.
++     */
++    long matchedLogPosition(
++        final long leadershipTermId, final long logLeadershipTermId, final RecordingLog recordingLog)
++    {
++        if (leadershipTermId == this.leadershipTermId || leadershipTermId == catchupLeadershipTermId)
++        {
++            return logPosition;
++        }
++
++        if (this.leadershipTermId > leadershipTermId)
++        {
++            return 0;
++        }
++
++        final RecordingLog.Entry nextTermEntry = recordingLog.findTermEntry(this.leadershipTermId + 1);
++        if (null != nextTermEntry)
++        {
++            return Math.min(logPosition, nextTermEntry.termBaseLogPosition);
++        }
++
++        return logLeadershipTermId == this.leadershipTermId ? logPosition : 0;
++    }
++
++    /**
++     * Leadership term in which the member has asked to catch up with the leader.
++     *
++     * @param leadershipTermId of the catchup, or {@link Aeron#NULL_VALUE} once the member reports its own log again.
++     */
++    void catchupLeadershipTermId(final long leadershipTermId)
++    {
++        this.catchupLeadershipTermId = leadershipTermId;
++    }
++
+     /**
+      * Has a quorum of members of appended a position to their local log.
+      *
+diff --git a/io/aeron/cluster/ConsensusModuleAgent.java b/io/aeron/cluster/ConsensusModuleAgent.java
+index f648f33..b117d1b 100644
+--- a/io/aeron/cluster/ConsensusModuleAgent.java
++++ b/io/aeron/cluster/ConsensusModuleAgent.java
+@@ -12,6 +12,8 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified by openexchange in December 2026: changed from the file of the same name in Aeron 1.54.3.
+  */
+ package io.aeron.cluster;
+ 
+@@ -932,6 +934,7 @@ final class ConsensusModuleAgent
+             }
+             else if (null != follower && logLeadershipTermId <= this.leadershipTermId)
+             {
++                follower.catchupLeadershipTermId(NULL_VALUE);
+                 updateMemberLogPosition(follower, logLeadershipTermId, logPosition);
+                 stopExistingCatchupReplay(follower);
+ 
+@@ -1163,6 +1166,12 @@ final class ConsensusModuleAgent
+         if (leadershipTermId <= this.leadershipTermId && Cluster.Role.LEADER == role)
+         {
+             final ClusterMember follower = clusterMemberByIdMap.get(followerMemberId);
++            if (null != follower && leadershipTermId == this.leadershipTermId)
++            {
++                follower.catchupLeadershipTermId(leadershipTermId);
++                updateMemberLogPosition(follower, follower.leadershipTermId(), logPosition);
++            }
++
+             if (null != follower && follower.catchupReplaySessionId() == NULL_VALUE)
+             {
+                 final ChannelUri channel = ChannelUri.parse(ctx.followerCatchupChannel());
+@@ -1182,7 +1191,9 @@ final class ConsensusModuleAgent
+     void onStopCatchup(final long leadershipTermId, final int followerMemberId)
+     {
+         logOnStopCatchup(memberId, leadershipTermId, followerMemberId);
+-        if (leadershipTermId == this.leadershipTermId && followerMemberId == memberId)
++        // in an election the start of the new term may be copied and not replayed yet
++        final long currentTermId = null != election ? election.leadershipTermId() : this.leadershipTermId;
++        if (leadershipTermId == currentTermId && followerMemberId == memberId)
+         {
+             if (null != catchupLogDestination)
+             {
+@@ -2025,7 +2036,7 @@ final class ConsensusModuleAgent
+             workCount += updateFollowerPosition(
+                 election.leader().publication(),
+                 nowNs,
+-                leadershipTermId,
++                election.leadershipTermId(),
+                 currentAppendPosition,
+                 APPEND_POSITION_FLAG_CATCHUP);
+             commitPosition.proposeMaxRelease(logAdapter.position());
+@@ -2926,8 +2937,23 @@ final class ConsensusModuleAgent
+ 
+     long quorumPositionBoundedByLeaderLog(final long leaderAppendPosition, final long nowNs)
+     {
+-        final long quorumPosition =
+-            ClusterMember.quorumPosition(activeMembers, rankedPositions, nowNs, leaderHeartbeatTimeoutNs);
++        // during an election `this.leadershipTermId` is still the one of the previous term
++        final long leadershipTermId = null != election ? election.leadershipTermId() : this.leadershipTermId;
++        final long logLeadershipTermId = null != election ? election.logLeadershipTermId() : leadershipTermId;
++
++        Arrays.fill(rankedPositions, 0);
++        for (final ClusterMember member : activeMembers)
++        {
++            if (member.isActive(nowNs, leaderHeartbeatTimeoutNs))
++            {
++                ClusterMember.rankPosition(
++                    rankedPositions,
++                    member.id() == memberId ? member.logPosition() :
++                    member.matchedLogPosition(leadershipTermId, logLeadershipTermId, recordingLog));
++            }
++        }
++        final long quorumPosition = rankedPositions[rankedPositions.length - 1];
++
+         // there are two main cases here:
+         // 1) `quorumPosition <= leaderAppendPosition` - followers track leader
+         // 2) `quorumPosition > leaderAppendPosition` - leader's Archive is slow so that followers are able to persist
+diff --git a/io/aeron/cluster/Election.java b/io/aeron/cluster/Election.java
+index 9ecf6a2..10ee9f6 100644
+--- a/io/aeron/cluster/Election.java
++++ b/io/aeron/cluster/Election.java
+@@ -12,6 +12,8 @@
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
++ *
++ * Modified by openexchange in December 2026: changed from the file of the same name in Aeron 1.54.3.
+  */
+ package io.aeron.cluster;
+ 
+@@ -173,6 +175,11 @@ class Election
+         return isLeaderStartup;
+     }
+ 
++    long logLeadershipTermId()
++    {
++        return logLeadershipTermId;
++    }
++
+     int thisMemberId()
+     {
+         return thisMember.id();
+@@ -301,6 +308,7 @@ class Election
+         final ClusterMember follower = clusterMemberByIdMap.get(followerMemberId);
+         if (null != follower && thisMember.id() != followerMemberId)
+         {
++            follower.catchupLeadershipTermId(NULL_VALUE);
+             consensusModuleAgent.updateMemberLogPosition(follower, logLeadershipTermId, logPosition);
+ 
+             if (leadershipTermId > this.leadershipTermId && Cluster.Role.LEADER == consensusModuleAgent.role())
+@@ -407,7 +415,8 @@ class Election
+             {
+                 follower
+                     .candidateTermId(candidateTermId)
+-                    .vote(vote ? Boolean.TRUE : Boolean.FALSE);
++                    .vote(vote ? Boolean.TRUE : Boolean.FALSE)
++                    .catchupLeadershipTermId(NULL_VALUE);
+                 consensusModuleAgent.updateMemberLogPosition(follower, logLeadershipTermId, logPosition);
+             }
+         }
+@@ -608,7 +617,7 @@ class Election
+             final long nowNs = timestampToNanos(ctx, timestamp);
+             ensureRecordingLogCoherent(leadershipTermId, termBaseLogPosition, NULL_VALUE, nowNs);
+             this.logPosition = logPosition;
+-            this.logLeadershipTermId = leadershipTermId;
++            this.logLeadershipTermId = max(this.logLeadershipTermId, leadershipTermId);
+         }
+     }
+ 
+@@ -907,6 +916,13 @@ class Election
+         {
+             if (appendPosition < replicationStopPosition)
+             {
++                if (NULL_VALUE != replicationTermBaseLogPosition && NULL_VALUE != consensusModuleAgent.logRecordingId())
++                {
++                    // the copied entries are of this term, also when the replication does not reach its end
++                    updateRecordingLogForReplication(
++                        replicationLeadershipTermId, replicationTermBaseLogPosition, NULL_VALUE, nowNs);
++                }
++
+                 logReplication = consensusModuleAgent.newLogReplication(
+                     leaderMember.archiveEndpoint(),
+                     leaderMember.archiveResponseEndpoint(),
+@@ -948,7 +964,7 @@ class Election
+                     appendPosition = logReplication.position();
+                     stopLogReplication();
+                     updateRecordingLogForReplication(
+-                        replicationLeadershipTermId, replicationTermBaseLogPosition, replicationStopPosition, nowNs);
++                        replicationLeadershipTermId, replicationTermBaseLogPosition, appendPosition, nowNs);
+                     state(CANVASS, nowNs, "");
+                     workCount++;
+                 }
+@@ -970,8 +986,10 @@ class Election
+         {
+             if (logPosition < appendPosition)
+             {
+-                if (0 == notifiedCommitPosition)
++                if (logPosition >= notifiedCommitPosition &&
++                    nowNs < (timeOfLastStateChangeNs + ctx.leaderHeartbeatTimeoutNs()))
+                 {
++                    // the leader can only commit the rest once it knows that this log matches its own
+                     return publishFollowerAppendPosition(nowNs);
+                 }
+                 else if (logPosition >= notifiedCommitPosition)
+@@ -1068,8 +1086,11 @@ class Election
+         if (null != image)
+         {
+             verifyLogJoinPosition("followerCatchupAwait", image.joinPosition());
++            nameTermBeforeRecording(nowNs);
+             if (consensusModuleAgent.tryJoinLogAsFollower(image, isLeaderStartup, nowNs))
+             {
++                // all that is recorded from here on was written in the term of the leader
++                updateRecordingLog(nowNs);
+                 state(FOLLOWER_CATCHUP, nowNs, "");
+                 workCount++;
+             }
+@@ -1144,6 +1165,7 @@ class Election
+         if (null != image)
+         {
+             verifyLogJoinPosition("followerLogAwait", image.joinPosition());
++            nameTermBeforeRecording(nowNs);
+             if (consensusModuleAgent.tryJoinLogAsFollower(image, isLeaderStartup, nowNs))
+             {
+                 updateRecordingLog(nowNs);
+@@ -1531,6 +1553,15 @@ class Election
+         logLeadershipTermId = leadershipTermId;
+     }
+ 
++    // The recording begins before the services have joined, and all of it is of the term of the leader.
++    private void nameTermBeforeRecording(final long nowNs)
++    {
++        if (logLeadershipTermId < leadershipTermId && NULL_VALUE != consensusModuleAgent.logRecordingId())
++        {
++            updateRecordingLog(nowNs);
++        }
++    }
++
+     private void updateRecordingLogForReplication(
+         final long leadershipTermId,
+         final long termBaseLogPosition,

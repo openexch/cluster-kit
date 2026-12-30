@@ -1,0 +1,73 @@
+name: Aeron copy
+
+# aeron/ is not part of the kit's build. A pull request that touches it builds and checks the jar. It is published by hand
+# from main only.
+on:
+  pull_request:
+    paths: ['aeron/**', '.github/workflows/aeron-copy.yml']
+  workflow_dispatch:
+
+# The publish is check-then-deploy: one at a time.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: temurin
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
+
+      - name: Fetch the official jars (build.py checks their sha256)
+        run: |
+          for a in io.aeron:aeron-all:1.54.3 io.aeron:aeron-all:1.54.3:jar:sources org.agrona:agrona:2.7.2; do
+            mvn -B -q dependency:get -Dtransitive=false -Dartifact="$a"
+          done
+
+      - name: Build twice and check
+        run: |
+          set -euo pipefail
+          for out in one two; do
+            python3 -I aeron/build.py --inputs ~/.m2/repository --repo "$RUNNER_TEMP/$out"
+          done
+          diff -r "$RUNNER_TEMP/one" "$RUNNER_TEMP/two"
+          AERON_INPUTS=~/.m2/repository python3 -I aeron/test_build.py
+
+      - name: Publish to GitHub Packages
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c 'import json; print(json.load(open("aeron/pins.json"))["version"])')
+          SHA=$(python3 -c 'import json; print(json.load(open("aeron/pins.json"))["jar_sha256"])')
+          DIR="com/openexchange/aeron-all/$VERSION"
+          JAR="aeron-all-$VERSION.jar"
+          URL="https://maven.pkg.github.com/openexch/cluster-kit/$DIR/$JAR"
+          published() { curl -sL -o "$RUNNER_TEMP/published.jar" -w '%{http_code}' -H "Authorization: Bearer $GITHUB_TOKEN" "$URL"; }
+
+          BEFORE=$(published)
+          if [ "$BEFORE" = 404 ]; then
+            mvn -B deploy:deploy-file -DrepositoryId=github -Durl=https://maven.pkg.github.com/openexch/cluster-kit \
+              -Dfile="$RUNNER_TEMP/one/$DIR/$JAR" -DpomFile=aeron/pom.xml
+            AFTER=$(published)
+            test "$AFTER" = 200
+          elif [ "$BEFORE" != 200 ]; then
+            echo "::error::$URL answered $BEFORE"
+            exit 1
+          fi
+          # what the engines will get, published now or before
+          echo "$SHA  $RUNNER_TEMP/published.jar" | sha256sum -c -

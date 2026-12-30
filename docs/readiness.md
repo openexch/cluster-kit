@@ -162,9 +162,11 @@ its own log (`archive` beside the cluster directory) got an entry of an earlier
 term at that base (`OwnLog`). It writes `not-begun/1` with the recording, the
 term, the base and the entry's term into the mark first, because a restart
 applies the same entries again. In doubt the filed term counts: for what was in
-the log before the start, for an archive or a line that cannot be read or
-written, and for a copy of the log (a replica's). The reported end is compared
-in the same way.
+the log before the start and was not cut since, for an archive or a line that cannot be read or
+written, and for a copy of the log (a replica's). When Aeron reports a cut, the
+archive's catalog says where the log ends now, whatever term the cut was in.
+Bytes at or above the end in the catalog are left of a cut and say nothing. The
+reported end is compared in the same way.
 
 The start rule and the start from an image do not read these lines. A snapshot or
 an image from the short stretch behind such a base is refused, and the member

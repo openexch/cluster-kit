@@ -144,6 +144,10 @@ final class ThreeMemberCluster implements AutoCloseable {
         DroppedEntries dropped;
         /** Called on the service thread of the next start once the guard took a term event, with the term. */
         volatile java.util.function.LongConsumer afterTerm = term -> { };
+        /** Called on the consensus module's thread with each of its errors, before the guard is told. */
+        volatile java.util.function.Consumer<Throwable> onModuleError = t -> { };
+        /** Of the next start: the only member this one leaves the leadership to, or -1: it stands for election too. */
+        int appointedLeader = -1;
         /** What the guard told its reaction. */
         final List<DroppedEntries.Finding> findings = new CopyOnWriteArrayList<>();
         /** The member version of the next start, wired as the engines do; null: Aeron's defaults, no refusal. */
@@ -563,6 +567,7 @@ final class ThreeMemberCluster implements AutoCloseable {
                 .leaderHeartbeatIntervalNs(TimeUnit.MILLISECONDS.toNanos(100))
                 .leaderHeartbeatTimeoutNs(TimeUnit.SECONDS.toNanos(1))
                 .terminationTimeoutNs(TimeUnit.SECONDS.toNanos(2))
+                .appointedLeaderId(n.appointedLeader)
                 .errorHandler(n.errors::add);
         final ClusteredServiceContainer.Context serviceContext = new ClusteredServiceContainer.Context()
                 .aeronDirectoryName(aeronDir(id))
@@ -576,6 +581,7 @@ final class ThreeMemberCluster implements AutoCloseable {
             final DroppedEntries dropped = n.dropped;
             consensusContext.errorHandler(t -> {
                 n.errors.add(t);
+                n.onModuleError.accept(t);
                 dropped.onError(t);
             });
         }

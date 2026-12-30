@@ -400,6 +400,163 @@ public class OwnLogTest {
         assertThrows(DroppedEntries.Stop.class, () -> guard.entry(cut + 160));
     }
 
+    /** The log is longer than the cut when the process starts, and the cut is in term 2 while the service is in term 1. */
+    private long cutInALaterTerm() {
+        final long applied = m.entries(20);
+        m.file(2, applied);
+        final long begun = m.begin(2);
+        final long cut = m.entries(5);
+        m.entries(40);
+        restart(applied);
+        m.cut(2, cut);
+        guard.onError(cutReport());
+        guard.check();
+        m.goOn(2, cut);
+        final long filed = m.entries(5);
+        guard.newTerm(2, applied, begun);
+        guard.entry(filed);
+        return filed;
+    }
+
+    @Test
+    public void aTermThatNeverBeganBehindACutInALaterTermIsNoFinding() {
+        final long filed = cutInALaterTerm();
+        m.end(2, filed);
+        m.file(3, filed);
+        guard.check();
+        guard.entry(m.entries(5));
+        isGood();
+        assertEquals(List.of(new DroppedEntriesMark.NotBegun(m.recording(), 3, filed, 2)),
+                DroppedEntriesMark.notBegun(m.clusterDir));
+    }
+
+    @Test
+    public void aRealDropBehindACutInALaterTermIsFound() {
+        final long filed = cutInALaterTerm();
+        guard.entry(m.entries(5));
+        m.cut(2, filed);
+        guard.onError(cutReport());
+        m.file(3, filed);
+        isFound(3, filed);
+    }
+
+    /** The recording log's end for the term is below the cut: what is between was there before the start. */
+    @Test
+    public void anEndBelowTheCutSaysNothingOfTheEntriesBetween() {
+        final long applied = m.entries(20);
+        final long base = m.entries(5);
+        final long cut = m.entries(5);
+        m.entries(5);
+        restart(applied);
+        m.cut(1, cut);
+        guard.onError(cutReport());
+        m.end(1, base);
+        m.file(2, base);
+        guard.applied(cut);
+        isFound(2, base);
+        assertEquals(List.of(), DroppedEntriesMark.notBegun(m.clusterDir));
+    }
+
+    @Test
+    public void aSecondCutBelowTheFirstCountsToo() {
+        final long applied = m.entries(20);
+        final long low = m.entries(5);
+        final long high = m.entries(5);
+        m.entries(40);
+        restart(applied);
+        m.cut(1, high);
+        guard.onError(cutReport());
+        m.goOn(1, high);
+        m.entries(1);
+        m.cut(1, low);
+        guard.onError(cutReport());
+        guard.check();
+        m.goOn(1, low);
+        m.file(2, low);
+        guard.entry(m.entries(5));
+        isGood();
+        assertEquals(low, DroppedEntriesMark.notBegun(m.clusterDir).get(0).base());
+    }
+
+    /** The mark is being forced to the disk, say: the report does not wait for that. */
+    @Test
+    public void aReportStopsTheServiceBeforeTheEndIsRead() throws Exception {
+        final long applied = m.entries(20);
+        guard.entry(applied);
+        final long cut = m.entries(5);
+        m.entries(5);
+        m.cut(1, cut);
+        final Thread library = new Thread(() -> guard.onError(cutReport()));
+        synchronized (guard) {
+            library.start();
+            while (library.getState() != Thread.State.BLOCKED && library.isAlive()) {
+                Thread.onSpinWait();
+            }
+            assertThrows(DroppedEntries.Stop.class, () -> guard.entry(cut + 160));
+        }
+        library.join();
+    }
+
+    /** A cut at the begin of a segment; the archive deletes its file later than it reports the cut. */
+    private File cutAtASegment() throws Exception {
+        final File file = new File(m.archiveDir, ArchiveSegmentScan.name(m.recording(), MemberLogFixture.SEGMENT));
+        final File kept = new File(folder.getRoot(), "kept");
+        Files.copy(file.toPath(), kept.toPath());
+        m.cut(1, MemberLogFixture.SEGMENT);
+        while (file.exists()) {
+            Thread.onSpinWait();
+        }
+        Files.copy(kept.toPath(), file.toPath());
+        return file;
+    }
+
+    @Test
+    public void aSegmentThatIsNotDeletedYetSaysNothing() throws Exception {
+        final long applied = m.entries(5);
+        guard.entry(applied);
+        final long end = m.entries(1000);
+        assertTrue(end > MemberLogFixture.SEGMENT);
+        cutAtASegment();
+        m.file(2, MemberLogFixture.SEGMENT);
+        guard.onError(cutReport());
+        guard.applied(end);
+        isFound(2, MemberLogFixture.SEGMENT);
+        assertEquals(List.of(), DroppedEntriesMark.notBegun(m.clusterDir));
+    }
+
+    @Test
+    public void theLogGoesOnBehindASegmentThatWasDeletedLate() throws Exception {
+        final long applied = m.entries(5);
+        m.entries(1000);
+        restart(applied);
+        final File file = cutAtASegment();
+        guard.onError(cutReport());
+        guard.check();
+        assertTrue(file.delete());
+        m.goOn(1, MemberLogFixture.SEGMENT);
+        final long filed = m.entries(5);
+        guard.entry(filed);
+        m.end(1, filed);
+        m.file(2, filed);
+        guard.entry(m.entries(5));
+        isGood();
+    }
+
+    /** The catalog has the new end, and the old bytes are still behind it. */
+    @Test
+    public void aReportedCutThatIsNotFinishedSaysNothing() throws Exception {
+        final long applied = m.entries(20);
+        final long cut = m.entries(5);
+        final long end = m.entries(5);
+        restart(applied);
+        ArchiveCatalogFile.writeStop(m.archiveDir, ArchiveCatalogFile.read(m.archiveDir).byId(m.recording()), cut, 1);
+        guard.onError(cutReport());
+        m.file(2, cut);
+        guard.applied(end);
+        isFound(2, cut);
+        assertEquals(List.of(), DroppedEntriesMark.notBegun(m.clusterDir));
+    }
+
     // -------------------------------------------------------------------------------------- a real drop is found
 
     @Test
